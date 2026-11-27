@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { VoiceTasks } from '../desktop/shared/voice-tasks';
+import { pendingCallMemoryKey, VoiceTasks } from '../desktop/shared/voice-tasks';
 import type { VoiceToolCall } from '../desktop/shared/voice-realtime';
 import type { ChatScene } from '../desktop/shared/types';
 
@@ -55,6 +55,160 @@ const fixture = (request: (path: string, init: RequestInit) => Promise<Response>
   return { options, speak, emit, post };
 };
 afterEach(() => vi.useRealTimers());
+
+it('sends the entire completed call in order without a task bubble, playback or borrowed history', async () => {
+  const transcript = Array.from({ length: 53 }, (_, index) => ({
+    role: index % 2 ? 'assistant' as const : 'user' as const,
+    content: index === 52 ? '今天想要无糖的。' : '原话' + index,
+  }));
+  const f = fixture(async (_path, init) => init.method === 'POST'
+    ? sse(content('记忆回执'), frame('message_stop', {})) : idle());
+  const state = new Map<string, unknown>();
+  const tasks = new VoiceTasks({ ...f.options, read: key => state.get(key),
+    write: (key, value) => state.set(key, structuredClone(value)), history: () => [{ role: 'user', content: '上一通电话' }] });
+  try {
+    tasks.resume();
+    f.emit.mockClear();
+    tasks.saveCallMemory('call-1', transcript);
+    tasks.saveCallMemory('call-1', transcript);
+    await vi.waitFor(() => expect(f.post).toHaveBeenCalledTimes(2));
+    const [route, init] = f.post.mock.calls[1];
+    expect(route).toBe('/api/chat/stream');
+    const body = JSON.parse(String(init.body));
+    expect(body.scene_id).toBe(scene.scene_id);
+    expect(body.message).not.toMatch(/上一通电话|gateway-task/);
+    expect(JSON.parse(body.message.slice(body.message.indexOf('\n') + 1))).toEqual(transcript);
+    expect(state.get(pendingCallMemoryKey)).toEqual([]);
+    expect(tasks.cancellableIds()).toEqual([]);
+    expect(f.emit).not.toHaveBeenCalled();
+    expect(f.speak).not.toHaveBeenCalled();
+    expect(f.options.load()).toEqual([]);
+    tasks.saveCallMemory('call-1', transcript);
+    tasks.saveCallMemory('empty', []);
+    await Promise.resolve();
+    expect(f.post).toHaveBeenCalledTimes(2);
+  } finally { tasks.dispose(); }
+});
+
+it('restores calls that waited for an idle Being and never resends an uncertain chat submission', async () => {
+  const transcript = [{ role: 'user' as const, content: '等忙完再保存' }];
+  let busy = true;
+  const f = fixture(async (_path, init) => {
+    if (init.method === 'POST') throw new TypeError('network');
+    return busy ? Response.json({ finished: false }) : idle();
+  });
+  const state = new Map<string, unknown>(), onCallMemoryError = vi.fn();
+  const options = { ...f.options, read: (key: string) => state.get(key),
+    write: (key: string, value: unknown) => state.set(key, structuredClone(value)), onCallMemoryError };
+  let tasks = new VoiceTasks(options);
+  try {
+    tasks.saveCallMemory('queued', transcript);
+    await vi.waitFor(() => expect(f.post).toHaveBeenCalledTimes(1));
+    expect(state.get(pendingCallMemoryKey)).toEqual([{ id: 'queued', transcript }]);
+    tasks.dispose();
+    busy = false;
+    tasks = new VoiceTasks(options);
+    await vi.waitFor(() => expect(onCallMemoryError).toHaveBeenCalledWith('queued', expect.stringContaining('未知')));
+    tasks.dispose();
+    tasks = new VoiceTasks(options);
+    await Promise.resolve();
+    expect(state.get(pendingCallMemoryKey)).toEqual([]);
+    expect(f.post.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(1);
+  } finally { tasks.dispose(); }
+});
+
+it('retries a failed availability check before the first memory POST', async () => {
+  vi.useFakeTimers();
+  let offline = true;
+  const f = fixture(async (_path, init) => {
+    if (offline) throw new TypeError('offline');
+    return init.method === 'POST' ? new Response(null, { status: 202 }) : idle();
+  });
+  const onCallMemoryError = vi.fn();
+  const tasks = new VoiceTasks({ ...f.options, onCallMemoryError });
+  try {
+    tasks.saveCallMemory('later', [{ role: 'user', content: '原话' }]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onCallMemoryError).toHaveBeenCalledTimes(1);
+    offline = false;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(f.post.mock.calls.map(([path]) => path)).toEqual(['/api/stream/active', '/api/stream/active', '/api/chat/stream']);
+  } finally { tasks.dispose(); }
+});
+
+it.each([
+  ['5', 5_000],
+  ['Thu, 26 Nov 2026 10:00:07 GMT', 7_000],
+  [null, 30_000],
+] as const)('honours a 429 Retry-After value of %s across restart and new calls', async (header, delay) => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date('2026-11-26T10:00:00Z'));
+  const transcript = [{ role: 'user' as const, content: '保存本次通话。' }];
+  const state = new Map<string, unknown>();
+  const submissions: string[] = [];
+  const f = fixture(async (_path, init) => {
+    if (init.method !== 'POST') return idle();
+    submissions.push(String(init.body));
+    return submissions.length === 1
+      ? new Response(null, { status: 429, headers: header ? { 'Retry-After': header } : undefined })
+      : new Response(null, { status: 202 });
+  });
+  const options = { ...f.options, read: (key: string) => state.get(key),
+    write: (key: string, value: unknown) => state.set(key, structuredClone(value)) };
+  let tasks = new VoiceTasks(options);
+  try {
+    tasks.saveCallMemory('limited', transcript);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(state.get(pendingCallMemoryKey)).toMatchObject([{ id: 'limited', transcript }]);
+    tasks.dispose();
+    tasks = new VoiceTasks(options);
+    tasks.saveCallMemory('another', [{ role: 'user', content: '另一通。' }]);
+    await vi.advanceTimersByTimeAsync(delay - 2);
+    expect(submissions).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(5);
+    expect(submissions).toHaveLength(3);
+    expect(submissions[1]).toBe(submissions[0]);
+    expect(state.get(pendingCallMemoryKey)).toEqual([]);
+  } finally { tasks.dispose(); }
+});
+
+it('preserves calls added by another instance and skips a call it has already submitted', async () => {
+  const transcript = [{ role: 'assistant' as const, content: '已回答' }];
+  const state = new Map<string, unknown>();
+  const store = { read: (key: string) => state.get(key),
+    write: (key: string, value: unknown) => state.set(key, structuredClone(value)) };
+  let release!: (value: Response) => void;
+  const waiting = new Promise<Response>(resolve => { release = resolve; });
+  const first = fixture(async (_path, init) => init.method === 'POST' ? new Response(null, { status: 202 }) : waiting);
+  const second = fixture(async (_path, init) => init.method === 'POST' ? new Response(null, { status: 202 }) : idle());
+  const a = new VoiceTasks({ ...first.options, ...store });
+  a.saveCallMemory('first-call', transcript);
+  const b = new VoiceTasks({ ...second.options, ...store });
+  try {
+    await vi.waitFor(() => expect(second.post).toHaveBeenCalledTimes(2));
+    b.saveCallMemory('other-tab', transcript);
+    b.dispose();
+    release(idle());
+    await new Promise(resolve => setTimeout(resolve, 0));
+    a.saveCallMemory('new-call', transcript);
+    expect(state.get(pendingCallMemoryKey)).toEqual([
+      { id: 'other-tab', transcript }, { id: 'new-call', transcript },
+    ]);
+    await vi.waitFor(() => expect(first.post.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(1));
+    expect(state.get(pendingCallMemoryKey)).toEqual([{ id: 'other-tab', transcript }]);
+  } finally { a.dispose(); b.dispose(); }
+});
+
+it('still submits an in-memory call when the local store is unavailable', async () => {
+  const f = fixture(async (_path, init) => init.method === 'POST' ? new Response(null, { status: 202 }) : idle());
+  const onCallMemoryError = vi.fn();
+  const tasks = new VoiceTasks({ ...f.options, read: () => undefined, write() { throw Error('quota'); }, onCallMemoryError });
+  try {
+    tasks.saveCallMemory('volatile', [{ role: 'user', content: '原话' }]);
+    await vi.waitFor(() => expect(f.post).toHaveBeenCalledTimes(2));
+    expect(onCallMemoryError).toHaveBeenCalledExactlyOnceWith('volatile', expect.stringContaining('持久保存'));
+  } finally { tasks.dispose(); }
+});
 
 it('keeps old pending results in history without restarting uncertain speech', () => {
   const f = fixture(async () => idle(), [

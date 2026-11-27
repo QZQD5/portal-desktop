@@ -189,6 +189,7 @@ export function createDesktopApplication(options: DesktopOptions) {
     voice = new VoiceGateway({
       directory, resources: app.isPackaged ? process.resourcesPath : path.resolve('resources'), packaged: app.isPackaged,
       logConnection: (event, elapsedMs, code) => errorLog.info('voice-connect', JSON.stringify({ event, elapsedMs, code })),
+      onCallMemoryError: (callId, message) => errorLog.info('voice-call-memory', JSON.stringify({ callId, message })),
       scenes: () => chatSessions?.list(store.connection?.endpoint) || [],
       binding: () => {
         const scene = chat.currentScene();

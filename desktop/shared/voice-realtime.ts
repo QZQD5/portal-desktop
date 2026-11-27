@@ -1,5 +1,5 @@
 import catalog from '../../audio-agent-gateway/gateway/resources/tools.json';
-import type { VoiceEvent } from './voice';
+import type { VoiceCallTranscriptRow, VoiceEvent } from './voice';
 
 export interface VoiceWireHandlers {
   open(): void;
@@ -41,6 +41,7 @@ export interface RealtimeVoiceOptions {
   instructions?: string;
   context?(): Record<string, unknown>;
   captureTargets?(): readonly string[];
+  onCallMemory?(callId: string, transcript: readonly VoiceCallTranscriptRow[]): void;
 }
 export const voiceToolCatalog: readonly VoiceTool[] = catalog;
 
@@ -49,6 +50,7 @@ interface Turn {
   itemId: string;
   text: string;
   final: boolean;
+  transcriptRow?: VoiceCallTranscriptRow;
   targets?: readonly string[];
 }
 interface Announcement {
@@ -63,6 +65,7 @@ interface Reply {
   announcement?: Announcement;
   text: string;
   finalText: boolean;
+  transcriptRow?: VoiceCallTranscriptRow;
   suppressed: boolean;
   hasAudio: boolean;
   toolReply?: 'pending' | 'requested';
@@ -135,6 +138,7 @@ export class RealtimeVoice {
   private waitForTurn = false;
   private requireResponseStart = false;
   private responsePending = false;
+  private callTranscript?: { id: string; rows: VoiceCallTranscriptRow[] };
   private dictation?: {
     segments: Map<string, Turn>;
     // Silero may notice a pause inside one ASR item, or the beginning of a new item.
@@ -157,6 +161,7 @@ export class RealtimeVoice {
       this.running = true;
       this.startDeadline = Date.now() + handshakeTimeout;
       if (this.options.dictation) this.dictation = { segments: new Map() };
+      else if (this.options.onCallMemory) this.callTranscript = { id: crypto.randomUUID(), rows: [] };
       this.options.emit({ type: 'desktop.voice', state: 'connecting' });
       this.open();
     }
@@ -346,6 +351,20 @@ export class RealtimeVoice {
     this.muted = false;
     this.retries = 0;
     this.dictation = undefined;
+    const transcript = this.callTranscript;
+    this.callTranscript = undefined;
+    if (transcript) {
+      const rows = transcript.rows.filter(row => row.content.trim());
+      if (rows.length) this.options.onCallMemory?.(transcript.id, rows);
+    }
+  }
+
+  // Reserve speaking order even when ASR finalizes after the reply has begun.
+  private transcriptRow(role: VoiceCallTranscriptRow['role']) {
+    if (!this.callTranscript) return;
+    const row = { role, content: '' };
+    this.callTranscript.rows.push(row);
+    return row;
   }
 
   finishDictation(): Promise<string> {
@@ -624,12 +643,14 @@ export class RealtimeVoice {
       if (this.requireResponseStart && !wireId &&
           (kind === 'response.output_audio.delta' || kind === 'response.output_text.done')) return;
       this.requireResponseStart = false;
+      if (!this.requested) this.turn.transcriptRow ??= this.transcriptRow('user');
       this.active = {
         id: wireId || crypto.randomUUID(),
         wireId,
         turn: this.turn,
         text: '',
         finalText: false,
+        transcriptRow: this.transcriptRow('assistant'),
         hasAudio: false,
         suppressed: false,
         announcement: this.requested,
@@ -670,6 +691,7 @@ export class RealtimeVoice {
         if (reply.finalText) break;
         reply.text = stringValue(event.text || event.transcript) || reply.text;
         reply.finalText = true;
+        if (reply.transcriptRow) reply.transcriptRow.content = reply.text;
         if (reply.text)
           this.options.emit({ type: 'transcript.final', role: 'assistant', content: reply.text, ...base });
         break;
@@ -702,6 +724,8 @@ export class RealtimeVoice {
         this.waitForTurn = !reply.toolReply;
         remember(this.finished, reply.id);
         if (reply.wireId) remember(this.finished, reply.wireId);
+        if (reply.transcriptRow)
+          reply.transcriptRow.content = reply.text || (reply.hasAudio && reply.announcement?.text) || '';
         if (!reply.finalText && (reply.text || reply.announcement?.text)) {
           this.options.emit({
             type: 'transcript.final',
@@ -737,7 +761,10 @@ export class RealtimeVoice {
       draft.segments.set(turn.id, turn);
       draft.pendingAudio = undefined;
     }
-    if (!draft) turn.targets ??= this.options.captureTargets?.();
+    if (!draft) {
+      turn.targets ??= this.options.captureTargets?.();
+      turn.transcriptRow ??= this.transcriptRow('user');
+    }
     const base = { role: 'user', turnId: turn.id, itemId: itemId || turn.id };
     if (kind.endsWith('started')) {
       if (!draft) this.watchTranscription();
@@ -777,6 +804,7 @@ export class RealtimeVoice {
       this.options.emit({ type: 'transcript.delta', content: text, replace: true, ...base });
     } else {
       turn.final = true;
+      if (turn.transcriptRow) turn.transcriptRow.content = text;
       turn.text = meaningful ? text : '';
       if (turn === this.turn) {
         clearTimeout(this.asrTimer);

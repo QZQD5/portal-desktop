@@ -1,12 +1,13 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { RealtimeVoice, voiceToolCatalog, type VoiceWireHandlers } from '../desktop/shared/voice-realtime';
-import type { VoiceEvent } from '../desktop/shared/voice';
+import type { VoiceCallTranscriptRow, VoiceEvent } from '../desktop/shared/voice';
 
 function opening(seedHistory = false, dictation = false) {
   const connections: VoiceWireHandlers[] = [];
   const wire: VoiceEvent[] = [],
     events: VoiceEvent[] = [];
   const runTool = vi.fn(async () => ({ status: 'accepted' }));
+  const onCallMemory = vi.fn<(id: string, rows: readonly VoiceCallTranscriptRow[]) => void>();
   const socket = {
     bufferedAmount: 0,
     send(text: string) {
@@ -23,6 +24,7 @@ function opening(seedHistory = false, dictation = false) {
     emit: event => events.push(event),
     tools: voiceToolCatalog,
     runTool,
+    onCallMemory,
     history: () => seedHistory ? [
       { role: 'assistant', content: 'orphan' },
       { role: 'user', content: 'question' },
@@ -32,7 +34,7 @@ function opening(seedHistory = false, dictation = false) {
   });
   const receive = (event: VoiceEvent) => connections.at(-1)!.message(JSON.stringify(event));
   const joined = voice.start();
-  return { voice, wire, events, receive, connections, runTool, socket, joined };
+  return { voice, wire, events, receive, connections, runTool, socket, joined, onCallMemory };
 }
 
 async function call(seedHistory = false, dictation = false) {
@@ -46,6 +48,67 @@ async function call(seedHistory = false, dictation = false) {
 afterEach(() => vi.useRealTimers());
 
 const asr = 'conversation.item.input_audio_transcription.';
+
+it('submits final lines in speaking order, including fillers and spoken task results, once at hangup', async () => {
+  const c = await call();
+  c.receive({ type: asr + 'delta', item_id: 'a', delta: '请记住' });
+  c.receive({ type: 'response.output_text.done', response_id: 'reply', text: '好呀。' });
+  c.receive({ type: asr + 'completed', item_id: 'a', text: '请记住我要短回答。' });
+  c.receive({ type: 'response.output_text.done', response_id: 'reply', text: '重复的完成事件' });
+  c.receive({ type: 'response.done', response_id: 'reply' });
+  c.receive({ type: asr + 'completed', item_id: 'b', text: '嗯。' });
+  c.receive({ type: asr + 'completed', item_id: 'b', text: '重复' });
+  c.voice.speak('任务完成了', ['task']);
+  c.receive({ type: 'response.output_audio.delta', response_id: 'spoken', audio: 'AAAAAA==' });
+  c.receive({ type: 'response.output_audio.done', response_id: 'spoken' });
+  c.voice.speak('未播放的文字', [], 'text');
+  c.receive({ type: asr + 'delta', item_id: 'unfinished', delta: '未定稿' });
+  expect(c.onCallMemory).not.toHaveBeenCalled();
+  c.voice.stop();
+  c.voice.stop();
+  expect(c.onCallMemory.mock.calls).toEqual([[expect.any(String), [
+    { role: 'user', content: '请记住我要短回答。' },
+    { role: 'assistant', content: '好呀。' },
+    { role: 'user', content: '嗯。' },
+    { role: 'assistant', content: '任务完成了' },
+  ]]]);
+});
+
+it('keeps the current call across reconnects, excludes restored history and separates a redial', async () => {
+  vi.useFakeTimers();
+  const c = await call(true);
+  c.receive({ type: 'response.output_text.done', response_id: 'old', text: '恢复的旧回复' });
+  c.receive({ type: asr + 'completed', item_id: 'a', text: '第一句' });
+  c.connections[0].close(1006);
+  expect(c.onCallMemory).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(500);
+  c.connections[1].open();
+  c.receive({ type: 'session.created' });
+  await vi.advanceTimersByTimeAsync(0);
+  c.receive({ type: asr + 'completed', item_id: 'b', text: '第二句' });
+  c.connections[1].error('账号不可用', false);
+  c.voice.stop();
+  const redial = c.voice.start();
+  c.connections[2].open();
+  c.receive({ type: 'session.created' });
+  await redial;
+  c.receive({ type: asr + 'completed', item_id: 'c', text: '下一通' });
+  c.voice.stop();
+  const calls = c.onCallMemory.mock.calls;
+  expect(calls.map(([, rows]) => rows.map(row => row.content))).toEqual([['第一句', '第二句'], ['下一通']]);
+  expect(calls[0][0]).not.toBe(calls[1][0]);
+});
+
+it('does not submit empty calls or dictation drafts for memory', async () => {
+  const empty = await call(true);
+  empty.receive({ type: asr + 'failed', item_id: 'a', text: '识别失败' });
+  empty.voice.stop();
+  expect(empty.onCallMemory).not.toHaveBeenCalled();
+  const draft = await call(false, true);
+  draft.receive({ type: asr + 'completed', item_id: 'b', text: '听写草稿' });
+  draft.voice.stop();
+  expect(draft.onCallMemory).not.toHaveBeenCalled();
+});
 
 it.each([false, true])('recovers a transient first handshake without a second start (dictation: %s)', async dictation => {
   vi.useFakeTimers();

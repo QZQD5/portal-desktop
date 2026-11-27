@@ -60,7 +60,9 @@ const server = createServer(async (request, response) => {
   if (url.pathname.endsWith('/api/stop')) { stoppedTasks.push(url.pathname); response.writeHead(200).end('{"ok":true}'); return; }
   if (url.pathname.endsWith('/api/chat/stream')) {
     let body = ''; for await (const chunk of request) body += chunk;
-    requests.push(JSON.parse(body));
+    const submission = JSON.parse(body);
+    requests.push(submission);
+    server.emit('fixture-chat-request', submission);
     response.writeHead(200, { 'Content-Type': 'text/event-stream' });
     for (const [event, data] of [['meta', { stream_id: 'fixture-task' }], ['tool_use', { name: 'fixture' }],
       ['content_block_delta', { delta: { text: '任务已经由 Being 完成。' } }], ['message_stop', {}]]) response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -284,9 +286,15 @@ try {
     return image.toPNG().toString('base64');
   });
   await writeFile(path.join(root, 'milestone.png'), Buffer.from(screenshot, 'base64'));
+  const callReview = !external && once(server, 'fixture-chat-request', { signal: AbortSignal.timeout(15000) });
   await page.getByRole('button', { name: '结束语音通话', exact: true }).click();
   await page.getByRole('button', { name: '开启语音通话' }).waitFor();
   if (!external) {
+    const [review] = await callReview;
+    assert.equal(review.scene_id, 'fixture-scene');
+    assert.ok(review.message.includes('hello') && review.message.includes('你好，实时语音已经连接。'));
+    assert.ok(!review.message.includes('临时转写'));
+    console.log('PASS: Hanging up sends both sides of the call to the original Being for memory review.');
     const offset = await page.evaluate(() => window.voiceEvents.length);
     await page.getByRole('button', { name: '开启语音通话' }).click();
     await page.getByText('正在聆听', { exact: true }).waitFor();

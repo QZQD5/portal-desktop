@@ -3,7 +3,7 @@ import WebSocket from 'ws';
 import type { ChatScene } from '../../shared/types';
 import { voiceHandshakeFailure, type VoiceEvent } from '../../shared/voice';
 import { RealtimeVoice, type RealtimeVoiceOptions, type VoiceWireHandlers } from '../../shared/voice-realtime';
-import { VoiceTasks } from '../../shared/voice-tasks';
+import { pendingCallMemoryKey, VoiceTasks } from '../../shared/voice-tasks';
 import { NativeChatGateway } from '../chat/native-gateway';
 import type { ArchivedMessage } from '../chat/native-history';
 import { upstreamRequest } from '../chat/proxy';
@@ -23,6 +23,7 @@ export interface GatewayOptions {
   townName?(): string;
   emit(event: VoiceEvent): void;
   logConnection?(event: 'gateway-open' | 'gateway-error' | 'session-ready' | 'session-failed', elapsedMs: number, code?: string | number): void;
+  onCallMemoryError?(callId: string, message: string): void;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -133,7 +134,9 @@ export class VoiceGateway {
     if (binding) {
       const scope = this.taskScope(binding);
       for (const scene of this.options.scenes?.() ?? [binding.scene]) {
-        if (this.chat.readVoiceTasks(binding.connection.endpoint, scope + scene.scene_id))
+        const key = scope + scene.scene_id;
+        const pendingCalls = this.chat.readVoiceTasks(binding.connection.endpoint, JSON.stringify([key, pendingCallMemoryKey]));
+        if ((Array.isArray(pendingCalls) && pendingCalls.length) || this.chat.readVoiceTasks(binding.connection.endpoint, key))
           this.sceneTasks({ ...binding, scene });
       }
     }
@@ -161,7 +164,12 @@ export class VoiceGateway {
       callbackHost: true,
       textWork: () => this.chat.activeText(id),
       stopText: (streamId, order) => this.chat.stopText(id, streamId, order),
-      scene: () => (this.options.binding()?.scene.scene_id === id ? this.options.binding()!.scene : scene),
+      scene: () => {
+        const current = this.options.binding();
+        return current?.scene.scene_id === id && current.connection.endpoint === connection.endpoint &&
+          current.connection.token === connection.token ? current.scene : scene;
+      },
+      onCallMemoryError: this.options.onCallMemoryError,
       history: () => this.chat.recentVoiceContext(connection.endpoint, id),
       load: () => this.chat.readVoiceTasks(connection.endpoint, storeKey),
       save: rows => this.chat.saveVoiceTasks(connection.endpoint, storeKey, rows),
@@ -212,6 +220,7 @@ export class VoiceGateway {
       captureTargets: () => tasks.cancellableIds(),
       tools: tasks.tools,
       runTool: call => tasks.run(call),
+      onCallMemory: (callId, transcript) => tasks.saveCallMemory(callId, transcript),
       emit: event => {
         if (this.conversation !== voice) return;
         if (event.type === 'voice.ready') tasks.resume();

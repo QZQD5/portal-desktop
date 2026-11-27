@@ -189,14 +189,19 @@ export class NativeChatGateway {
     if (this.options.binding()?.connection.endpoint === endpoint) this.bound().history.put(identity, message);
   }
 
+  private voiceTaskStore(endpoint: string) {
+    // An account change ends the old call after the UI binding has switched.
+    // Its final checkpoint still belongs in the original Being's open database.
+    if (this.runtime?.connection.endpoint === endpoint) return this.runtime.history;
+    if (this.options.binding()?.connection.endpoint === endpoint) return this.bound().history;
+  }
+
   readVoiceTasks(endpoint: string, sceneId: string): unknown {
-    if (this.options.binding()?.connection.endpoint !== endpoint) return;
-    return this.bound().history.get('native-voice-tasks:' + sceneId);
+    return this.voiceTaskStore(endpoint)?.get('native-voice-tasks:' + sceneId);
   }
 
   saveVoiceTasks(endpoint: string, sceneId: string, tasks: unknown) {
-    if (this.options.binding()?.connection.endpoint === endpoint)
-      this.bound().history.set('native-voice-tasks:' + sceneId, tasks);
+    this.voiceTaskStore(endpoint)?.set('native-voice-tasks:' + sceneId, tasks);
   }
 
   recentVoiceContext(endpoint: string, sceneId: string): { role: 'user' | 'assistant'; content: string }[] {

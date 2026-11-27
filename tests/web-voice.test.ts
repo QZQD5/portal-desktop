@@ -123,6 +123,9 @@ it("authenticates a browser voice connection via its first frame and forwards re
 
 function stubBrowserVoice(onPacket: (event: { type: string; items?: { role: string; content: { text: string }[] }[] }) => void) {
   let deliver!: (event: object) => void;
+  const storage = new Map<string, string>();
+  vi.stubGlobal("localStorage", { getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value), removeItem: (key: string) => storage.delete(key) });
   vi.stubGlobal("location", new URL("http://localhost:4174"));
   vi.stubGlobal("WebSocket", class {
     bufferedAmount = 0;
@@ -133,7 +136,7 @@ function stubBrowserVoice(onPacket: (event: { type: string; items?: { role: stri
       queueMicrotask(() => this.onopen?.());
     }
     send(text: string) {
-      if (text === "fixture.voice-token") { deliver({ type: "web.voice.ready" }); return; }
+      if (text.startsWith("fixture.voice-token")) { deliver({ type: "web.voice.ready" }); return; }
       const event = JSON.parse(text);
       if (event.type === "session.create") queueMicrotask(() => deliver({ type: "session.created" }));
       onPacket(event);
@@ -197,6 +200,53 @@ it("keeps a delayed voice stop bound to the original typed stream and submission
     expect(requests).toHaveBeenCalledTimes(1);
   } finally {
     voice.dispose();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("restores an unsent call only when its original Being and scene reopen", async () => {
+  const deliver = stubBrowserVoice(() => {});
+  const calls: { url: string; authorization: string | null; scene: string; message: string }[] = [];
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (url.endsWith("/api/stream/active")) return new Response(null, { status: 204 });
+    const body = JSON.parse(String(init.body));
+    calls.push({ url, authorization: new Headers(init.headers).get("Authorization"), scene: body.scene_id, message: body.message });
+    return new Response('event: content_block_delta\ndata: {"delta":{"text":"已处理"}}\n\nevent: message_stop\ndata: {}\n\n',
+      { headers: { "Content-Type": "text/event-stream" } });
+  });
+  const open = (being: string, scene: string) => createWebVoice({ endpoint: "https://example.test/" + being,
+    api: "http://localhost:4174/" + being, token: "fixture.voice-token-" + being, name: being, relaySecret: "" }, being,
+    { scene_id: scene, scene_meta: { client: "town-web", scene_label: scene } },
+    () => [{ role: "user", content: "上次聊过" }, { role: "assistant", content: "之前的回答" }], () => undefined);
+  const original = open("willow", "scene-a");
+  let switched: ReturnType<typeof createWebVoice> | undefined, reopened: ReturnType<typeof createWebVoice> | undefined;
+  try {
+    await original.start();
+    deliver({ type: "conversation.item.input_audio_transcription.completed", item_id: "t", transcript: "晚餐吃什么？" });
+    deliver({ type: "response.created", response: { id: "r" } });
+    deliver({ type: "response.output_text.done", response_id: "r", text: "今晚可以吃面。" });
+    deliver({ type: "response.done", response_id: "r" });
+    expect(calls).toEqual([]);
+    original.dispose();
+    switched = open("birch", "scene-a");
+    await switched.start();
+    expect(calls).toEqual([]);
+    switched.dispose();
+    switched = open("willow", "scene-b");
+    await switched.start();
+    expect(calls).toEqual([]);
+    switched.dispose();
+    reopened = open("willow", "scene-a");
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0]).toMatchObject({ url: "http://localhost:4174/willow/api/chat/stream",
+      authorization: "Bearer fixture.voice-token-willow", scene: "scene-a" });
+    expect(calls[0].message).toContain("晚餐吃什么？");
+    expect(calls[0].message).toContain("今晚可以吃面。");
+    expect(calls[0].message).not.toContain("上次聊过");
+  } finally {
+    original.dispose();
+    switched?.dispose();
+    reopened?.dispose();
     vi.unstubAllGlobals();
   }
 });

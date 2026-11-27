@@ -7,6 +7,7 @@ import { WebSocketServer } from 'ws';
 import { VoiceGateway, type GatewayOptions } from '../desktop/main/voice/gateway';
 import { parseConnection } from '../desktop/main/chat/connection';
 import { ChatSessions } from '../desktop/main/chat/scene';
+import type { VoiceEvent } from '../desktop/shared/voice';
 
 const scene = { scene_id: 'fixture-scene', scene_meta: { client: 'desktop', scene_label: 'Fixture' } };
 async function options(env: NodeJS.ProcessEnv): Promise<GatewayOptions> {
@@ -16,6 +17,75 @@ async function options(env: NodeJS.ProcessEnv): Promise<GatewayOptions> {
     emit: () => {},
   };
 }
+
+it.each(['hangup', 'switch Being'])('hands the entire finished call to its original Being and scene once (%s)', async end => {
+  const posts: { url: URL; body: { scene_id: string; message: string } }[] = [];
+  const server = createServer(async (request, response) => {
+    if (request.method !== 'POST') { response.writeHead(204).end(); return; }
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    posts.push({ url: new URL(request.url!, 'http://localhost'), body: JSON.parse(body) });
+    response.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(
+      'event: content_block_delta\ndata: {"delta":{"text":"回顾处理回执"}}\n\nevent: message_stop\ndata: {}\n\n');
+  });
+  const provider = new WebSocketServer({ server });
+  provider.on('connection', peer => peer.on('message', raw => {
+    if (JSON.parse(raw.toString()).type === 'session.create') peer.send('{"type":"session.created"}');
+  }));
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const host = '127.0.0.1:' + (server.address() as { port: number }).port;
+  const connection = parseConnection(`http://${host}/original/?token=original-fixture`);
+  let paired = connection;
+  let selected = scene;
+  const events: VoiceEvent[] = [];
+  const gateway = new VoiceGateway({
+    ...await options({ PORTAL_DESKTOP_VOICE_PROVIDER_URL: 'ws://' + host, DOUBAO_API_KEY: 'fixture' }),
+    binding: () => ({ connection: paired, scene: selected }), emit: event => events.push(event),
+  });
+  try {
+    await gateway.start();
+    const [peer] = provider.clients;
+    // More than the 16 messages ordinarily restored as context when a new call starts.
+    const texts: string[] = [];
+    for (let i = 1; i <= 10; i++) {
+      const question = `今天的第 ${i} 个问题。`, answer = `这次的第 ${i} 个回答。`;
+      texts.push(question, answer);
+      peer.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'u' + i, text: question }));
+      peer.send(JSON.stringify({ type: 'response.output_text.done', response_id: 'r' + i, text: answer }));
+      peer.send(JSON.stringify({ type: 'response.done', response_id: 'r' + i }));
+    }
+    await vi.waitFor(() => expect(events.filter(e => e.type === 'response.done')).toHaveLength(10));
+    expect(posts).toHaveLength(0);
+    if (end === 'switch Being') {
+      // The new binding is already visible when a UI account switch ends the old call.
+      paired = parseConnection(`http://${host}/other/?token=other-fixture`);
+      await gateway.syncBinding();
+      expect(posts).toHaveLength(0);
+      paired = connection;
+      await gateway.ensure();
+    } else gateway.disconnect();
+    selected = { ...scene, scene_id: 'other-scene' };
+    await gateway.syncBinding();
+    gateway.disconnect();
+    await vi.waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].url.pathname).toBe('/original/api/chat/stream');
+    expect(posts[0].url.searchParams.get('token')).toBe('original-fixture');
+    expect(posts[0].body.scene_id).toBe(scene.scene_id);
+    let cursor = -1;
+    for (const text of texts) {
+      const offset = posts[0].body.message.indexOf(text);
+      expect(offset).toBeGreaterThan(cursor);
+      cursor = offset;
+    }
+    expect(events.some(e => JSON.stringify(e).includes('回顾处理回执'))).toBe(false);
+  } finally {
+    await gateway.shutdown();
+    for (const peer of provider.clients) peer.terminate();
+    await new Promise<void>(resolve => provider.close(() => resolve()));
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
 
 it.each([401, 429, 503])('handles HTTP %i from the realtime handshake', async status => {
   let attempts = 0;

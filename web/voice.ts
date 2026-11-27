@@ -29,6 +29,7 @@ export function createWebVoice(connection: WebConnection, account: string, scene
     scene: () => scene,
     history: () => history(archived), load: () => read("tasks"), save: value => write("tasks", value), read, write,
     request, textWork,
+    onCallMemoryError: (_, message) => console.warn("语音通话记录未能交给 Being。", message),
     async stopText(id, order) {
       const active = await request("/api/stream/active", {});
       if (!active.ok) return active;
@@ -87,6 +88,7 @@ export function createWebVoice(connection: WebConnection, account: string, scene
       emit(event);
     },
     history: async () => { await restored; return history(archived); },
+    onCallMemory: (callId, transcript) => tasks.saveCallMemory(callId, transcript),
     context: () => ({ being_name: connection.name, scene }), captureTargets: () => tasks.cancellableIds(),
     tools: tasks.tools, runTool: call => tasks.run(call),
   });

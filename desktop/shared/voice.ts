@@ -1,4 +1,8 @@
 export type VoiceEvent = { type: string; [key: string]: unknown };
+export interface VoiceCallTranscriptRow {
+  role: 'user' | 'assistant';
+  content: string;
+}
 export function voiceHandshakeFailure(status: number): [message: string, retryable: boolean] {
   if (status === 401 || status === 403)
     return [`语音服务拒绝了当前 Being 凭据（HTTP ${status}），请检查连接设置。`, false];

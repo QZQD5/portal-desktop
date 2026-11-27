@@ -48,7 +48,7 @@ try {
       return media;
     };
   }, origin + "/willow");
-  let taskRequests = 0, lastSent;
+  const sentMessages = [], submissions = new EventEmitter();
   await page.route("**/*", route => {
     const url = new URL(route.request().url());
     if (url.origin !== origin) return route.abort();
@@ -62,8 +62,8 @@ try {
         assert.equal(route.request().headers().authorization, "Bearer fixture.voice-token-0001");
       }
       assert.ok(body.scene_id.startsWith("web-"));
-      taskRequests++;
-      lastSent = body.message;
+      sentMessages.push(body.message);
+      submissions.emit("message", body.message);
       return route.fulfill({ contentType: "text/event-stream",
         body: 'event: content_block_delta\ndata: {"delta":{"text":"任务结果"}}\n\nevent: message_stop\ndata: {}\n\n' });
     }
@@ -142,9 +142,13 @@ try {
     name: "spawn_thinking", arguments: { objective: "总结这段对话" } });
   await page.waitForFunction(() => Object.keys(localStorage).filter(key => key.endsWith(":tasks"))
     .some(key => JSON.parse(localStorage[key]).some(task => task.result === "任务结果" && task.status === "completed")));
-  assert.equal(taskRequests, 1);
+  assert.equal(sentMessages.length, 1);
+  const afterCall = once(submissions, "message", { signal: AbortSignal.timeout(10000) });
   await page.getByRole("navigation", { name: "底部导航", exact: true }).getByRole("button", { name: "设置" }).click();
   await waitForHangup();
+  const [review] = await afterCall;
+  assert.match(review, /帮我总结/);
+  assert.match(review, /好的，我来总结。/);
   assert.deepEqual(await frame.locator("body").evaluate(() => window.fixtureMicrophones.map(track => track.readyState)),
     ["ended", "ended"], "Cancelling dictation and leaving chat stop both microphone tracks");
   await page.getByRole("navigation", { name: "底部导航", exact: true }).getByRole("button", { name: "对话" }).click();
@@ -212,7 +216,7 @@ try {
   await listening.waitFor();
   await input.fill("录音期间编辑的草稿");
   await input.press("Enter");
-  assert.equal(taskRequests, 1);
+  assert.equal(sentMessages.length, 2, "Empty calls do not submit another conversation");
   send({ type: "conversation.item.input_audio_transcription.delta", item_id: "first", delta: "第一" });
   send({ type: "conversation.item.input_audio_transcription.completed", item_id: "first", transcript: "第一句。" });
   send({ type: "conversation.item.input_audio_transcription.completed", item_id: "first", transcript: "第一句。" });
@@ -225,12 +229,12 @@ try {
   await panel.waitFor({ state: "hidden" });
   lastDictationItem = undefined;
   assert.deepEqual((await input.innerText()).split(/\s+/), ["录音期间编辑的草稿", "第一句。", "第二句。"]);
-  assert.equal(taskRequests, 1);
+  assert.equal(sentMessages.length, 2, "Dictation does not submit a conversation");
   assert.equal(await frame.locator(".message").filter({ hasText: "第一句。" }).count(), 0);
   await input.fill("修改后再发送");
   await frame.getByRole("button", { name: "发送消息" }).click();
   await frame.getByText("修改后再发送", { exact: true }).waitFor();
-  assert.equal(lastSent, "修改后再发送");
+  assert.equal(sentMessages.at(-1), "修改后再发送");
   const original = await page.evaluate(() => {
     const key = Object.keys(localStorage).find(key => key.startsWith("town-web:scenes:"));
     const value = localStorage[key], group = JSON.parse(value);
