@@ -3,6 +3,7 @@ import { readIntelligentUIPreference, saveIntelligentUIPreference } from "../../
 import { Store } from "../../shared/models/store";
 import { messageScene, type HistoryScope, type MessageScene } from "./scenes";
 import { chatHistoryLimit } from '../../../shared/chat-history';
+import type { PreparedChatScene } from '../../../shared/types';
 
 export type ChatPanel = "model" | "being" | "privacy" | null;
 
@@ -196,6 +197,7 @@ export class ChatState extends Store {
   subagentEnabled?: boolean;
   sceneTasks: import('../../../shared/types').SceneTask[] = [];
   sceneNames: Record<string, string> = {};
+  sceneMetadata: Record<string, import("../../../shared/types").ChatScene["scene_meta"]> = {};
   currentScene: MessageScene = { ...messageScene(Object.fromEntries(new URLSearchParams(location.search))), ...(new URLSearchParams(location.search).get("scene_strict") === "1" ? { strict: true } : {}) };
   activeScene: MessageScene = this.currentScene;
   historyScope: HistoryScope = this.currentScene.sceneId && new URLSearchParams(location.search).get("scene_scope") !== "all" ? "current" : "all";
@@ -274,9 +276,9 @@ export interface ChatRuntime {
   request(path: string, init?: RequestInit): Promise<Response>;
 }
 export interface RuntimeOptions {
-  connection?: { api: string; token: string; relaySecret?: string };
+  connection?: { api: string; token: string; relaySecret?: string; tokenInHeader?: boolean };
   onSceneActivity?(activity: Record<string, import("../../../shared/types").ChatSceneActivity>): void;
   onSbs?(enabled: boolean): void;
   onConnection?(state: string): void;
-  beforeSend?(text: string): Promise<((ok: boolean) => void) | undefined>;
+  beforeSend?(text: string, context?: { sceneId: string; requestId: string }): Promise<{ prepared?: PreparedChatScene; complete(ok: boolean): void } | undefined>;
 }

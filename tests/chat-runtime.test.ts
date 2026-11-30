@@ -72,20 +72,33 @@ describe("React chat runtime lifecycle", () => {
     vi.stubGlobal('location', new URL('beings://chat/loom.html?scene_id=desktop-fixture'));
     const scene = { scene_id: 'desktop-fixture', scene_meta: { client: 'test', scene_label: '桌面', portal_name: 'laptop', portal_status: 'connected' as const } };
     let saved = '';
+    let visible: any, forwarded: any;
     const proxy = new ChatProxy(() => parseConnection('https://fixture.test/alice/?token=fixture'), async (url, init) => {
       if (String(url).includes('/chat/stream')) {
-        saved = (await new Request('https://fixture.test', init).json()).message;
+        forwarded = await new Request('https://fixture.test', init).json();
+        saved = forwarded.message;
         return new Response('event: message_stop\ndata: {}\n\n', { headers: { 'Content-Type': 'text/event-stream' } });
       }
       return response({ messages: saved ? [{ seq: 1, role: 'user', content: saved, scene_id: scene.scene_id }] : [] });
     }, scene, undefined, true);
-    vi.stubGlobal('fetch', (url: string, init: RequestInit) => proxy.handle(new Request(url, init)));
-    const state = new ChatState(), runtime = createChatRuntime(state);
+    vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
+      if (url.includes('/chat/stream')) visible = JSON.parse(init.body as string);
+      return proxy.handle(new Request(url, init));
+    });
+    const state = new ChatState(), runtime = createChatRuntime(state, {
+      beforeSend: async (_, context) => ({
+        complete() {},
+        prepared: proxy.prepareScene('https://fixture.test/alice', context!.sceneId, context!.requestId)!,
+      }),
+    });
     state.currentScene = { sceneId: scene.scene_id };
+    state.sceneMetadata[scene.scene_id] = scene.scene_meta;
     try {
       await runtime.send('生成页面');
       await flush();
       expect(saved).toContain('本机 Portal：laptop');
+      expect(visible).toEqual(forwarded);
+      expect(visible).not.toHaveProperty('client_request_id');
       await runtime.refreshHistory();
       const messages = state.items.filter(item => item.kind === 'message' && item.role === 'user');
       expect(messages).toHaveLength(1);

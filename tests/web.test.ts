@@ -129,10 +129,12 @@ it("proxies Town JSON, pairing payloads and SSE without forwarding browser cooki
 
 it("uses only deployment-configured Loom targets and rejects cross-origin writes and non-API paths", async () => {
   let received = "";
+  let authorization: string | undefined;
   const upstream = await listen(
     createServer((req, res) => {
       received = req.url!;
-      res.writeHead(200, { "Content-Type": "application/json" });
+      authorization = req.headers.authorization;
+      res.writeHead(req.method === "POST" ? 202 : 200, { "Content-Type": "application/json" });
       res.end("{}");
     }),
   );
@@ -146,10 +148,16 @@ it("uses only deployment-configured Loom targets and rejects cross-origin writes
     (await fetch(proxy + "/loom-api/api/status?token=loom-token")).status,
   ).toBe(200);
   expect(received).toBe("/willow/api/status?token=loom-token");
+  for (const path of ["/health", "/api/status", "/api/history?after=8", "/api/stream/active"]) {
+    const response = await fetch(proxy + "/loom-api" + path, { headers: { Authorization: "Bearer paired" } });
+    expect(response.status).toBe(200);
+    expect(received).toBe("/willow" + path + (path.includes("?") ? "&" : "?") + "token=paired");
+    expect(authorization).toBeUndefined();
+  }
   const voiceTask = await fetch(proxy + "/loom-api/api/chat/stream", {
     method: "POST", headers: { Authorization: "Bearer voice-task-fixture" }, body: "{}",
   });
-  expect(voiceTask.status).toBe(200);
+  expect(voiceTask.status).toBe(202);
   expect(received).toBe("/willow/api/chat/stream?token=voice-task-fixture");
   expect(
     (

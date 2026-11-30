@@ -326,7 +326,14 @@ export function useChatBridge(
         app.changed();
         return;
       }
-      app.workspace.receive(message);
+      if (message.type === 'beings:scene-capture' && typeof message.sceneId === 'string' && typeof message.requestId === 'string' &&
+          app.snapshot?.settings.endpoint && app.api.prepareChatScene) {
+        const { endpoint } = app.snapshot.settings;
+        void app.api.prepareChatScene(endpoint, message.sceneId, message.requestId).catch(() => null).then(prepared => {
+          if (frame.current === target && new URL(target.src).searchParams.get('revision') === message.revision)
+            app.workspace.receive(message, prepared);
+        });
+      } else app.workspace.receive(message);
     };
     window.addEventListener("message", receive);
     return () => window.removeEventListener("message", receive);

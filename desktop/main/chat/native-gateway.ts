@@ -240,7 +240,7 @@ export class NativeChatGateway {
     });
   }
 
-  async fetchChat(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+  async fetchChat(input: RequestInfo | URL, init: import('./proxy').ChatGatewayRequest = {}): Promise<Response> {
     const rt = this.bound();
     const url = new URL(input instanceof Request ? input.url : input.toString());
     if (!url.href.startsWith(rt.connection.endpoint + '/')) return error('Being 连接已切换。', 409);
@@ -280,7 +280,7 @@ export class NativeChatGateway {
       typeof body.scene_meta !== 'object'
     )
       return error('Invalid chat message or scene', 400);
-    return this.submit(rt, body);
+    return this.submit(rt, body, init.portalRequestId);
   }
 
   private save(rt: Runtime, stream: Stream, item?: JournalEvent) {
@@ -376,9 +376,9 @@ export class NativeChatGateway {
     }
   }
 
-  private async submit(rt: Runtime, body: Data): Promise<Response> {
+  private async submit(rt: Runtime, body: Data, localId?: string): Promise<Response> {
     const { client_request_id, ...upstream } = body;
-    const id: string = client_request_id ?? randomUUID();
+    const id: string = localId ?? client_request_id ?? randomUUID();
     if (typeof id !== 'string' || !id || id.length > 128) return error('Invalid request ID', 400);
     const key = 'request:' + id,
       receipt = rt.history.get<Data>(key);

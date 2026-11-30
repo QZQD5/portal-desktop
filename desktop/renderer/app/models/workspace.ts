@@ -5,7 +5,7 @@ import {
   type SceneView,
   type SceneObservation,
 } from "../../shared/models/scene";
-import type { Snapshot } from "../../../shared/types";
+import type { PreparedChatScene, Snapshot } from "../../../shared/types";
 export class WorkspaceModel extends Store {
   readonly scenes = new SceneStore();
   open = false;
@@ -89,7 +89,7 @@ export class WorkspaceModel extends Store {
   frameLoaded() {
     this.frozen = null;
   }
-  receive(message: Record<string, unknown>) {
+  receive(message: Record<string, unknown>, prepared?: PreparedChatScene | null) {
     if (
       message.type === "beings:scene-select" &&
       this.scenes.current.view === "chat" &&
@@ -122,7 +122,7 @@ export class WorkspaceModel extends Store {
       this.scenes.capture(message.id);
       this.scenes.reference = old;
       this.changed();
-      this.post({ type: "beings:scene-captured", id: message.id });
+      this.post({ type: "beings:scene-captured", id: message.id, ...(prepared !== undefined && { prepared }) });
     }
     if (
       message.type === "beings:scene-result" &&

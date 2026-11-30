@@ -25,7 +25,7 @@ function fixture(stall = false, timeoutMs = 90000) {
   );
   const pairing = new WebTownPairing({
     connection: () => connection,
-    resolve: async (value) => ({ ...value, api: "https://web.test/loom-api" }),
+    resolve: async (value) => ({ ...value, api: "https://web.test/loom-api", tokenInHeader: true }),
     generation: () => generation,
     pair,
     save,
@@ -50,8 +50,9 @@ it("requests a code through the configured web transport and saves only confirme
   await f.pairing.start({ requestId: id, beingId: "willow" });
   const call = (f.fetcher.mock.calls as unknown as [string, RequestInit][])[0];
   expect(call[0]).toBe(
-    "https://web.test/loom-api/api/chat/stream?token=loom-fixture",
+    "https://web.test/loom-api/api/chat/stream",
   );
+  expect(new Headers(call[1].headers).get("authorization")).toBe("Bearer loom-fixture");
   expect(JSON.parse(String(call[1].body)).scene_meta.client).toBe("town-web");
   expect(f.pair).toHaveBeenCalledWith(
     { beingId: "willow", code: "AB3XY9" },

@@ -67,7 +67,7 @@ export interface VoiceState {
   muted: boolean;
   dictation?: 'recording' | 'finishing';
   dictationAvailable?: boolean;
-  microphone?: 'starting' | 'ready' | 'recovering' | 'unavailable';
+  microphone?: 'starting' | 'ready' | 'recovering' | 'backpressure' | 'unavailable';
   inputLevel?: number;
   error: string;
   transcript: string;
@@ -82,7 +82,7 @@ export function isVoiceState(value: unknown): value is VoiceState {
   return ['stopped', 'connecting', 'ready', 'error'].includes(data.state) && typeof data.muted === 'boolean' &&
     (data.dictation === undefined || ['recording', 'finishing'].includes(data.dictation)) &&
     (data.dictationAvailable === undefined || typeof data.dictationAvailable === 'boolean') &&
-    (data.microphone === undefined || ['starting', 'ready', 'recovering', 'unavailable'].includes(data.microphone)) &&
+    (data.microphone === undefined || ['starting', 'ready', 'recovering', 'backpressure', 'unavailable'].includes(data.microphone)) &&
     (data.inputLevel === undefined || (Number.isFinite(data.inputLevel) && data.inputLevel >= 0 && data.inputLevel <= 1)) &&
     [data.error, data.transcript, data.task].every(text => typeof text === 'string' && text.length <= 6000) &&
     (data.userTranscript === undefined || (typeof data.userTranscript === 'string' && data.userTranscript.length <= 6000)) &&

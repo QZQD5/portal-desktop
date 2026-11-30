@@ -1,6 +1,6 @@
 import type { ChatRuntime, ChatState, ChatPanel } from "../models/chat";
 import type { HistoryScope } from "../models/scenes";
-import type { ChatEditCommand } from "../../../shared/types";
+import type { ChatEditCommand, ChatScene, PreparedChatScene } from "../../../shared/types";
 import { validChatHistoryLimit } from '../../../shared/chat-history';
 import { createHistory } from './gateway-history';
 import { localActivityHistory } from './activity-history';
@@ -24,7 +24,7 @@ export function createChatBridge(state: ChatState) {
     selectionRequest = 0,
     sbsRequest = 0,
     disposed = false;
-  const waiting = new Map<string, () => void>();
+  const waiting = new Map<string, (prepared?: PreparedChatScene | null) => void>();
   const edits = new Map<string, (ok: boolean) => void>();
   const subagentEnables = new Map<string, (ok: boolean) => void>();
   function edit(command: ChatEditCommand): Promise<boolean> {
@@ -77,24 +77,28 @@ export function createChatBridge(state: ChatState) {
     state.sbsKnown = true;
     send({ type: "beings:sbs-state", enabled });
   }
-  async function beforeSend(text: string) {
+  async function beforeSend(text: string, context?: { sceneId: string; requestId: string }) {
     if (!embedded || disposed) return;
     const id = crypto.randomUUID();
     const hasSceneDraft = Boolean(draftPrefix && text.startsWith(draftPrefix));
-    await new Promise<void>((resolve) => {
-      const finish = () => {
+    const prepared = await new Promise<PreparedChatScene | null | undefined>((resolve) => {
+      const finish = (value?: PreparedChatScene | null) => {
         clearTimeout(timer);
         waiting.delete(id);
-        resolve();
+        resolve(value);
       };
-      const timer = setTimeout(finish, 250);
+      const timer = setTimeout(() => finish(context ? null : undefined), context ? 8000 : 250);
       waiting.set(id, finish);
-      send({ type: "beings:scene-capture", id, hasSceneDraft });
+      send({ type: "beings:scene-capture", id, hasSceneDraft, ...context });
     });
-    return (ok: boolean) => {
-      if (disposed) return;
-      send({ type: "beings:scene-result", id, hasSceneDraft, ok });
-      if (hasSceneDraft && ok) draftPrefix = "";
+    if (prepared === null) throw new Error("未能确认当前场景，请重试。");
+    return {
+      prepared,
+      complete(ok: boolean) {
+        if (disposed) return;
+        send({ type: "beings:scene-result", id, hasSceneDraft, ok });
+        if (hasSceneDraft && ok) draftPrefix = "";
+      },
     };
   }
   function start(
@@ -202,11 +206,13 @@ export function createChatBridge(state: ChatState) {
           })) {
             state.sceneNames = Object.fromEntries(data.scenes.map((scene: { scene_id: string; scene_meta: { scene_label: string } }) =>
               [scene.scene_id, scene.scene_meta.scene_label]));
+            state.sceneMetadata = Object.fromEntries(data.scenes.map((scene: ChatScene) => [scene.scene_id, scene.scene_meta]));
             state.changed();
           }
+          const sceneId = data.scene.scene_id;
+          state.sceneMetadata[sceneId] = data.scene.scene_meta;
           draftPrefix = "";
           const request = ++selectionRequest;
-          const sceneId = data.scene.scene_id;
           const current = () => !disposed && request === selectionRequest && state.currentScene.sceneId === sceneId;
           void runtime.selectScene({ sceneId, sceneLabel: data.scene.scene_meta.scene_label, strict: true }).then(async () => {
             if (!current()) return;
@@ -285,7 +291,7 @@ export function createChatBridge(state: ChatState) {
           if (typeof data.id === "string") ui.jump(data.id);
           return;
         case "beings:scene-captured":
-          if (typeof data.id === "string") waiting.get(data.id)?.();
+          if (typeof data.id === "string") waiting.get(data.id)?.(data.prepared);
           return;
         case 'beings:ui-examples-return': {
           if (data.revision !== revision || (data.text !== undefined && (typeof data.text !== 'string' || data.text.length > 100000))) return;

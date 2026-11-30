@@ -87,9 +87,11 @@ export class VoiceSession {
     const context = this.context!;
     const media = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
     const resampler = createStreamingResampler();
-    // Bound microphone backlog to one second. Keep the normal 40 ms packet cadence.
-    const buffer = new Float32Array(16000);
+    // Five seconds of PCM at the provider's 16 kHz input rate.
+    const buffer = new Float32Array(5 * 16000);
     let size = 0, epoch = this.microphoneEpoch, sending = false, closed = false, resetActivity = true;
+    let pausedForDelivery = false;
+    let waitingFor = 'capture';
     let delivery: Promise<void> | undefined;
     const drain = async () => {
       sending = true;
@@ -97,13 +99,16 @@ export class VoiceSession {
         // A delayed IPC call can catch up without feeding a whole second to VAD in one event.
         const length = Math.min(size - size % 640, 4 * 640), batch = epoch;
         const audio = pcmBase64(buffer.subarray(0, length));
+        waitingFor = 'voice-activity';
         const localActivity = this.detector ? await this.detector.analyze(audio, resetActivity) : undefined;
         if (closed || batch !== this.microphoneEpoch) continue;
         resetActivity = false;
         const event = { type: 'input_audio_buffer.append', audio, ...(localActivity && { localActivity }) };
+        waitingFor = 'send-ack';
         let sent = await this.api.send(event).catch(() => null);
         // Retry these bytes without advancing Silero's recurrent state a second time.
         while (sent === false && !closed && batch === this.microphoneEpoch) {
+          waitingFor = 'send-refused';
           await new Promise(resolve => setTimeout(resolve, 40));
           if (!closed && batch === this.microphoneEpoch) sent = await this.api.send(event).catch(() => null);
         }
@@ -114,6 +119,12 @@ export class VoiceSession {
         }
         buffer.copyWithin(0, length, size);
         size -= length;
+      }
+      if (pausedForDelivery && !size && !closed && epoch === this.microphoneEpoch) {
+        pausedForDelivery = false;
+        resetActivity = true;
+        resampler.reset();
+        this.event({ type: 'desktop.microphone', state: 'ready' });
       }
       sending = false;
     };
@@ -143,14 +154,30 @@ export class VoiceSession {
       const workletURL = new URL('./microphone-audio-worklet-processor.js', import.meta.url).href;
       processor = await createMicrophoneAudioWorkletNode({ context, moduleUrl: workletURL, onSamples: samples => {
         if (closed || !this.ready || this.muted || generation !== this.generation) return;
-        if (epoch !== this.microphoneEpoch) { epoch = this.microphoneEpoch; size = 0; resetActivity = true; resampler.reset(); }
+        if (epoch !== this.microphoneEpoch) {
+          epoch = this.microphoneEpoch; size = 0; resetActivity = true; resampler.reset();
+          if (pausedForDelivery) {
+            pausedForDelivery = false;
+            this.event({ type: 'desktop.microphone', state: 'ready' });
+          }
+        }
+        if (pausedForDelivery) return;
         this.inputLevel.add(samples);
         const chunk = resampler.process(samples, context.sampleRate, 16000);
         if (size + chunk.length > buffer.length) {
-          this.failMicrophone('麦克风音频发送积压，请重新开始语音。');
-          return;
+          console.warn(`[voice-input] Microphone buffer full, queuedMs=${Math.round(size / 16)} waitingFor=${waitingFor}`);
+          if (this.mode === 'dictation') {
+            this.failMicrophone('听写音频发送积压，本次录入未完成，请重新听写。');
+            return;
+          }
+          buffer.set(chunk.subarray(0, buffer.length - size), size);
+          size = buffer.length;
+          pausedForDelivery = true;
+          this.resetInputLevel();
+          this.event({ type: 'desktop.microphone', state: 'backpressure' });
+        } else {
+          buffer.set(chunk, size); size += chunk.length;
         }
-        buffer.set(chunk, size); size += chunk.length;
         if (!sending && size >= 640) delivery = drain().catch(error => { if (!closed) this.failMicrophone(error.message); });
       } });
       if (generation !== this.generation) throw new Error('语音通话已结束。');
@@ -280,7 +307,13 @@ export class VoiceSession {
   async finishDictation() {
     if (!this.ready || !this.flushMicrophone || !this.api.finishDictation) throw new Error('麦克风尚未就绪。');
     this.ready = false;
-    await this.flushMicrophone();
+    // Recording is frozen while finishing, so new frames can no longer signal an overflow.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([this.flushMicrophone(), new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('听写音频未能全部发送，请重新听写。')), 10_000);
+      })]);
+    } finally { clearTimeout(timer); }
     if (!this.context) throw new Error('听写已取消。');
     this.capture?.stop();
     return this.api.finishDictation();

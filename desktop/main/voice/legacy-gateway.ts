@@ -73,7 +73,7 @@ export class DevelopmentGateway {
       throw error;
     }
   }
-  async fetchChat(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+  async fetchChat(input: string | URL | Request, init?: import('../chat/proxy').ChatGatewayRequest): Promise<Response> {
     const url = new URL(input instanceof Request ? input.url : String(input));
     const binding = this.options.binding();
     if (!binding || !url.href.startsWith(binding.connection.endpoint + '/')) throw new Error('Being 连接已切换。');
@@ -81,6 +81,11 @@ export class DevelopmentGateway {
     if (!['/api/chat/stream', '/api/history', '/api/stream/active', '/api/stop'].includes(route))
       throw new Error('Unsupported Gateway chat route');
     url.searchParams.delete('token');
+    if (init?.portalRequestId && route === '/api/chat/stream') {
+      const { portalRequestId, ...request } = init;
+      const body = await new Response(request.body).json();
+      init = { ...request, body: JSON.stringify({ ...body, client_request_id: portalRequestId }) };
+    }
     return this.request('/api/heart/' + route.slice(5) + url.search, init);
   }
   start() {

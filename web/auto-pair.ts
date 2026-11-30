@@ -59,7 +59,7 @@ export class WebTownPairing {
       const prompt = await this.options.prompt?.();
       current();
       const code = await requestTownPairCode(
-        { endpoint: resolved.api, token: connection.token },
+        { endpoint: resolved.api, token: connection.token, tokenInHeader: resolved.tokenInHeader },
         input.requestId,
         attempt.controller.signal,
         this.options.fetcher,

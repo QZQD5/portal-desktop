@@ -42,6 +42,7 @@ export async function createDesktopChat(options: {
         return snapshot();
       }));
       // Initial reads wait for configuration validation and upgrade recovery.
+      handle('beings:prepare-chat-scene', (endpoint: string, sceneId: string, requestId: string) => proxy.prepareScene(endpoint, sceneId, requestId));
       handle('beings:snapshot', () => exclusive(async () => snapshot()));
       return snapshot;
     },

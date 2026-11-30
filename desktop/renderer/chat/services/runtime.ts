@@ -1,5 +1,6 @@
 import { CHAT_SCENE_ACTIVITY_LABELS, type ChatSceneActivity } from '../../../shared/types';
 import { ChatEventDecoder } from '../../../shared/chat-sse';
+import { stripScenePortalNotice, withScenePortalNotice } from '../../../shared/scene-portal-context';
 import { withComposerCommandContext, usesIntelligentUICommand } from './composer-command-context';
 import { newToolActivity, completeToolActivity } from '../models/tool-activity';
 import { stripLocalFileContext, stripClientMessageContext } from './local-file-context';
@@ -100,7 +101,7 @@ function createStreamRuntime(state: any, options: any): any {
       ? ""
       : options.connection?.relaySecret || params.get("relay_secret") || params.get("secret") || LOOM_TOKEN;
   function apiUrl(path: any) {
-    return `${API_URL}${path}${LOOM_TOKEN ? (path.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(LOOM_TOKEN) : ""}`;
+    return `${API_URL}${path}${LOOM_TOKEN && !options.connection?.tokenInHeader ? (path.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(LOOM_TOKEN) : ""}`;
   }
   let chatRequestRevision = 0, chatRequestsInFlight = 0;
   function traceNetwork(event: string, details: Record<string, unknown>) {
@@ -109,15 +110,28 @@ function createStreamRuntime(state: any, options: any): any {
   }
   const fetch = async (input: any, init: any = {}) => {
     lifetime.signal.throwIfAborted();
+    if (LOOM_TOKEN && options.connection?.tokenInHeader) {
+      const headers = new Headers(init.headers);
+      headers.set("Authorization", `Bearer ${LOOM_TOKEN}`);
+      init = { ...init, headers };
+    }
     const signal = init.signal
       ? AbortSignal.any([init.signal, lifetime.signal])
       : lifetime.signal;
     const requestScene = new Headers(init.headers).get("X-Portal-Scene-Id") || state.currentScene.sceneId;
-    const report =
-      init.method === "POST" &&
-      new URL(input, location.href).pathname === "/api/chat/stream"
-        ? await options.beforeSend?.(JSON.parse(init.body).message || "")
-        : undefined;
+    const chatBody = init.method === "POST" && new URL(input, location.href).pathname === "/api/chat/stream"
+      ? JSON.parse(init.body) : undefined;
+    const report = chatBody && await options.beforeSend?.(chatBody.message || "",
+      location.protocol === "beings:" && requestScene && chatBody.client_request_id
+        ? { sceneId: requestScene, requestId: chatBody.client_request_id } : undefined);
+    if (report?.prepared) {
+      const { scene, includePortalNotice } = report.prepared;
+      const { client_request_id, ...body } = chatBody;
+      const headers = new Headers(init.headers);
+      headers.set("X-Portal-Request-Id", client_request_id);
+      body.message = includePortalNotice ? withScenePortalNotice(body.message, scene) : stripScenePortalNotice(body.message);
+      init = { ...init, headers, body: JSON.stringify({ ...body, ...scene }) };
+    }
     // Keep a queued send bound to this frame's Being if settings change before
     // it reaches the main-process proxy (including diagnostic sends).
     if (location.protocol === "beings:" && init.method === "POST" && params.get("history_scope")) {
@@ -136,11 +150,11 @@ function createStreamRuntime(state: any, options: any): any {
     try {
       const response = await globalThis.fetch(input, { ...init, signal });
       if (traced) traceNetwork('response', {path, status: response.status, durationMs: Date.now() - startedAt});
-      report?.(response.ok);
+      report?.complete(response.ok);
       return response;
     } catch (error: any) {
       if (traced) traceNetwork('network-error', {path, kind: error?.name});
-      report?.(false);
+      report?.complete(false);
       throw error;
     } finally {
       if (chatSend) chatRequestsInFlight--;
@@ -1040,7 +1054,8 @@ function createStreamRuntime(state: any, options: any): any {
     text = text.replace(/^.*[|｜] *DSML *[|｜].*$/gm, "");
     // Remove raw tool_calls XML blocks (both formats)
     text = text.replace(
-      /<tool_(?:calls|use|result)[\s\S]*?<\/tool_(?:calls|use|result)>/gi,
+      streaming ? /<tool_(?:calls|use|result)[\s\S]*?(?:<\/tool_(?:calls|use|result)>|$)/gi
+        : /<tool_(?:calls|use|result)[\s\S]*?<\/tool_(?:calls|use|result)>/gi,
       "",
     );
     text = text.replace(/<\/?tool_calls>/gm, "");
@@ -1053,7 +1068,7 @@ function createStreamRuntime(state: any, options: any): any {
       "",
     );
     // Remove explicit system wrapper noise without touching normal prose or code fences.
-    text = text.replace(/<system[\s\S]*?<\/system>/gi, "");
+    text = text.replace(streaming ? /<system[\s\S]*?(?:<\/system>|$)/gi : /<system[\s\S]*?<\/system>/gi, "");
     text = text.replace(
       /^\s*(?:\[system\]|system:)\s*(?:internal|debug|tool|prompt|instruction).*/gim,
       "",
@@ -1938,8 +1953,11 @@ function createStreamRuntime(state: any, options: any): any {
   // ——浏览器 fetch 内部队列填满后会施加 TCP 背压，把服务端的 SSE 转发任务
   // 阻塞在 tx.send().await 上，连 /api/stream/active 的 replay 缓冲都会停止推进。
   function browserScenePayload(scene = state.currentScene) {
-    // Desktop's trusted proxy supplies its persisted scene and client version.
-    if (location.protocol === "beings:") return {};
+    // The shell publishes the same scene metadata the native gateway verifies.
+    if (location.protocol === "beings:") return {
+      scene_id: scene.sceneId,
+      scene_meta: state.sceneMetadata[scene.sceneId] ?? { scene_label: scene.sceneLabel },
+    };
     // loom-local b113faa: display names are not identities. Older servers may
     // only return a name; retain that fallback and explicit browser room IDs.
     const identity = [state.soul.being_id, state.soul.id, beingName]

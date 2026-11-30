@@ -6,6 +6,8 @@ import type { Connection } from './connection';
 import type { ChatScene } from '../../shared/types';
 import { stripScenePortalNotice, withScenePortalNotice } from '../../shared/scene-portal-context';
 
+export interface ChatGatewayRequest extends RequestInit { portalRequestId?: string }
+
 const routes: Record<string, string[]> = {
   '/health': ['GET'], '/api/status': ['GET'], '/api/history': ['GET'],
   '/api/stream/active': ['GET'], '/api/chat/stream': ['POST'], '/api/stop': ['POST'],
@@ -41,10 +43,23 @@ export class ChatProxy {
   private noticeSequence = 0;
   private portalRevision = 0;
   private acceptedNotice?: { key: string; sequence: number };
+  private prepared = new Map<string, { key: string; sequence: number; includePortalNotice: boolean }>();
   constructor(private getConnection: () => Connection | null, private fetchUpstream: typeof fetch, private scene?: ChatScene | (() => ChatScene | undefined), private resolveScene?: (id: string) => ChatScene | undefined, private notifyScenePortal = false) {}
   setFetchUpstream(fetcher: typeof fetch) { this.fetchUpstream = fetcher; }
-  abortAll() { for (const controller of this.requests) controller.abort(); this.requests.clear(); }
+  abortAll() { for (const controller of this.requests) controller.abort(); this.requests.clear(); this.prepared.clear(); }
   portalStateChanged() { this.portalRevision++; }
+  prepareScene(endpoint: string, sceneId: string, requestId: string) {
+    if (endpoint !== this.getConnection()?.endpoint || typeof requestId !== 'string' || !requestId || requestId.length > 128) return null;
+    const current = typeof this.scene === 'function' ? this.scene() : this.scene;
+    const scene = current?.scene_id === sceneId ? current : this.resolveScene?.(sceneId);
+    if (!scene) return null;
+    const key = JSON.stringify([endpoint, scene, this.portalRevision]);
+    const prepared = { key, sequence: ++this.noticeSequence, includePortalNotice: this.notifyScenePortal && key !== this.acceptedNotice?.key };
+    this.prepared.set(requestId, prepared);
+    // The shell may close between preparing the visible body and submitting it.
+    setTimeout(() => { if (this.prepared.get(requestId) === prepared) this.prepared.delete(requestId); }, 30_000).unref();
+    return { scene, includePortalNotice: prepared.includePortalNotice };
+  }
   async handle(request: Request): Promise<Response> {
     const connection = this.getConnection();
     let scene = typeof this.scene === "function" ? this.scene() : this.scene;
@@ -125,6 +140,7 @@ export class ChatProxy {
     try { upstream = upstreamRequest(request, connection); }
     catch { return new Response('Not found', { status: 404 }); }
     const isChatSend = request.method === 'POST' && new URL(request.url).pathname === '/api/chat/stream';
+    const localId = isChatSend ? request.headers.get('X-Portal-Request-Id') : null;
     if (isChatSend && !scene) {
       return Response.json({ error: '客户端场景不可用，暂时无法发送消息。请检查启动提示并重启客户端。' }, { status: 409 });
     }
@@ -167,8 +183,21 @@ export class ChatProxy {
         // scope or any scene fields supplied by the renderer, splices or retries.
         // The short Portal cue is opt-in for desktop sends, and is generated
         // from main-process identity rather than renderer-supplied metadata.
-        if (this.notifyScenePortal && scene && typeof message.message === 'string') {
-          notice = { key: JSON.stringify([connection.endpoint, scene, this.portalRevision]), sequence: ++this.noticeSequence };
+        const key = JSON.stringify([connection.endpoint, scene, this.portalRevision]);
+        if (localId) {
+          const prepared = this.prepared.get(localId);
+          this.prepared.delete(localId);
+          const text = typeof message.message === 'string' ? stripScenePortalNotice(message.message) : undefined;
+          const expected = text !== undefined && scene && prepared?.includePortalNotice ? withScenePortalNotice(text, scene) : text;
+          if (!prepared || prepared.key !== key || text === undefined || message.message !== expected ||
+              message.scene_id !== scene?.scene_id || JSON.stringify(message.scene_meta) !== JSON.stringify(scene?.scene_meta) ||
+              Object.hasOwn(message, 'client_request_id')) {
+            clearTimeout(timeout); cleanup();
+            return Response.json({ error: '场景上下文已变化，请重试。' }, { status: 409 });
+          }
+          if (this.notifyScenePortal) notice = { key, sequence: prepared.sequence };
+        } else if (this.notifyScenePortal && scene && typeof message.message === 'string') {
+          notice = { key, sequence: ++this.noticeSequence };
           message.message = stripScenePortalNotice(message.message);
           if (notice.key !== this.acceptedNotice?.key) message.message = withScenePortalNotice(message.message, scene);
         }
@@ -177,6 +206,8 @@ export class ChatProxy {
       }
       const response = await this.fetchUpstream(upstream.url, {
         method: request.method, headers: upstream.headers, redirect: 'error', credentials: 'omit', cache: 'no-store',
+        // Passed to the in-process gateway, never included in HTTP headers or body.
+        ...(localId && { portalRequestId: localId }),
         body,
         signal: controller.signal,
       });

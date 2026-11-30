@@ -57,10 +57,8 @@ try {
     if (url.pathname === "/loom-api/api/history") return route.fulfill({ json: { messages: [] } });
     if (url.pathname === "/loom-api/api/chat/stream" && route.request().method() === "POST") {
       const body = route.request().postDataJSON();
-      if (body.message !== "修改后再发送") {
-        assert.equal(url.search, "");
-        assert.equal(route.request().headers().authorization, "Bearer fixture.voice-token-0001");
-      }
+      assert.equal(url.search, "");
+      assert.equal(route.request().headers().authorization, "Bearer " + voiceToken);
       assert.ok(body.scene_id.startsWith("web-"));
       sentMessages.push(body.message);
       submissions.emit("message", body.message);
@@ -239,6 +237,7 @@ try {
     const key = Object.keys(localStorage).find(key => key.startsWith("town-web:scenes:"));
     const value = localStorage[key], group = JSON.parse(value);
     group.active = "fixture-other-scene";
+    group.scope = "current";
     group.scenes.push({ scene_id: group.active, scene_meta: { client:"town-web", scene_label:"另一场景" } });
     localStorage[key] = JSON.stringify(group);
     return { key, value };

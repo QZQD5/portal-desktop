@@ -855,8 +855,9 @@ function ConnectionDialog({
       const parsed = parseWebConnection(link);
       const resolved = await deploymentConnection(parsed);
       const url = new URL(resolved.api + "/api/status");
-      url.searchParams.set("token", parsed.token);
+      if (!resolved.tokenInHeader) url.searchParams.set("token", parsed.token);
       const response = await fetch(url, {
+        headers: resolved.tokenInHeader ? { Authorization: `Bearer ${parsed.token}` } : undefined,
         credentials: "omit",
         redirect: "error",
         signal: AbortSignal.timeout(15000),

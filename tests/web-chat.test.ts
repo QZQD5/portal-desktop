@@ -6,7 +6,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
-it("sends a Unicode browser scene in JSON without invalid HTTP headers or URL credentials", async () => {
+it.each([true, false])("sends a Unicode scene with the credentials expected by the verified relay (%s) or direct Loom", async tokenInHeader => {
   vi.useFakeTimers();
   vi.stubGlobal(
     "location",
@@ -41,7 +41,7 @@ it("sends a Unicode browser scene in JSON without invalid HTTP headers or URL cr
   });
   const state = new ChatState();
   const runtime = createChatRuntime(state, {
-    connection: { api: "https://web.test/loom-api", token: "session-token" },
+    connection: { api: "https://web.test/loom-api", token: "session-token", tokenInHeader },
   });
   try {
     expect(runtime.activeTypedWork?.()).toBeUndefined();
@@ -55,9 +55,10 @@ it("sends a Unicode browser scene in JSON without invalid HTTP headers or URL cr
     await vi.waitFor(() => expect(runtime.activeTypedWork?.()).toBeUndefined());
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe(
-      "https://web.test/loom-api/api/chat/stream?token=session-token",
+      "https://web.test/loom-api/api/chat/stream" + (tokenInHeader ? "" : "?token=session-token"),
     );
     expect(calls[0].headers.has("X-Portal-Scene-Id")).toBe(false);
+    expect(calls[0].headers.get("Authorization")).toBe(tokenInHeader ? "Bearer session-token" : null);
     expect(await calls[0].json()).toMatchObject({
       scene_id: "loom-柳树",
       message: "你好",

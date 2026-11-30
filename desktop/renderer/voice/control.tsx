@@ -25,7 +25,7 @@ function DictationWaveform({ recording, level }: { recording: boolean; level: nu
 export function VoiceControl({ state, command }: { state: VoiceState; command(action: VoiceAction): void }) {
   const ready = state.state === 'ready';
   const connecting = state.state === 'connecting';
-  const level = ready && !state.muted ? Math.min(1, Math.max(0, state.inputLevel || 0)) : 0;
+  const level = ready && !state.muted && state.microphone !== 'backpressure' ? Math.min(1, Math.max(0, state.inputLevel || 0)) : 0;
   const label = connecting ? '取消连接' : ready ? (state.muted ? '恢复收音' : '暂停收音') : '开启语音通话';
   if (state.dictation) {
     const finishing = state.dictation === 'finishing';
@@ -72,6 +72,7 @@ export function VoiceActivity({ state, command }: { state: VoiceState; command(a
   const capture = state.microphone ?? 'ready';
   const captureLabel = {
     starting: '正在打开麦克风…', recovering: '麦克风暂不可用，正在重试…',
+    backpressure: '收音暂缓，正在发送已录音频…',
     unavailable: '麦克风不可用，请检查输入设备', ready: '正在聆听',
   }[capture];
   const label = state.state === 'connecting' ? '正在连接…' : state.muted ? '收音已暂停，回复仍会播放' : captureLabel;

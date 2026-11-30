@@ -4,6 +4,7 @@ import { withScenePortal } from '../desktop/main/chat/scene-portal';
 import { ChatProxy } from '../desktop/main/chat/proxy';
 import { parseConnection } from '../desktop/main/chat/connection';
 import { stripClientMessageContext } from '../desktop/renderer/chat/services/local-file-context';
+import { withScenePortalNotice } from '../desktop/shared/scene-portal-context';
 
 describe('scene Portal identity', () => {
   const connection = parseConnection('https://fixture.test/alice/?token=fixture');
@@ -18,6 +19,38 @@ describe('scene Portal identity', () => {
     expect(withScenePortal(bound, portal, 'https://fixture.test/bob')).toEqual(a);
     expect(withScenePortal(bound, { phase: 'stopped', message: '', logs: [] }, connection.endpoint)).toEqual(a);
     expect(a.scene_meta).not.toHaveProperty('portal_name');
+  });
+
+  it('validates captured sends, retries a rejected notice, and keeps the latest accepted scene after overlapping sends', async () => {
+    let status = 429;
+    let forwarded = 0;
+    const proxy = new ChatProxy(() => connection, async (_url, init) => {
+      forwarded++;
+      return new Response(init?.body as string, { status });
+    }, () => a, id => [a, b].find(scene => scene.scene_id === id), true);
+    const capture = (scene: ChatScene, id: string) => {
+      const prepared = proxy.prepareScene(connection.endpoint, scene.scene_id, id)!;
+      const body = { ...scene, message: prepared.includePortalNotice ? withScenePortalNotice('继续', scene) : '继续' };
+      return { body, submit: () => proxy.handle(new Request('beings://chat/api/chat/stream', {
+        method: 'POST', headers: { 'X-Portal-Request-Id': id, 'X-Portal-Scene-Id': scene.scene_id }, body: JSON.stringify(body),
+      })) };
+    };
+    const first = capture(a, 'a');
+    expect((await first.submit()).status).toBe(429);
+    const retry = capture(a, 'a');
+    expect(retry.body.message).toBe(withScenePortalNotice('继续', a));
+    const other = capture(b, 'b');
+    status = 200;
+    expect(await (await other.submit()).json()).toEqual(other.body);
+    expect(await (await retry.submit()).json()).toEqual(retry.body);
+    const same = capture(b, 'b2');
+    expect(same.body.message).toBe('继续');
+    same.body.message = withScenePortalNotice('继续', a);
+    expect((await same.submit()).status).toBe(409);
+    const changed = capture(a, 'changed');
+    proxy.portalStateChanged();
+    expect((await changed.submit()).status).toBe(409);
+    expect(forwarded).toBe(3);
   });
 
   it('binds sends and old-scene followups to live Portal metadata without changing message text', async () => {

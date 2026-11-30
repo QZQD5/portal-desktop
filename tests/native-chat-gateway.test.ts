@@ -52,8 +52,28 @@ function fixture(
       }),
     );
   const send = (id: string) => post('chat/stream', { message: '问题', client_request_id: id });
-  return { gateway, directory, get, post, send };
+  return { gateway, proxy, directory, get, post, send };
 }
+
+it('passes the visible prepared JSON to Heart and deduplicates its local receipt without sending the receipt upstream', async () => {
+  const body = JSON.stringify({ message: '语音提问', ...scene });
+  const upstream = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+    expect(init?.body).toBe(body);
+    expect(new Headers(init?.headers).has('X-Portal-Request-Id')).toBe(false);
+    return new Response(frames, { headers: { 'content-type': 'text/event-stream' } });
+  });
+  const { proxy, gateway } = fixture(upstream);
+  const submit = () => {
+    expect(proxy.prepareScene(connection.endpoint, scene.scene_id, 'recognized-turn')).toEqual({ scene, includePortalNotice: false });
+    return proxy.handle(new Request('beings://chat/api/chat/stream', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Portal-Request-Id': 'recognized-turn' }, body,
+    }));
+  };
+  expect(await (await submit()).text()).toContain('答案');
+  gateway.dispose();
+  expect((await submit()).status).toBe(202);
+  expect(upstream).toHaveBeenCalledTimes(1);
+});
 
 it('delivers reply receipts with local seqs, replays local events, and never reposts an accepted id', async () => {
   const upstream = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {

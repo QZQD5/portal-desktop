@@ -8,6 +8,19 @@ import { normalizeHistoryRows } from '../desktop/renderer/chat/services/history-
 import { isVoiceState, type VoicePresentation, type VoiceState } from '../desktop/shared/voice';
 import type { Message } from '../desktop/renderer/chat/models/chat';
 
+it('shows when capture pauses for pending audio and restores normal call controls on recovery', () => {
+  const state: VoiceState = { state: 'ready', muted: false, microphone: 'backpressure', inputLevel: 0.8,
+    error: '', userTranscript: '上一句话', transcript: '', task: '' };
+  expect(isVoiceState(state)).toBe(true);
+  const props = { state, command() {} };
+  const activity = renderToStaticMarkup(createElement(VoiceActivity, props));
+  expect(activity).toContain('收音暂缓，正在发送已录音频');
+  expect(activity).not.toContain('上一句话');
+  expect(activity).toContain('结束语音通话');
+  expect(renderToStaticMarkup(createElement(VoiceControl, props))).toContain('data-receiving="false"');
+  expect(renderToStaticMarkup(createElement(VoiceActivity, { ...props, state: { ...state, microphone: 'ready' } }))).toContain('上一句话');
+});
+
 it('offers dictation beside calls and only enables finish once the microphone is recording', () => {
   const idle: VoiceState = { state: 'stopped', muted: false, error: '', transcript: '', task: '', dictationAvailable: true };
   const controls = (state: VoiceState) => renderToStaticMarkup(createElement(VoiceControl, { state, command() {} }));

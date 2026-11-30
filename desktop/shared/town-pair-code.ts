@@ -3,15 +3,17 @@ import { townPairPrompt } from './town-pairing';
 // Only assistant text is inspected. Tool results, thinking and metadata
 // are not pairing codes. Wait for the reply to finish before accepting a code
 // so a six-character prefix split across SSE chunks cannot be confirmed.
-export async function requestTownPairCode(connection: { endpoint: string; token: string }, requestId: string, signal: AbortSignal, fetcher: typeof fetch = fetch, client = 'portal-desktop', prompt = townPairPrompt): Promise<string> {
+export async function requestTownPairCode(connection: { endpoint: string; token: string; tokenInHeader?: boolean }, requestId: string, signal: AbortSignal, fetcher: typeof fetch = fetch, client = 'portal-desktop', prompt = townPairPrompt): Promise<string> {
   const url = new URL(connection.endpoint + '/api/chat/stream');
-  url.searchParams.set('token', connection.token);
+  const headers = new Headers({ Accept: 'text/event-stream', 'Content-Type': 'application/json' });
+  if (connection.tokenInHeader) headers.set('Authorization', `Bearer ${connection.token}`);
+  else url.searchParams.set('token', connection.token);
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   const abortRead = () => { void reader?.cancel().catch(() => {}); };
   try {
     const response = await fetcher(url.href, {
       method: 'POST', credentials: 'omit', redirect: 'error', signal,
-      headers: { Accept: 'text/event-stream', 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ message: prompt, session_id: 'town-pair-' + requestId,
         scene_id: 'town-pair-' + requestId, scene_meta: { client, scene_label: 'Town 配对' } }),
     });

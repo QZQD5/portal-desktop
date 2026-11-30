@@ -160,7 +160,7 @@ app.whenReady().then(async()=>{
  const chat=new ChatProxy(()=>({endpoint:'http://127.0.0.1:${server.address().port}/fixture',token:'heart-test-key'}),(url,init)=>voice.fetchChat(url,init),()=>({scene_id:'fixture-scene',scene_meta:{client:'desktop',scene_label:'Fixture'}}));
  ipcMain.handle('fixture:text',async()=>{const r=await chat.handle(new Request('beings://chat/api/chat/stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:'文字打断',client_request_id:'interrupt-once'})}));if(!r.ok)throw new Error('Text send failed');return r.text()});
  configureLocalSession(()=>${JSON.stringify(url)});
- for(const [name,fn] of Object.entries({'start':mode=>voice.start(mode),'finish-dictation':()=>voice.finishDictation(),'stop':()=>voice.disconnect(),'send':e=>voice.send(e)})) ipcMain.handle('beings:voice-'+name,(_e,...args)=>fn(...args));
+ for(const [name,fn] of Object.entries({'start':mode=>voice.start(mode),'finish-dictation':()=>voice.finishDictation(),'stop':()=>voice.disconnect(),'send':e=>(globalThis.blockMicrophone && e.type==='input_audio_buffer.append') ? false : voice.send(e)})) ipcMain.handle('beings:voice-'+name,(_e,...args)=>fn(...args));
  let quitting=false; app.on('before-quit',e=>{if(!quitting){e.preventDefault();quitting=true;voice.shutdown().finally(()=>app.quit());}});
  await w.loadURL(${JSON.stringify(url)});
 });`);
@@ -241,6 +241,15 @@ try {
     navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
   });
   await page.getByText('正在聆听', { exact: true }).waitFor({ timeout: 60000 });
+  if (!external) {
+    const [original] = wss.clients;
+    await app.evaluate(() => { globalThis.blockMicrophone = true; });
+    await page.getByText('收音暂缓，正在发送已录音频…', { exact: true }).waitFor({ timeout: 20000 });
+    await app.evaluate(() => { globalThis.blockMicrophone = false; });
+    await page.getByText('正在聆听', { exact: true }).waitFor();
+    assert.deepEqual([...wss.clients], [original]);
+    console.log('PASS: Microphone backpressure clears on the same live connection.');
+  }
   needTurn = true;
   await page.getByText('你：hello', { exact: true }).waitFor();
   await waitForReply('你好，实时语音已经连接。');

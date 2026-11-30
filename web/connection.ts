@@ -3,6 +3,7 @@ import { readCredential, writeCredential } from "./credential-storage";
 import { HistoryCache } from "../desktop/renderer/chat/services/history-cache";
 export interface WebConnection {
   api: string;
+  tokenInHeader?: boolean;
   token: string;
   relaySecret: string;
   name: string;
@@ -87,6 +88,7 @@ export async function deploymentConnection(connection: WebConnection) {
       return {
         ...connection,
         api: (deployment.apiBase || location.origin) + "/loom-api",
+        tokenInHeader: true,
       };
   } catch {
     /* Static hosts can use a CORS-enabled Loom directly. */

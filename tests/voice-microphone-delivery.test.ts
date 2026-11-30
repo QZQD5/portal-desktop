@@ -100,7 +100,7 @@ it('closes the warming detector on connection failure and releases both resource
   expect(f.onEvent).not.toHaveBeenCalledWith({ type: 'desktop.voice', state: 'ready' });
 });
 
-it.each([[0, false], [60, false], [120, false], [120, true]] as const)(
+it.each([[0, false], [60, false], [120, false], [120, true], [1500, false]] as const)(
   'preserves microphone PCM with a %i ms IPC delay (every packet: %s)', async (delay, everyPacket) => {
   const delivered: Buffer[] = [];
   const mic = await capture(async event => {
@@ -110,9 +110,10 @@ it.each([[0, false], [60, false], [120, false], [120, true]] as const)(
     }
     return true;
   });
-  const expected = Buffer.alloc(50 * 128 * 2);
-  for (let i = 0; i < 50; i++) {
-    const amplitude = (i + 1) / 64;
+  const frameCount = delay >= 1000 ? 225 : 50;
+  const expected = Buffer.alloc(frameCount * 128 * 2);
+  for (let i = 0; i < frameCount; i++) {
+    const amplitude = (i + 1) / 256;
     mic.frame(amplitude);
     for (let j = 0; j < 128; j++) expected.writeInt16LE(Math.trunc(amplitude * 0x7fff), (i * 128 + j) * 2);
     await vi.advanceTimersByTimeAsync(8);
@@ -164,6 +165,23 @@ it('delivers the last microphone samples before finishing dictation and discards
   await session.stop();
 });
 
+it('fails a finishing dictation within ten seconds when the last audio cannot be sent', async () => {
+  const mic = microphone(async () => false);
+  const api = { ...mic.api, finishDictation: vi.fn(async () => '残缺的草稿') };
+  const session = new VoiceSession(api, () => {}, 'scene', 'dictation');
+  try {
+    await session.start();
+    await vi.advanceTimersByTimeAsync(0);
+    for (let i = 0; i < 6; i++) mic.frame(0.25);
+    const rejected = vi.fn();
+    const finishing = session.finishDictation().catch(rejected);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(rejected).toHaveBeenCalledWith(expect.any(Error));
+    expect(api.finishDictation).not.toHaveBeenCalled();
+    await finishing;
+  } finally { await session.stop(); }
+});
+
 it('discards a late dictation result after cancelling the recording', async () => {
   const mic = microphone(async () => true);
   let resolve!: (value: string) => void;
@@ -185,7 +203,7 @@ it('discards a late dictation result after cancelling the recording', async () =
   expect(api.stop).toHaveBeenCalledTimes(1);
 });
 
-it.each(['mute', 'disconnect'])('discards queued audio across %s including a pending refusal', async boundary => {
+it.each(['mute', 'disconnect', 'redial'])('discards queued audio across %s including a pending refusal', async boundary => {
   let decline!: (value: boolean) => void;
   const attempts: number[] = [];
   const mic = await capture(async event => {
@@ -196,21 +214,91 @@ it.each(['mute', 'disconnect'])('discards queued audio across %s including a pen
   });
   for (let i = 0; i < 10; i++) mic.frame(0.25);
   if (boundary === 'mute') { mic.session.mute(true); mic.session.mute(false); }
-  else mic.receive({ type: 'desktop.voice', state: 'stopped' });
+  else if (boundary === 'disconnect') mic.receive({ type: 'desktop.voice', state: 'stopped' });
+  else {
+    await mic.session.stop();
+    await mic.session.start();
+    await vi.advanceTimersByTimeAsync(0);
+  }
   for (let i = 0; i < 5; i++) mic.frame(0.5);
   decline(false);
   await vi.advanceTimersByTimeAsync(120);
-  expect(attempts).toEqual(boundary === 'mute' ? [8191, 16383] : [8191]);
+  expect(attempts).toEqual(boundary === 'disconnect' ? [8191] : [8191, 16383]);
   await mic.session.stop();
 });
 
-it('ends capture on sustained backpressure instead of sending a stale or clipped utterance', async () => {
-  const mic = await capture(async () => false);
-  for (let i = 0; i < 135; i++) { mic.frame(0.5); await vi.advanceTimersByTimeAsync(8); }
-  const errors = mic.onEvent.mock.calls.map(([e]) => e).filter(e => e.type === 'desktop.voice' && e.state === 'error');
-  expect(errors).toHaveLength(1);
-  expect(errors[0].message).toContain('发送积压');
-  expect(mic.api.stop).toHaveBeenCalledTimes(1);
+it('pauses live input at capacity, drains the accepted PCM and resumes on the same call', async () => {
+  let blocked = true;
+  const accepted: Buffer[] = [];
+  const mic = await capture(async event => {
+    if (event.type !== 'input_audio_buffer.append') return true;
+    if (blocked) return false;
+    accepted.push(Buffer.from(String(event.audio), 'base64'));
+    return true;
+  });
+  const states = () => mic.onEvent.mock.calls.map(([event]) => event)
+    .filter(event => event.type === 'desktop.microphone').map(event => event.state);
+  try {
+    for (let i = 0; i < 750 && !states().includes('backpressure'); i++) {
+      mic.frame(0.25);
+      await vi.advanceTimersByTimeAsync(8);
+    }
+    expect(states().at(-1)).toBe('backpressure');
+    for (let i = 0; i < 25; i++) { mic.frame(0.75); await vi.advanceTimersByTimeAsync(8); }
+    expect(mic.api.stop).not.toHaveBeenCalled();
+    expect(accepted).toHaveLength(0);
+    blocked = false;
+    await vi.advanceTimersByTimeAsync(400);
+    expect(states().at(-1)).toBe('ready');
+    for (let i = 0; i < 5; i++) { mic.frame(0.5); await vi.advanceTimersByTimeAsync(8); }
+    const backlogSamples = 16000 * 5;
+    const expected = Buffer.alloc((backlogSamples + 640) * 2);
+    for (let i = 0; i < expected.length / 2; i++) expected.writeInt16LE(i < backlogSamples ? 8191 : 16383, i * 2);
+    expect(Buffer.concat(accepted).equals(expected)).toBe(true);
+    expect(mic.api.start).toHaveBeenCalledOnce();
+    expect(mic.api.stop).not.toHaveBeenCalled();
+  } finally { await mic.session.stop(); }
+});
+
+it('does not return a dictation draft that lost input to a full buffer', async () => {
+  let blocked = true;
+  const mic = microphone(async () => !blocked);
+  const api = { ...mic.api, finishDictation: vi.fn(async () => '残缺的草稿') };
+  const session = new VoiceSession(api, () => {}, 'scene', 'dictation');
+  try {
+    await session.start();
+    await vi.advanceTimersByTimeAsync(0);
+    for (let i = 0; i < 750; i++) { mic.frame(0.25); await vi.advanceTimersByTimeAsync(8); }
+    blocked = false;
+    await vi.advanceTimersByTimeAsync(400);
+    await expect(session.finishDictation()).rejects.toThrow();
+    expect(api.finishDictation).not.toHaveBeenCalled();
+  } finally { await session.stop(); }
+});
+
+it('can mute during a backpressure pause and resume with only fresh microphone input', async () => {
+  let blocked = true;
+  const accepted: Buffer[] = [];
+  const mic = await capture(async event => {
+    if (event.type !== 'input_audio_buffer.append') return true;
+    if (blocked) return false;
+    accepted.push(Buffer.from(String(event.audio), 'base64'));
+    return true;
+  });
+  try {
+    for (let i = 0; i < 750; i++) { mic.frame(0.25); await vi.advanceTimersByTimeAsync(8); }
+    expect(mic.onEvent).toHaveBeenCalledWith({ type: 'desktop.microphone', state: 'backpressure' });
+    mic.session.mute(true);
+    blocked = false;
+    await vi.advanceTimersByTimeAsync(400);
+    mic.session.mute(false);
+    for (let i = 0; i < 5; i++) { mic.frame(0.5); await vi.advanceTimersByTimeAsync(8); }
+    const expected = Buffer.alloc(640 * 2);
+    for (let i = 0; i < expected.length; i += 2) expected.writeInt16LE(16383, i);
+    expect(Buffer.concat(accepted).equals(expected)).toBe(true);
+    expect(mic.onEvent.mock.calls.map(([event]) => event).filter(event => event.type === 'desktop.microphone').at(-1)?.state).toBe('ready');
+    expect(mic.api.stop).not.toHaveBeenCalled();
+  } finally { await mic.session.stop(); }
 });
 
 it('reports an IPC failure without repeating a packet whose acceptance is unknown', async () => {
