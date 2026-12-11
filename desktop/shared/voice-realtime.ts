@@ -1,5 +1,6 @@
 import catalog from '../../audio-agent-gateway/gateway/resources/tools.json';
-import type { VoiceCallTranscriptRow, VoiceEvent } from './voice';
+import { DEFAULT_VOICE_PREFERENCES, voiceSessionRequest, type VoiceCallTranscriptRow, type VoiceEvent, type VoiceSpeakerPreferences } from './voice';
+import type { VoiceTasks } from './voice-tasks';
 
 export interface VoiceWireHandlers {
   open(): void;
@@ -37,9 +38,11 @@ export interface RealtimeVoiceOptions {
   tools?: readonly VoiceTool[];
   runTool?(call: VoiceToolCall): Promise<unknown>;
   dictation?: boolean;
+  outputPreferences?: VoiceSpeakerPreferences;
   history?(): readonly HistoryMessage[] | Promise<readonly HistoryMessage[]>;
   instructions?: string;
   context?(): Record<string, unknown>;
+  taskContext?: VoiceTasks['taskContext'];
   captureTargets?(): readonly string[];
   onCallMemory?(callId: string, transcript: readonly VoiceCallTranscriptRow[]): void;
 }
@@ -90,7 +93,7 @@ function remember(set: Set<string>, value: string) {
 }
 
 /** Seeduplex sends little-endian Float32. Playback consumes little-endian signed PCM16. */
-function decodeProviderAudio(encoded: string) {
+export function decodeProviderAudio(encoded: string) {
   const raw = atob(encoded);
   if (raw.length % 4) throw new Error('语音服务返回的音频帧无效。');
   const source = new DataView(Uint8Array.from(raw, char => char.charCodeAt(0)).buffer);
@@ -138,6 +141,7 @@ export class RealtimeVoice {
   private waitForTurn = false;
   private requireResponseStart = false;
   private responsePending = false;
+  private sentTaskContext?: string;
   private callTranscript?: { id: string; rows: VoiceCallTranscriptRow[] };
   private dictation?: {
     segments: Map<string, Turn>;
@@ -181,26 +185,20 @@ export class RealtimeVoice {
         let instructions = '用户正在口述输入，请保持安静。';
         if (!this.dictation) {
           const { locale, timeZone } = Intl.DateTimeFormat().resolvedOptions();
-          const context = JSON.stringify({ locale, time_zone: timeZone, ...this.options.context?.() }).replace(/</g, '\\u003c');
+          const tasks = this.options.taskContext?.();
+          const runtime = this.options.context?.();
+          this.sentTaskContext = JSON.stringify(tasks);
+          const context = JSON.stringify({
+            locale, time_zone: timeZone, ...runtime, being_tasks: tasks?.length ? tasks : undefined,
+          }).replace(/</g, '\\u003c');
           instructions = (this.options.instructions || defaultPrompt) + '\n<runtime_context>' + context + '</runtime_context>';
+          if (this.options.taskContext)
+            instructions += '\nbeing_tasks 是当前场景的任务背景，后续更新替换这份快照。用户追问某项任务的进度、是否完成或最终结果时，即使刚播报过，也先用该 id 调用 get_agent_task_status，再依据回执回答。';
+          if (runtime?.being_memory)
+            instructions += '\nbeing_memory 是 Being 已确认的开场资料。自然使用其中的称呼、口吻和偏好，用户询问这些已知资料时可直接回答。以用户本轮的纠正为准，未提供的记忆仍向 Being 核实。';
         }
-        this.write({
-          type: 'session.create',
-          session: {
-            model: '1.2.6.1',
-            instructions,
-            audio: {
-              input: { format: { type: 'pcm', rate: 16000 } },
-              output: {
-                format: { type: 'pcm', rate: 24000 },
-                voice: 'zh_female_vv_jupiter_bigtts',
-                speed: 0,
-                loudness: 0,
-              },
-            },
-            tools: this.dictation ? [] : (this.options.tools || []).map(tool => ({ ...tool, type: 'function' })),
-          },
-        });
+        const tools = this.dictation ? [] : this.options.tools?.map(tool => ({ ...tool, type: 'function' }));
+        this.write(voiceSessionRequest(this.options.outputPreferences ?? DEFAULT_VOICE_PREFERENCES, instructions, tools));
       },
       message: raw => {
         if (epoch !== this.epoch) return;
@@ -543,16 +541,29 @@ export class RealtimeVoice {
     this.playNext();
   }
 
+  private get idle() {
+    return this.ready && !this.active && !this.playing.size && !this.requested &&
+      !this.awaitingTranscript && !this.responsePending;
+  }
+
+  refreshTaskContext() {
+    // A function result can still be awaiting its spoken continuation between two provider replies.
+    if (!this.idle || this.dictation || !this.options.taskContext || (this.turn.text && !this.waitForTurn)) return;
+    const snapshot = JSON.stringify(this.options.taskContext());
+    if (snapshot === this.sentTaskContext) return;
+    this.waitForTurn = this.requireResponseStart = true;
+    if (this.write({ type: 'conversation.item.create', items: [
+      { id: crypto.randomUUID(), type: 'message', role: 'user', content: [
+        { type: 'input_text', text: '后台更新 being_tasks（仅作背景，静默记录）：' + snapshot },
+      ] },
+      { id: crypto.randomUUID(), type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '收到。' }] },
+    ] })) this.sentTaskContext = snapshot;
+  }
+
   private playNext() {
-    if (
-      !this.ready ||
-      this.active ||
-      this.playing.size ||
-      this.requested ||
-      this.awaitingTranscript ||
-      this.responsePending
-    )
-      return;
+    if (!this.idle) return;
+    this.refreshTaskContext();
+    if (!this.ready) return;
     this.requested = this.announcements.shift();
     if (this.requested) {
       this.waitForTurn = false;

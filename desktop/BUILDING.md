@@ -60,6 +60,8 @@ npm run build:portal
 
 桌面渲染进程用随包提供的 Silero ONNX 模型和 WebAssembly 在本机检测人声。Electron 主进程使用已配对的 Loom 凭据连接 Being 语音代理，同时管理文字流、语音转写和本地历史。语音推理在云端进行，桌面启动与打包均无需安装 Python Gateway、PyTorch 或 PyInstaller。
 
+在 **设置 → Being → 通话音色** 可以为本机配对的每个 Being 选择预设音色，调整回复的语速（0.5–2 倍）和音量（50%–200%）。点「试听」会通过通话网关朗读一段短句，可以在保存前听到当前选择的效果。保存后从下一通电话开始生效。旧版本选过预设的 Being 会保留原音色，使用标准语速和音量。曾选过个人音色的 Being 会自动恢复默认音色。
+
 需要调试旧 Python Gateway 时，在 `audio-agent-gateway/` 按该目录的 README 准备 Python 环境，手动运行 `python -m gateway --dev --port 3102`。另开终端进入仓库根目录，在该终端设置环境变量 `PORTAL_DESKTOP_GATEWAY_URL=http://127.0.0.1:3102`，再运行 `npm start`。独立评测的运行方式见该目录的 README。
 
 `npm run test:voice` 使用本机 Being 和语音服务 fixture 验证桌面语音链路。测试手动启动的 Python 路径可使用 `npm run test:voice -- --external`，并设置 `PORTAL_DESKTOP_GATEWAY_ROOT`、`PORTAL_DESKTOP_GATEWAY_PYTHON`。

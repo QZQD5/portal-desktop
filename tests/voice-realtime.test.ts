@@ -1,8 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { RealtimeVoice, voiceToolCatalog, type VoiceWireHandlers } from '../desktop/shared/voice-realtime';
+import { RealtimeVoice, voiceToolCatalog, type VoiceWireHandlers, type RealtimeVoiceOptions } from '../desktop/shared/voice-realtime';
 import type { VoiceCallTranscriptRow, VoiceEvent } from '../desktop/shared/voice';
 
-function opening(seedHistory = false, dictation = false) {
+function opening(seedHistory = false, dictation = false, taskContext?: RealtimeVoiceOptions['taskContext']) {
   const connections: VoiceWireHandlers[] = [];
   const wire: VoiceEvent[] = [],
     events: VoiceEvent[] = [];
@@ -17,6 +17,7 @@ function opening(seedHistory = false, dictation = false) {
   };
   const voice = new RealtimeVoice({
     dictation,
+    taskContext,
     connect(handlers) {
       connections.push(handlers);
       return socket;
@@ -48,6 +49,76 @@ async function call(seedHistory = false, dictation = false) {
 afterEach(() => vi.useRealTimers());
 
 const asr = 'conversation.item.input_audio_transcription.';
+
+it('seeds the task snapshot on each socket and silently reconciles changes during the handshake', async () => {
+  vi.useFakeTimers();
+  let progress = '正在核对第 20 页';
+  const c = opening(false, false, () => [{ id: 'task-1', objective: '核对报告', status: 'running', progress }]);
+  c.connections[0].open();
+  expect(c.wire[0]).toMatchObject({ session: { instructions: expect.stringContaining(progress) } });
+  progress = '已核对第 21 页';
+  c.voice.refreshTaskContext();
+  c.receive({ type: 'session.created' });
+  await c.joined;
+  c.voice.refreshTaskContext();
+  expect(c.wire.filter(e => e.type === 'conversation.item.create')).toEqual([expect.objectContaining({ items: [
+    expect.objectContaining({ role: 'user', content: [{ type: 'input_text', text: expect.stringContaining(progress) }] }),
+    expect.objectContaining({ role: 'assistant', content: [{ type: 'output_text', text: '收到。' }] }),
+  ] })]);
+  expect(c.wire.map(e => e.type)).toEqual(['session.create', 'input_audio_unmute.commit', 'conversation.item.create']);
+  c.receive({ type: 'conversation.item.added' });
+  c.receive({ type: 'response.output_text.done', response_id: 'unsolicited', text: '收到。' });
+  expect(c.events.some(e => e.type.startsWith('transcript.') || e.type === 'response.started')).toBe(false);
+
+  c.connections[0].close(1006);
+  progress = '已核对第 22 页';
+  c.voice.refreshTaskContext();
+  await vi.advanceTimersByTimeAsync(500);
+  c.connections[1].open();
+  c.receive({ type: 'session.created' });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(c.wire.filter(e => e.type === 'session.create').at(-1)).toMatchObject({
+    session: { instructions: expect.stringContaining(progress) },
+  });
+  expect(c.wire.filter(e => e.type === 'conversation.item.create')).toHaveLength(1);
+  c.voice.stop();
+  expect(c.onCallMemory).not.toHaveBeenCalled();
+});
+
+it('keeps only the latest task update while a reply is being spoken and excludes it from the call transcript', async () => {
+  let progress = '第一页';
+  const c = opening(false, false, () => [{ id: 'task-1', objective: '读报告', status: 'running', progress }]);
+  c.connections[0].open();
+  c.receive({ type: 'session.created' });
+  await c.joined;
+  c.receive({ type: asr + 'completed', item_id: 'q', text: '你好' });
+  c.receive({ type: 'response.output_audio.delta', response_id: 'r', audio: 'AAAAAA==' });
+  progress = '第二页';
+  c.voice.refreshTaskContext();
+  c.receive({ type: 'response.output_text.done', response_id: 'r', text: '你好呀' });
+  c.receive({ type: 'response.output_audio.done', response_id: 'r' });
+  progress = '第三页';
+  c.voice.refreshTaskContext();
+  expect(c.wire.some(e => e.type === 'conversation.item.create')).toBe(false);
+  c.voice.send({ type: 'playback.ended', responseId: 'r' });
+  expect(c.wire.filter(e => e.type === 'conversation.item.create')).toHaveLength(1);
+  expect(JSON.stringify(c.wire.at(-1))).toContain('第三页');
+  expect(c.wire.some(e => e.type === 'response.cancel')).toBe(false);
+  c.voice.stop();
+  expect(c.onCallMemory.mock.calls[0][1].map(row => row.content)).toEqual(['你好', '你好呀']);
+});
+
+it('does not read or sync Being tasks for dictation', async () => {
+  const tasks = vi.fn(() => []);
+  const c = opening(false, true, tasks);
+  c.connections[0].open();
+  c.receive({ type: 'session.created' });
+  await c.joined;
+  c.voice.refreshTaskContext();
+  expect(tasks).not.toHaveBeenCalled();
+  expect(c.wire.map(e => e.type)).toEqual(['session.create', 'input_audio_unmute.commit']);
+  c.voice.stop();
+});
 
 it('submits final lines in speaking order, including fillers and spoken task results, once at hangup', async () => {
   const c = await call();

@@ -14,6 +14,7 @@ import {
   cancelChildTasks,
   observeChildTool,
   pendingChildren,
+  terminalChild,
   type ChildReceipt,
 } from './subagent-receipts';
 
@@ -24,6 +25,7 @@ interface Task {
   scene: ChatScene;
   objective: string;
   message: string;
+  writesMemory?: true;
   status: TaskStatus;
   createdAt: number;
   startedAt?: number;
@@ -51,6 +53,8 @@ interface Options {
   write?(key: string, value: unknown): void;
   onTask?(task: Task): void;
   onCallMemoryError?(callId: string, message: string): void;
+  /** Settled means the local write has ended; Heart may still be processing an accepted request. */
+  onMemoryChange?(phase: 'pending' | 'settled'): void;
   history?(): readonly { role: string; content: string }[];
   /** Desktop chat already discovers callback streams. Browsers poll while a child is outstanding. */
   callbackHost?: boolean;
@@ -76,6 +80,24 @@ const pending = (task: Task) => open(task) || task.status === 'scheduled' || tas
 const fail = (message: string) => ({ status: 'error', message });
 const textTarget = (text: { stream_id: string; order?: number }) =>
   'text:' + (text.order ?? '') + ':' + text.stream_id;
+
+function taskProgress(task: Task) {
+  const children = Object.values(task.being?.subagents ?? {});
+  if (children.length) {
+    const done = children.filter(status => status === 'done').length;
+    const ended = children.filter(terminalChild).length;
+    return `子任务共 ${children.length} 项，成功 ${done} 项，其他已结束 ${ended - done} 项，待结束 ${children.length - ended} 项。`;
+  }
+  // Activity text and tool arguments can include reasoning, local files and credentials.
+  let toolName = '', replies = 0;
+  for (const entry of task.activity) {
+    if (entry.type === 'tool') toolName = entry.name ?? '';
+    if (entry.type === 'tool-result') replies++;
+  }
+  const latest = /^[a-z][a-z0-9_.:-]{0,63}$/i.test(toolName) && !sensitiveVoiceText.test(toolName)
+    ? `最近调用 ${toolName}。` : '';
+  return latest + (replies ? `已收到 ${replies} 次工具返回。` : '');
+}
 
 /** One Being and scene own the task queue, including work still running after hangup. */
 export class VoiceTasks {
@@ -105,6 +127,7 @@ export class VoiceTasks {
           task =>
             task?.scene?.scene_id === options.scene().scene_id &&
             typeof task.id === 'string' &&
+            typeof task.objective === 'string' &&
             typeof task.message === 'string' &&
             Array.isArray(task.activity),
         )
@@ -115,6 +138,7 @@ export class VoiceTasks {
     for (const task of this.tasks.filter(open)) this.enqueue(task);
     this.pendingCalls = this.readPendingCalls().map(call => ({ ...call, persisted: true }));
     this.knownCalls = new Set(this.pendingCalls.map(call => call.id));
+    if (this.memoryPending) this.options.onMemoryChange?.('pending');
     this.queueCallMemory();
     this.armScheduler();
     this.watchCallbacks();
@@ -122,6 +146,10 @@ export class VoiceTasks {
   private changed(task: Task, type: string) {
     if (this.lifetime.signal.aborted) return;
     this.options.save?.(this.tasks);
+    if (task.writesMemory) {
+      if (type === 'task.accepted') this.options.onMemoryChange?.('pending');
+      else if (!pending(task) && type === 'task.' + task.status) this.options.onMemoryChange?.('settled');
+    }
     this.options.onTask?.(task);
     if (this.listening) this.options.emit({ type, task: { ...task } });
   }
@@ -174,7 +202,11 @@ export class VoiceTasks {
     this.knownCalls.add(callId);
     const call = { id: callId, transcript };
     this.pendingCalls.push({ ...call, persisted: this.persistCall(call) });
+    this.options.onMemoryChange?.('pending');
     this.queueCallMemory();
+  }
+  get memoryPending() {
+    return this.memoryScheduled || this.pendingCalls.length > 0 || this.tasks.some(task => task.writesMemory && pending(task));
   }
   private queueCallMemory() {
     if (this.memoryScheduled || this.lifetime.signal.aborted || !this.pendingCalls.length) return;
@@ -250,6 +282,7 @@ export class VoiceTasks {
           this.options.onCallMemoryError?.(call.id, retryDelay ? '语音记录仍待提交。' : '语音记忆请求的提交结果未知。');
       } finally {
         this.memoryScheduled = false;
+        if (!this.pendingCalls.length && !this.lifetime.signal.aborted) this.options.onMemoryChange?.('settled');
         if (this.pendingCalls.length && !this.lifetime.signal.aborted)
           this.memoryTimer = setTimeout(() => this.queueCallMemory(), Math.min(2_147_483_647, retryDelay));
       }
@@ -281,6 +314,24 @@ export class VoiceTasks {
   }
   childStates(): Record<string, string> {
     return Object.assign({}, ...this.tasks.map(task => task.being?.subagents || {}));
+  }
+  private recentFinished() {
+    return this.tasks
+      .filter(task => !pending(task))
+      .reverse()
+      .sort((a, b) => (b.completedAt ?? b.createdAt) - (a.completedAt ?? a.createdAt))
+      .slice(0, 2);
+  }
+  taskContext() {
+    const active = this.tasks.filter(pending).reverse();
+    const inFlight = (task: Task) => task.status === 'running' || task.status === 'delegated';
+    active.sort((a, b) => Number(inFlight(b)) - Number(inFlight(a)));
+    return [...active.slice(0, 4), ...this.recentFinished()].map(task => ({
+      id: task.id,
+      objective: sensitiveVoiceText.test(task.objective) ? '含敏感信息的任务' : task.objective.slice(0, 160),
+      status: task.status,
+      progress: taskProgress(task),
+    }));
   }
   cancellableIds() {
     const ids = this.tasks.filter(pending).map(task => task.id);
@@ -454,21 +505,26 @@ export class VoiceTasks {
               ? task.streamId === args.stream_id && open(task)
               : pending(task),
       );
-    if (name === 'get_agent_task_status')
+    if (name === 'get_agent_task_status') {
+      const recent = !args.task_id && !args.series_id && !args.stream_id && !args.list_all
+        ? this.recentFinished().slice(0, 1) : [];
       return {
         active_count: targets.filter(pending).length + Number(!!textWork && !args.task_id),
         textWork: args.task_id ? undefined : textWork,
         queued_count: targets.filter(task => task.status === 'queued').length,
-        tasks: targets.slice(-32).map(({ id, objective, result, error, status, schedule }) => ({
-          id,
-          objective,
-          result,
-          error,
-          status,
-          series_id: schedule?.seriesId,
-          execute_at: schedule?.executeAt,
+        tasks: [...targets, ...recent].slice(-32).map(task => ({
+          id: task.id,
+          objective: sensitiveVoiceText.test(task.objective) ? '含敏感信息的任务' : task.objective,
+          result: task.result,
+          result_is_final: task.status === 'completed',
+          error: task.error,
+          status: task.status,
+          progress: taskProgress(task),
+          series_id: task.schedule?.seriesId,
+          execute_at: task.schedule?.executeAt,
         })),
       };
+    }
     const objective = typeof args.objective === 'string' ? args.objective.trim() : '';
     if (name === 'spawn_thinking' || name === 'update_being_memory') {
       const prior = this.tasks.find(task => task.turnId === call.turnId && !task.schedule);
@@ -491,6 +547,7 @@ export class VoiceTasks {
         turnId: call.turnId,
         scene: this.options.scene(),
         objective,
+        ...(name === 'update_being_memory' && { writesMemory: true }),
         message,
         status: 'queued',
         result: '',

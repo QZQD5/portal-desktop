@@ -1,4 +1,56 @@
 export type VoiceEvent = { type: string; [key: string]: unknown };
+export const VOICE_CLONE_PREVIEW_TEXT = '你好，这是我的通话音色。很高兴和你聊天。';
+export const DEFAULT_CALL_VOICE = 'zh_female_vv_jupiter_bigtts';
+export const VOICE_PRESETS = [
+  { id: 'zh_female_vv_uranus_bigtts', name: '灵动女声', group: '日常交谈' },
+  { id: 'zh_female_xiaohe_uranus_bigtts', name: '亲切聊天女声', group: '日常交谈' },
+  { id: 'zh_female_shuangkuaisisi_uranus_bigtts', name: '爽朗女声', group: '日常交谈' },
+  { id: 'zh_female_tianmeixiaoyuan_uranus_bigtts', name: '清甜女声', group: '日常交谈' },
+  { id: 'zh_female_cancan_uranus_bigtts', name: '知性女声', group: '日常交谈' },
+  { id: 'zh_female_gaolengyujie_uranus_bigtts', name: '清冷成熟女声', group: '日常交谈' },
+  { id: 'zh_female_gufengshaoyu_uranus_bigtts', name: '古风少女声', group: '角色音色' },
+  { id: 'zh_female_wenroumama_uranus_bigtts', name: '温柔妈妈声', group: '日常交谈' },
+  { id: 'ICL_uranus_zh_female_heainainai_tob', name: '慈祥奶奶声', group: '角色音色' },
+  { id: 'zh_female_xiaoxue_uranus_bigtts', name: '绘本讲读女声', group: '故事讲述' },
+  { id: 'zh_male_m191_uranus_bigtts', name: '清爽沉稳男声', group: '日常交谈' },
+  { id: 'zh_male_taocheng_uranus_bigtts', name: '轻快聊天男声', group: '日常交谈' },
+  { id: 'ICL_uranus_zh_male_chunhoudiyin_tob', name: '醇厚男低音', group: '日常交谈' },
+  { id: 'ICL_uranus_zh_male_zhenbiandiyu_tob', name: '耳边低语男声', group: '日常交谈' },
+  { id: 'zh_male_cixingjieshuonan_uranus_bigtts', name: '磁性解说男声', group: '故事讲述' },
+  { id: 'zh_male_xuanyijieshuo_uranus_bigtts', name: '悬疑旁白男声', group: '故事讲述' },
+  { id: 'zh_male_yizhipiannan_uranus_bigtts', name: '经典译制片男声', group: '故事讲述' },
+  { id: 'ICL_uranus_zh_male_youmodaye_tob', name: '诙谐大爷声', group: '角色音色' },
+  { id: 'zh_male_naiqimengwa_uranus_bigtts', name: '奶气童声', group: '角色音色' },
+  { id: 'ICL_uranus_zh_male_jijiazhineng_tob', name: '机甲电子音', group: '角色音色' },
+] as const;
+export interface VoiceSpeakerPreferences {
+  selectedId: string;
+  speed: number;
+  loudness: number;
+}
+export type VoiceSpeakerUpdate = Partial<VoiceSpeakerPreferences> | string;
+export const VOICE_ADJUSTMENT_MIN = -50;
+export const VOICE_ADJUSTMENT_MAX = 100;
+export const DEFAULT_VOICE_PREFERENCES: VoiceSpeakerPreferences = { selectedId: DEFAULT_CALL_VOICE, speed: 0, loudness: 0 };
+export const VOICE_PREVIEW_TEXT = '你好，很高兴和你聊天。今天想从哪里开始？';
+export function voiceSessionRequest(
+  { selectedId, speed, loudness }: VoiceSpeakerPreferences,
+  instructions?: string,
+  tools: readonly { name: string; type: string; parameters?: object }[] = [],
+) {
+  return {
+    type: 'session.create',
+    session: {
+      model: '1.2.6.1',
+      ...(instructions && { instructions }),
+      audio: {
+        input: { format: { type: 'pcm', rate: 16000 } },
+        output: { format: { type: 'pcm', rate: 24000 }, voice: selectedId, speed, loudness },
+      },
+      tools,
+    },
+  };
+}
 export interface VoiceCallTranscriptRow {
   role: 'user' | 'assistant';
   content: string;
@@ -96,6 +148,9 @@ export function isVoiceState(value: unknown): value is VoiceState {
 }
 export interface VoiceAPI {
   localActivity?: boolean;
+  speakerPreferences?(endpoint: string, update?: VoiceSpeakerUpdate): Promise<VoiceSpeakerPreferences>;
+  speakerPreviewAccess?(endpoint: string): Promise<string>;
+  releaseSpeakerPreview?(key: string): Promise<void>;
   start(mode?: 'dictation'): Promise<void>;
   finishDictation?(): Promise<string>;
   stop(): Promise<void>;

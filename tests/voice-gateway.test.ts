@@ -1,13 +1,16 @@
 import { expect, it, vi } from 'vitest';
 import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { WebSocketServer } from 'ws';
 import { VoiceGateway, type GatewayOptions } from '../desktop/main/voice/gateway';
 import { parseConnection } from '../desktop/main/chat/connection';
+import { NativeHistory } from '../desktop/main/chat/native-history';
 import { ChatSessions } from '../desktop/main/chat/scene';
-import type { VoiceEvent } from '../desktop/shared/voice';
+import { DEFAULT_CALL_VOICE, DEFAULT_VOICE_PREFERENCES, voiceSessionRequest, VOICE_PRESETS, VOICE_PREVIEW_TEXT, type VoiceEvent } from '../desktop/shared/voice';
 
 const scene = { scene_id: 'fixture-scene', scene_meta: { client: 'desktop', scene_label: 'Fixture' } };
 async function options(env: NodeJS.ProcessEnv): Promise<GatewayOptions> {
@@ -17,6 +20,187 @@ async function options(env: NodeJS.ProcessEnv): Promise<GatewayOptions> {
     emit: () => {},
   };
 }
+
+it('isolates a speaker preview from dictation and rejects mismatched accounts and unsupported session bodies before dialing', async () => {
+  const provider = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await once(provider, 'listening');
+  const opts = await options({ PORTAL_DESKTOP_VOICE_PROVIDER_URL: 'ws://127.0.0.1:' + (provider.address() as { port: number }).port, DOUBAO_API_KEY: 'fixture' });
+  const gateway = new VoiceGateway(opts);
+  const body = voiceSessionRequest({ selectedId: VOICE_PRESETS[2].id, speed: 15, loudness: -25 });
+  const endpoint = opts.binding()!.connection.endpoint;
+  const request = (data: object = body, owner = endpoint) => new Request('beings://desktop/v1/realtime/fixture', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Portal-Being-Endpoint': owner }, body: JSON.stringify(data),
+  });
+  const spoken: string[] = [];
+  provider.on('connection', peer => peer.on('message', raw => {
+    const event = JSON.parse(raw.toString());
+    if (event.type === 'session.create') peer.send('{"type":"session.created"}');
+    if (event.type === 'speech_text_buffer.commit') spoken.push(event.text);
+  }));
+  try {
+    expect((await gateway.previewSpeaker(request(body, 'https://being.example/other'))).status).toBe(403);
+    expect((await gateway.previewSpeaker(request({ ...body, customInstruction: 'read this' }))).status).toBe(400);
+    expect(provider.clients.size).toBe(0);
+    const preview = gateway.previewSpeaker(request());
+    await vi.waitFor(() => expect(spoken).toEqual([VOICE_PREVIEW_TEXT]));
+    const [peer] = provider.clients;
+    const closed = once(peer, 'close', { signal: AbortSignal.timeout(3000) });
+    await gateway.start('dictation');
+    expect((await preview).status).toBe(499);
+    await closed;
+    expect((await gateway.previewSpeaker(request())).status).toBe(409);
+    expect(provider.clients.size).toBe(1);
+    expect(gateway.speakerPreferences(endpoint)).toEqual(DEFAULT_VOICE_PREFERENCES);
+  } finally {
+    await gateway.shutdown();
+    for (const peer of provider.clients) peer.terminate();
+    await new Promise<void>(resolve => provider.close(() => resolve()));
+  }
+});
+
+it('preserves the preview provider’s failed HTTP handshake, including the raw body and content type', async () => {
+  const body = '{"reason":"test rate limit"}';
+  const server = createServer();
+  server.on('upgrade', (_request, socket) => {
+    socket.end('HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/problem+json\r\nContent-Length: ' +
+      Buffer.byteLength(body) + '\r\nConnection: close\r\n\r\n' + body);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const opts = await options({ PORTAL_DESKTOP_VOICE_PROVIDER_URL: 'ws://127.0.0.1:' + (server.address() as { port: number }).port, DOUBAO_API_KEY: 'fixture' });
+  const gateway = new VoiceGateway(opts);
+  try {
+    const response = await gateway.previewSpeaker(new Request('beings://desktop/v1/realtime/fixture', {
+      method: 'POST', headers: { 'X-Portal-Being-Endpoint': opts.binding()!.connection.endpoint },
+      body: JSON.stringify(voiceSessionRequest(DEFAULT_VOICE_PREFERENCES)),
+    }));
+    expect(response.status).toBe(429);
+    expect(response.headers.get('Content-Type')).toBe('application/problem+json');
+    expect(await response.text()).toBe(body);
+  } finally {
+    await gateway.shutdown();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it('opens with the paired Being’s saved memory across scenes and restarts, without exporting a chat bubble', async () => {
+  const exports: string[] = [];
+  const server = createServer(async (request, response) => {
+    if (request.method !== 'POST') { response.writeHead(204).end(); return; }
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    const { scene_id, message } = JSON.parse(body);
+    const id = scene_id.slice('voice-opening-'.length);
+    if (!scene_id.startsWith('voice-opening-') || !message.includes(id)) { response.writeHead(400).end(); return; }
+    exports.push(scene_id);
+    const profile = { export_id: id, role: '阅读搭档', user_address: '阿远', speaking_style: '', preferences: [], agreements: [] };
+    response.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(
+      'event: content_block_delta\ndata: ' + JSON.stringify({ delta: { text: JSON.stringify(profile) } }) +
+      '\n\nevent: message_stop\ndata: {}\n\n');
+  });
+  const provider = new WebSocketServer({ server });
+  const openings: { scene: { scene_id: string }; being_memory?: { user_address: string } }[] = [];
+  provider.on('connection', peer => peer.on('message', raw => {
+    const event = JSON.parse(raw.toString());
+    if (event.type !== 'session.create') return;
+    const context = event.session.instructions.match(/<runtime_context>(\{[^\n]*\})<\/runtime_context>/);
+    openings.push(JSON.parse(context[1]));
+    peer.send('{"type":"session.created"}');
+  }));
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const host = '127.0.0.1:' + (server.address() as { port: number }).port;
+  const opts = await options({ PORTAL_DESKTOP_VOICE_PROVIDER_URL: 'ws://' + host, DOUBAO_API_KEY: 'fixture' });
+  const endpoint = 'http://' + host + '/fixture/?token=';
+  let paired = parseConnection(endpoint + 'first-fixture'), selected = scene;
+  opts.binding = () => ({ connection: paired, scene: selected });
+  const encrypt = vi.fn((value: string) => Buffer.from(value).reverse());
+  const decrypt = vi.fn((value: Buffer) => Buffer.from(value).reverse().toString());
+  opts.secretStorage = { isEncryptionAvailable: () => true, encryptString: encrypt, decryptString: decrypt };
+  let gateway = new VoiceGateway(opts);
+  try {
+    await gateway.ensure();
+    await vi.waitFor(() => expect(encrypt).toHaveBeenCalledOnce(), { timeout: 9_000 });
+    await gateway.start();
+    expect(openings[0]).toMatchObject({ scene, being_memory: { user_address: '阿远' } });
+    expect(await (await gateway.request('/api/history')).json()).toMatchObject({ messages: [] });
+
+    gateway.disconnect();
+    selected = { ...scene, scene_id: 'another-scene' };
+    await gateway.start();
+    expect(openings[1]).toMatchObject({ scene: selected, being_memory: { user_address: '阿远' } });
+    await gateway.shutdown();
+
+    gateway = new VoiceGateway(opts);
+    await gateway.start();
+    expect(decrypt).toHaveBeenCalledOnce();
+    expect(openings[2].being_memory?.user_address).toBe('阿远');
+    gateway.disconnect();
+    paired = parseConnection(endpoint + 'second-fixture');
+    await gateway.syncBinding();
+    await gateway.start();
+    expect(openings[3].being_memory).toBeUndefined();
+    expect(exports).toHaveLength(1);
+  } finally {
+    await gateway.shutdown();
+    for (const peer of provider.clients) peer.terminate();
+    provider.close();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+}, 15_000);
+
+it('sends a scene’s tracked task at dial time and its subsequent Being result to the same call', async () => {
+  let finishTask!: () => void;
+  const held = new Promise<void>(resolve => { finishTask = resolve; });
+  const server = createServer(async (request, response) => {
+    if (request.method !== 'POST') { response.writeHead(204).end(); return; }
+    await held;
+    response.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(
+      'event: content_block_delta\ndata: {"delta":{"text":"核对完成"}}\n\nevent: message_stop\ndata: {}\n\n');
+  });
+  const provider = new WebSocketServer({ server });
+  const openings: string[] = [], updates: string[] = [];
+  provider.on('connection', peer => peer.on('message', raw => {
+    const event = JSON.parse(raw.toString());
+    if (event.type === 'session.create') {
+      openings.push(event.session.instructions);
+      peer.send('{"type":"session.created"}');
+    } else if (event.type === 'conversation.item.create') {
+      updates.push(JSON.stringify(event.items));
+    }
+  }));
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const host = '127.0.0.1:' + (server.address() as { port: number }).port;
+  const opts = await options({ PORTAL_DESKTOP_VOICE_PROVIDER_URL: 'ws://' + host, DOUBAO_API_KEY: 'fixture' });
+  const connection = parseConnection('http://' + host + '/fixture/?token=fixture-token');
+  let selected = scene;
+  opts.binding = () => ({ connection, scene: selected });
+  const store = new NativeHistory(opts.directory, connection.endpoint, [scene]);
+  const scope = createHash('sha256').update(connection.token).digest('hex');
+  store.set('native-voice-tasks:' + scope + ':' + scene.scene_id, [{
+    id: 'job-in-original-scene', turnId: 'turn', scene, objective: '核对库存',
+    message: '核对库存', createdAt: Date.now(), status: 'queued', result: '', activity: [],
+  }]);
+  store.db.close();
+  const gateway = new VoiceGateway(opts);
+  try {
+    await gateway.start();
+    expect(openings[0]).toContain('job-in-original-scene');
+    expect(openings[0]).toContain('核对库存');
+    finishTask();
+    await vi.waitFor(() => expect(updates.some(text => text.includes('job-in-original-scene') && text.includes('completed'))).toBe(true));
+    gateway.disconnect();
+    selected = { ...scene, scene_id: 'other-scene' };
+    await gateway.start();
+    expect(openings[1]).not.toContain('job-in-original-scene');
+  } finally {
+    finishTask();
+    await gateway.shutdown();
+    for (const peer of provider.clients) peer.terminate();
+    provider.close();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
 
 it.each(['hangup', 'switch Being'])('hands the entire finished call to its original Being and scene once (%s)', async end => {
   const posts: { url: URL; body: { scene_id: string; message: string } }[] = [];
@@ -121,6 +305,81 @@ it.each([401, 429, 503])('handles HTTP %i from the realtime handshake', async st
     await gateway.shutdown();
     for (const peer of upstream.clients) peer.terminate();
     await new Promise<void>(resolve => upstream.close(() => resolve()));
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it('migrates old voice settings and sends the selected preset, speed and loudness across calls and reconnects', async () => {
+  const outputs: { voice: string; speed: number; loudness: number }[] = [];
+  const defaultOutput = { format: { type: 'pcm', rate: 24000 }, voice: DEFAULT_CALL_VOICE, speed: 0, loudness: 0 };
+  const server = createServer((_request, response) => response.writeHead(204).end());
+  const provider = new WebSocketServer({ server });
+  provider.on('connection', peer => peer.on('message', raw => {
+    const message = JSON.parse(raw.toString());
+    if (message.type === 'session.create') {
+      outputs.push(message.session.audio.output);
+      peer.send('{"type":"session.created"}');
+    }
+  }));
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = '127.0.0.1:' + (server.address() as { port: number }).port;
+  const opts = await options({ PORTAL_DESKTOP_VOICE_PROVIDER_URL: 'ws://' + address, DOUBAO_API_KEY: 'fixture' });
+  const first = parseConnection('http://' + address + '/first/?token=fixture');
+  const second = parseConnection('http://' + address + '/second/?token=fixture');
+  let connection = first;
+  opts.binding = () => ({ connection, scene });
+  const custom = 'S_my_test_voice';
+  const firstHistory = new NativeHistory(opts.directory, first.endpoint, [scene]);
+  const secondHistory = new NativeHistory(opts.directory, second.endpoint, [scene]);
+  const preset = 'ICL_uranus_zh_male_jijiazhineng_tob';
+  const otherPreset = VOICE_PRESETS[0].id;
+  firstHistory.set('voice-speaker', { selectedId: custom, customId: custom });
+  secondHistory.set('voice-speaker', { selectedId: otherPreset, customId: custom });
+  let voice = new VoiceGateway(opts);
+  try {
+    // Start without opening settings, as a returning user would.
+    await voice.start();
+    expect(outputs).toEqual([defaultOutput]);
+    expect(firstHistory.get('voice-speaker')).toEqual(DEFAULT_VOICE_PREFERENCES);
+    expect(() => voice.speakerPreferences(first.endpoint, custom)).toThrow('预设音色');
+    const [original] = provider.clients;
+    for (const { id } of VOICE_PRESETS) {
+      expect(voice.speakerPreferences(first.endpoint, id)).toEqual({ ...DEFAULT_VOICE_PREFERENCES, selectedId: id });
+    }
+    expect(voice.speakerPreferences(first.endpoint, DEFAULT_CALL_VOICE)).toEqual(DEFAULT_VOICE_PREFERENCES);
+    voice.speakerPreferences(first.endpoint, { speed: -50, loudness: 100 });
+    voice.speakerPreferences(first.endpoint, { loudness: 30 });
+    const tuned = { selectedId: preset, speed: -50, loudness: 30 };
+    expect(voice.speakerPreferences(first.endpoint, preset)).toEqual(tuned);
+    expect(() => voice.speakerPreferences(first.endpoint, { speed: 101, loudness: 40 })).toThrow('语速');
+    expect(() => voice.speakerPreferences(first.endpoint, { selectedId: otherPreset, speed: 10, loudness: -51 })).toThrow('音量');
+    expect(() => voice.speakerPreferences(first.endpoint, { speed: 0.5 })).toThrow('语速');
+    expect(firstHistory.get('voice-speaker')).toEqual(tuned);
+    original.terminate();
+    await vi.waitFor(() => expect(outputs).toEqual([defaultOutput, defaultOutput]), { timeout: 5_000 });
+    await voice.shutdown();
+    connection = second;
+    voice = new VoiceGateway(opts);
+    await voice.start();
+    expect(outputs.at(-1)).toEqual({ ...defaultOutput, voice: otherPreset });
+    expect(secondHistory.get('voice-speaker')).toEqual({ ...DEFAULT_VOICE_PREFERENCES, selectedId: otherPreset });
+    const version = secondHistory.db.prepare('PRAGMA data_version');
+    const afterMigration = version.get();
+    expect(voice.speakerPreferences(second.endpoint)).toEqual({ ...DEFAULT_VOICE_PREFERENCES, selectedId: otherPreset });
+    expect(version.get()).toEqual(afterMigration);
+    expect(() => voice.speakerPreferences(first.endpoint, custom)).toThrow('Being 连接已更改');
+    await voice.shutdown();
+    connection = first;
+    voice = new VoiceGateway(opts);
+    await voice.start();
+    expect(outputs.at(-1)).toEqual({ ...defaultOutput, voice: preset, speed: -50, loudness: 30 });
+  } finally {
+    await voice.shutdown();
+    firstHistory.db.close();
+    secondHistory.db.close();
+    for (const peer of provider.clients) peer.terminate();
+    await new Promise<void>(resolve => provider.close(() => resolve()));
+    server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });

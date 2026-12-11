@@ -16,6 +16,7 @@ import { PluginCard } from '../../plugins/page';
 import { useManagerFocus } from '../../plugins/dsh/use-manager-focus';
 import { useModel } from '../../shared/hooks/use-model';
 import { ConnectorSettings } from './connectors';
+import { VoiceSpeakerSettings } from './voice-speaker-settings';
 const baseSettingsTabs = [
   { id: "being", label: "Being", group: "connection", icon: "settings-being" as const },
   { id: "portal", label: "Portal", group: "connection", icon: "settings-portal" as const },
@@ -49,6 +50,7 @@ export const ClientSettings = memo(function ClientSettings({ model }: { model: A
   const route = app.settingsRoute;
   const [connectorDetail, setConnectorDetail] = useState<SettingsDetail | null>(null);
   const [modelDetail, setModelDetail] = useState<SettingsDetail | null>(null);
+  const [speakerDetail, setSpeakerDetail] = useState(false);
   const [generalDetail, setGeneralDetail] = useState<'notifications' | null>(null);
   const [modelBusy, setModelBusy] = useState(false);
   const [leaving, setLeaving] = useState(false);
@@ -101,6 +103,10 @@ export const ClientSettings = memo(function ClientSettings({ model }: { model: A
     : route === 'diagnostics' ? 'general' : route === 'model' ? 'models' : route;
   useLayoutEffect(() => { if (routeTab) setTab(routeTab); if (routeTab === 'plugins') setPluginKind('dsh'); }, [routeTab]);
   const activeTab = routeTab || tab;
+  const speakerEndpoint = app.snapshot?.settings.hasToken && app.api.voice?.speakerPreferences ? app.snapshot.settings.endpoint : '';
+  useEffect(() => {
+    if (!open || activeTab !== 'being' || !speakerEndpoint) setSpeakerDetail(false);
+  }, [open, activeTab, speakerEndpoint]);
   useEffect(() => {
     if (!open || activeTab !== 'apps') setConnectorDetail(null);
   }, [open, activeTab]);
@@ -111,6 +117,7 @@ export const ClientSettings = memo(function ClientSettings({ model }: { model: A
   const townPlugin = plugins.library.plugins.find(plugin => plugin.manifest.id === townPluginId);
   const detailId = activeTab === 'plugins' ? (pluginKind === 'dsh' ? dshPluginId : townPlugin?.manifest.id) : undefined;
   const detail: SettingsDetail | null = activeTab === 'apps' ? connectorDetail : activeTab === 'models' ? modelDetail
+    : activeTab === 'being' && speakerDetail && speakerEndpoint ? { id: 'voice', title: '通话音色', back: () => setSpeakerDetail(false) }
     : route === 'connection' && activeTab === 'portal' ? { id: 'connection', title: '本机配置', back: app.returnToClientSettings }
     : route === 'diagnostics' ? { id: 'diagnostics', title: '连接诊断', back: app.returnToClientSettings }
     : activeTab === 'general' && generalDetail ? { id: generalDetail, title: '通知设置', back: () => setGeneralDetail(null) } : null;
@@ -248,13 +255,18 @@ export const ClientSettings = memo(function ClientSettings({ model }: { model: A
 
         </div>
         <div id="settings-panel-being" role="tabpanel" aria-labelledby="settings-tab-being" hidden={activeTab !== 'being'}>
-          {open && activeTab === 'being' && <>
+          {open && activeTab === 'being' && (speakerDetail && speakerEndpoint && app.api.voice
+            ? <VoiceSpeakerSettings key={speakerEndpoint} endpoint={speakerEndpoint} api={app.api.voice} />
+            : <>
             <SettingsItem label="自主醒来" htmlFor="settings-sbs" description={app.sbsKnown ? "允许 Being 在没有新消息时主动思考与行动。" : "连接 Being 后同步开关状态。"}>
               <input id="settings-sbs" type="checkbox" role="switch" checked={app.sbsKnown && app.sbsEnabled}
                 disabled={!app.snapshot?.settings.hasToken || !app.sbsKnown || app.chatLoading || busy} onChange={() => app.toggleSbs()} />
             </SettingsItem>
+            {app.api.voice?.speakerPreferences && <button type="button" className="settings-page-link" disabled={!speakerEndpoint || busy} onClick={() => setSpeakerDetail(true)}>
+              <span><strong>通话音色</strong><small>{speakerEndpoint ? '选择音色，试听不同音量和语速' : '连接 Being 后即可设置'}</small></span><Icon name="chevron-right-20" />
+            </button>}
             <ConnectionSettings model={app} embedded inline />
-          </>}
+          </>)}
         </div>
         <div id="settings-panel-town" role="tabpanel" aria-labelledby="settings-tab-town" hidden={activeTab !== 'town'}>
           {open && activeTab === 'town' && <TownAuth model={app.town} embedded inline />}

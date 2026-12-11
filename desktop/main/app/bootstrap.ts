@@ -43,6 +43,8 @@ import { bundledNpmCLI, nativeResource } from './resources';
 import { createApplicationTray, installApplicationMenu } from './tray';
 import { repairDevelopmentShortcut } from './windows-identity';
 import { VoiceGateway } from '../voice/gateway';
+import { VoicePreviewNetwork } from '../voice/preview-network';
+import type { VoiceSpeakerUpdate } from '../../shared/voice';
 
 export interface DesktopOptions {
   userData: string; assets: string; shellURL(): string; development: boolean;
@@ -52,6 +54,8 @@ export interface DesktopOptions {
 /** Composition root: constructs features and supplies their cross-feature callbacks. */
 export function createDesktopApplication(options: DesktopOptions) {
   const { userData, shellURL } = options;
+  // Older launch configurations can still supply this secret. Keep it out of plugin workers.
+  delete process.env.DOUBAO_VOICE_CLONE_API_KEY;
   const connectorNetwork = new ConnectorNetwork(shellURL);
   let closePluginSessions = () => { };
   let home: HomeService | undefined;
@@ -185,8 +189,11 @@ export function createDesktopApplication(options: DesktopOptions) {
         return net.fetch(request, { bypassCustomProtocolHandlers: true });
       });
     }
-    registerLocalProtocol(assets, proxy, plugins, attachmentDownloads, localFiles, dshPlugins, connectorNetwork, subagentNetwork, shellURL);
+    const voicePreview = new VoicePreviewNetwork(shellURL, () => store.connection?.endpoint, request => voice!.previewSpeaker(request));
+    registerLocalProtocol(assets, proxy, plugins, attachmentDownloads, localFiles, dshPlugins, connectorNetwork, subagentNetwork, shellURL, voicePreview);
     voice = new VoiceGateway({
+      secretStorage,
+      canPrepareOpeningMemory: () => !!lifecycle.window?.isVisible(),
       directory, resources: app.isPackaged ? process.resourcesPath : path.resolve('resources'), packaged: app.isPackaged,
       logConnection: (event, elapsedMs, code) => errorLog.info('voice-connect', JSON.stringify({ event, elapsedMs, code })),
       onCallMemoryError: (callId, message) => errorLog.info('voice-call-memory', JSON.stringify({ callId, message })),
@@ -229,6 +236,9 @@ export function createDesktopApplication(options: DesktopOptions) {
       return voice!.start(mode);
     });
     handle('beings:voice-finish-dictation', () => voice!.finishDictation());
+    handle('beings:voice-speaker-preferences', (endpoint: string, update?: VoiceSpeakerUpdate) => voice!.speakerPreferences(endpoint, update));
+    handle('beings:voice-speaker-preview-access', (endpoint: string) => voicePreview.access(endpoint));
+    handle('beings:voice-speaker-preview-release', (key: string) => voicePreview.release(key));
     handle('beings:voice-stop', () => voice!.disconnect());
     handle('beings:voice-send', (event: import('../../shared/voice').VoiceEvent) => voice!.send(event));
     const desktopHome = await createDesktopHome({ directory, assets, secretStorage, store, window: () => lifecycle.window, handle, network: connectorNetwork,

@@ -56,6 +56,46 @@ const fixture = (request: (path: string, init: RequestInit) => Promise<Response>
 };
 afterEach(() => vi.useRealTimers());
 
+it('shares compact current-scene progress and looks up confirmed results by task ID', async () => {
+  const f = fixture(async () => idle(), [
+    record('completed', { id: 'last', completedAt: 30, result: '核对了 17 页' }),
+    record('completed', { id: 'older', completedAt: 10 }),
+    record('failed', { id: 'previous', completedAt: 20 }),
+    record('completed', { id: 'elsewhere', scene: { scene_id: 'other' }, completedAt: 40 }),
+    record('delegated', { id: 'children', being: { subagents: { sub_a: 'running', sub_b: 'done' } } }),
+    record('scheduled', { id: 'private', objective: '发送 API key sk-example', message: '私人聊天原文' }),
+    record('delegated', {
+      id: 'current', result: '未确认的半句', activity: [
+        { type: 'think', text: '内部推理' },
+        { type: 'tool', name: 'portal_file_list', inputDetail: '本地路径' },
+        { type: 'tool-result', text: '文件正文' },
+      ],
+    }),
+  ]);
+  const tasks = new VoiceTasks({ ...f.options, callbackHost: true });
+  try {
+    const context = tasks.taskContext();
+    expect(context.map(row => row.id)).toEqual(['current', 'children', 'private', 'last', 'previous']);
+    expect(context[0].progress).toContain('portal_file_list');
+    expect(context[0].progress).toContain('1 次工具返回');
+    expect(context[1].progress).toContain('成功 1 项');
+    expect(JSON.stringify(context)).not.toMatch(/sk-example|私人聊天原文|内部推理|本地路径|文件正文|未确认的半句|核对了 17 页/);
+
+    const status = (args: VoiceToolCall['args']) => tasks.run(tool('get_agent_task_status', args));
+    expect(await status({})).toMatchObject({ active_count: 3, tasks: expect.arrayContaining([
+      expect.objectContaining({ id: 'last', status: 'completed', result: '核对了 17 页', result_is_final: true }),
+    ]) });
+    expect(await status({ list_all: true })).toMatchObject({ active_count: 3, tasks: expect.not.arrayContaining([
+      expect.objectContaining({ id: 'last' }),
+    ]) });
+    expect(await status({ task_id: 'last' })).toMatchObject({ tasks: [{ id: 'last', result: '核对了 17 页' }] });
+    expect(await status({ task_id: 'current' })).toMatchObject({ tasks: [
+      { id: 'current', result: '未确认的半句', result_is_final: false },
+    ] });
+    expect(await status({ task_id: 'elsewhere' })).toMatchObject({ tasks: [] });
+  } finally { tasks.dispose(); }
+});
+
 it('sends the entire completed call in order without a task bubble, playback or borrowed history', async () => {
   const transcript = Array.from({ length: 53 }, (_, index) => ({
     role: index % 2 ? 'assistant' as const : 'user' as const,
@@ -64,14 +104,19 @@ it('sends the entire completed call in order without a task bubble, playback or 
   const f = fixture(async (_path, init) => init.method === 'POST'
     ? sse(content('记忆回执'), frame('message_stop', {})) : idle());
   const state = new Map<string, unknown>();
-  const tasks = new VoiceTasks({ ...f.options, read: key => state.get(key),
+  const onMemoryChange = vi.fn();
+  const tasks = new VoiceTasks({ ...f.options, onMemoryChange, read: key => state.get(key),
     write: (key, value) => state.set(key, structuredClone(value)), history: () => [{ role: 'user', content: '上一通电话' }] });
   try {
     tasks.resume();
     f.emit.mockClear();
     tasks.saveCallMemory('call-1', transcript);
     tasks.saveCallMemory('call-1', transcript);
-    await vi.waitFor(() => expect(f.post).toHaveBeenCalledTimes(2));
+    expect(tasks.memoryPending).toBe(true);
+    expect(onMemoryChange.mock.calls).toEqual([['pending']]);
+    await vi.waitFor(() => expect(tasks.memoryPending).toBe(false));
+    expect(onMemoryChange.mock.calls).toEqual([['pending'], ['settled']]);
+    expect(f.post).toHaveBeenCalledTimes(2);
     const [route, init] = f.post.mock.calls[1];
     expect(route).toBe('/api/chat/stream');
     const body = JSON.parse(String(init.body));
@@ -87,6 +132,29 @@ it('sends the entire completed call in order without a task bubble, playback or 
     tasks.saveCallMemory('empty', []);
     await Promise.resolve();
     expect(f.post).toHaveBeenCalledTimes(2);
+  } finally { tasks.dispose(); }
+});
+
+it('keeps opening memory invalid until a delegated memory change settles, including after restart', async () => {
+  const f = fixture(async (_route, init) => init.method === 'POST' ? sse(...childSpawn) : idle());
+  const onMemoryChange = vi.fn();
+  const options = { ...f.options, callbackHost: true, onMemoryChange };
+  let tasks = new VoiceTasks(options);
+  try {
+    const call = tool('update_being_memory', { objective: '忘记我的旧昵称' });
+    const submitted = await tasks.run(call) as { task_id: string };
+    await tasks.run(call);
+    await vi.waitFor(() => expect(f.options.load()).toMatchObject([{ status: 'delegated', writesMemory: true }]));
+    expect(onMemoryChange.mock.calls).toEqual([['pending']]);
+    tasks.dispose();
+    tasks = new VoiceTasks(options);
+    expect(tasks.memoryPending).toBe(true);
+    expect(onMemoryChange.mock.calls).toEqual([['pending'], ['pending']]);
+    tasks.childResult('room', [submitted.task_id], 'callback', '旧昵称已删除', { sub_child: 'done' });
+    tasks.childResult('room', [submitted.task_id], 'callback', '重复回执', { sub_child: 'done' });
+    tasks.playback({ type: 'playback.ended', taskIds: [submitted.task_id] });
+    expect(tasks.memoryPending).toBe(false);
+    expect(onMemoryChange.mock.calls).toEqual([['pending'], ['pending'], ['settled']]);
   } finally { tasks.dispose(); }
 });
 
@@ -124,14 +192,18 @@ it('retries a failed availability check before the first memory POST', async () 
     if (offline) throw new TypeError('offline');
     return init.method === 'POST' ? new Response(null, { status: 202 }) : idle();
   });
-  const onCallMemoryError = vi.fn();
-  const tasks = new VoiceTasks({ ...f.options, onCallMemoryError });
+  const onCallMemoryError = vi.fn(), onMemoryChange = vi.fn();
+  const tasks = new VoiceTasks({ ...f.options, onCallMemoryError, onMemoryChange });
   try {
     tasks.saveCallMemory('later', [{ role: 'user', content: '原话' }]);
     await vi.advanceTimersByTimeAsync(1);
     expect(onCallMemoryError).toHaveBeenCalledTimes(1);
+    expect(tasks.memoryPending).toBe(true);
+    expect(onMemoryChange.mock.calls).toEqual([['pending']]);
     offline = false;
     await vi.advanceTimersByTimeAsync(30_000);
+    expect(tasks.memoryPending).toBe(false);
+    expect(onMemoryChange.mock.calls).toEqual([['pending'], ['settled']]);
     expect(f.post.mock.calls.map(([path]) => path)).toEqual(['/api/stream/active', '/api/stream/active', '/api/chat/stream']);
   } finally { tasks.dispose(); }
 });

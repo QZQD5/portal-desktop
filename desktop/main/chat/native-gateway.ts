@@ -2,6 +2,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ChatEventDecoder } from '../../shared/chat-sse';
 import type { ChatScene } from '../../shared/types';
+import {
+  DEFAULT_CALL_VOICE, DEFAULT_VOICE_PREFERENCES, VOICE_ADJUSTMENT_MIN, VOICE_ADJUSTMENT_MAX, VOICE_PRESETS,
+  type VoiceSpeakerPreferences, type VoiceSpeakerUpdate,
+} from '../../shared/voice';
 import type { Connection } from './connection';
 import { NativeHistory, type ArchivedMessage } from './native-history';
 import {
@@ -189,7 +193,29 @@ export class NativeChatGateway {
     if (this.options.binding()?.connection.endpoint === endpoint) this.bound().history.put(identity, message);
   }
 
-  private voiceTaskStore(endpoint: string) {
+  speakerPreferences(endpoint: string, update?: VoiceSpeakerUpdate): VoiceSpeakerPreferences {
+    if (!endpoint || this.options.binding()?.connection.endpoint !== endpoint) throw new Error('当前 Being 连接已更改。');
+    const history = this.bound().history;
+    const saved: Partial<VoiceSpeakerPreferences> & { customId?: string } = history.get('voice-speaker') ?? DEFAULT_VOICE_PREFERENCES;
+    const patch = typeof update === 'string' ? { selectedId: update } : update;
+    if (patch !== undefined && (!patch || typeof patch !== 'object' || Array.isArray(patch))) throw new Error('通话音色设置无效。');
+    const candidate = patch?.selectedId === undefined ? saved.selectedId ?? DEFAULT_CALL_VOICE : patch.selectedId;
+    const isPreset = candidate === DEFAULT_CALL_VOICE || VOICE_PRESETS.some(preset => preset.id === candidate);
+    if (patch?.selectedId !== undefined && !isPreset) throw new Error('请选择可用的预设音色。');
+    function adjustment(key: 'speed' | 'loudness') {
+      const value = patch?.[key] === undefined ? saved[key] : patch[key];
+      if (typeof value === 'number' && Number.isInteger(value) && value >= VOICE_ADJUSTMENT_MIN && value <= VOICE_ADJUSTMENT_MAX) return value;
+      if (patch?.[key] !== undefined) throw new Error(`${key === 'speed' ? '语速' : '音量'}调节值须为 ${VOICE_ADJUSTMENT_MIN} 至 ${VOICE_ADJUSTMENT_MAX} 的整数。`);
+      return DEFAULT_VOICE_PREFERENCES[key];
+    }
+    const preferences = { selectedId: isPreset ? candidate : DEFAULT_CALL_VOICE, speed: adjustment('speed'), loudness: adjustment('loudness') };
+    if (preferences.selectedId !== saved.selectedId || preferences.speed !== saved.speed || preferences.loudness !== saved.loudness || saved.customId !== undefined) {
+      history.set('voice-speaker', preferences);
+    }
+    return preferences;
+  }
+
+  voiceStateStore(endpoint: string) {
     // An account change ends the old call after the UI binding has switched.
     // Its final checkpoint still belongs in the original Being's open database.
     if (this.runtime?.connection.endpoint === endpoint) return this.runtime.history;
@@ -197,11 +223,11 @@ export class NativeChatGateway {
   }
 
   readVoiceTasks(endpoint: string, sceneId: string): unknown {
-    return this.voiceTaskStore(endpoint)?.get('native-voice-tasks:' + sceneId);
+    return this.voiceStateStore(endpoint)?.get('native-voice-tasks:' + sceneId);
   }
 
   saveVoiceTasks(endpoint: string, sceneId: string, tasks: unknown) {
-    this.voiceTaskStore(endpoint)?.set('native-voice-tasks:' + sceneId, tasks);
+    this.voiceStateStore(endpoint)?.set('native-voice-tasks:' + sceneId, tasks);
   }
 
   recentVoiceContext(endpoint: string, sceneId: string): { role: 'user' | 'assistant'; content: string }[] {

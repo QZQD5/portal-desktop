@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { DesktopAPI, PortalState, TownLiveState } from '../shared/types';
+import type { VoiceSpeakerUpdate } from '../shared/voice';
 import { HOME_ORIGIN, CONNECTOR_NETWORK_METHODS, connectorNetworkPath, homeKitBundlePath } from '../shared/home';
 
 async function connectorRequest(operation: keyof typeof CONNECTOR_NETWORK_METHODS, ...args: unknown[]): Promise<any> {
@@ -48,7 +49,12 @@ const api: DesktopAPI = {
   voice: {
     localActivity: nativeVoice,
     start: mode => ipcRenderer.invoke('beings:voice-start', mode),
-    ...(nativeVoice && { finishDictation: () => ipcRenderer.invoke('beings:voice-finish-dictation') }),
+    ...(nativeVoice && {
+      finishDictation: () => ipcRenderer.invoke('beings:voice-finish-dictation'),
+      speakerPreferences: (endpoint: string, update?: VoiceSpeakerUpdate) => ipcRenderer.invoke('beings:voice-speaker-preferences', endpoint, update),
+      speakerPreviewAccess: (endpoint: string) => ipcRenderer.invoke('beings:voice-speaker-preview-access', endpoint),
+      releaseSpeakerPreview: (key: string) => ipcRenderer.invoke('beings:voice-speaker-preview-release', key),
+    }),
     stop: () => ipcRenderer.invoke('beings:voice-stop'),
     send: event => ipcRenderer.invoke('beings:voice-send', event),
     onEvent: callback => {

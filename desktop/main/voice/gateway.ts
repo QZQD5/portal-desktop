@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import type { ChatScene } from '../../shared/types';
-import { voiceHandshakeFailure, type VoiceEvent } from '../../shared/voice';
+import { voiceHandshakeFailure, type VoiceEvent, type VoiceSpeakerUpdate } from '../../shared/voice';
 import { RealtimeVoice, type RealtimeVoiceOptions, type VoiceWireHandlers } from '../../shared/voice-realtime';
 import { pendingCallMemoryKey, VoiceTasks } from '../../shared/voice-tasks';
 import { NativeChatGateway } from '../chat/native-gateway';
@@ -9,6 +9,9 @@ import type { ArchivedMessage } from '../chat/native-history';
 import { upstreamRequest } from '../chat/proxy';
 import type { Connection } from '../chat/connection';
 import { DevelopmentGateway } from './legacy-gateway';
+import { isSpeakerPreviewSession, renderSpeakerPreview } from './speaker-preview';
+import { afterTextChat, VoiceOpeningMemory } from './opening-memory-cache';
+import type { SecretStorage } from '../app/settings';
 
 export interface VoiceBinding {
   connection: Connection;
@@ -16,6 +19,8 @@ export interface VoiceBinding {
 }
 export interface GatewayOptions {
   directory: string;
+  secretStorage?: SecretStorage;
+  canPrepareOpeningMemory?(): boolean;
   resources: string;
   packaged: boolean;
   binding(): VoiceBinding | null;
@@ -27,7 +32,7 @@ export interface GatewayOptions {
   env?: NodeJS.ProcessEnv;
 }
 
-function openProvider(binding: VoiceBinding, fixture: NodeJS.ProcessEnv | undefined, handlers: VoiceWireHandlers, log: GatewayOptions['logConnection']) {
+function providerSocket(binding: VoiceBinding, fixture: NodeJS.ProcessEnv | undefined) {
   const being = new URL(binding.connection.endpoint).pathname.slice(1);
   const override = fixture?.PORTAL_DESKTOP_VOICE_PROVIDER_URL;
   if (
@@ -37,14 +42,18 @@ function openProvider(binding: VoiceBinding, fixture: NodeJS.ProcessEnv | undefi
     throw new Error('当前 Loom 凭据不能用于语音代理。');
   if (override && !fixture?.DOUBAO_API_KEY) throw new Error('测试上游需要 DOUBAO_API_KEY。');
   const url = override || 'wss://101.132.86.87/v1/realtime/' + encodeURIComponent(being);
-  const dialedAt = performance.now();
-  const socket = new WebSocket(url, {
+  return new WebSocket(url, {
     headers: override
       ? { 'X-Api-Key': fixture!.DOUBAO_API_KEY! }
       : { Authorization: 'Bearer ' + binding.connection.token },
     handshakeTimeout: override ? 10000 : 35000,
     maxPayload: 4 * 1024 * 1024,
   });
+}
+
+function openProvider(binding: VoiceBinding, fixture: NodeJS.ProcessEnv | undefined, handlers: VoiceWireHandlers, log: GatewayOptions['logConnection']) {
+  const dialedAt = performance.now();
+  const socket = providerSocket(binding, fixture);
   socket.on('open', () => {
     log?.('gateway-open', Math.round(performance.now() - dialedAt));
     handlers.open();
@@ -83,7 +92,9 @@ function openProvider(binding: VoiceBinding, fixture: NodeJS.ProcessEnv | undefi
 export class VoiceGateway {
   private legacy?: DevelopmentGateway;
   private chat: NativeChatGateway;
+  private openingMemory?: VoiceOpeningMemory;
   private session?: { client: RealtimeVoice; mode?: 'dictation' };
+  private preview?: { identity: string; controller: AbortController };
   private voiceScene = '';
   private tasks = new Map<string, VoiceTasks>();
   private account = '';
@@ -102,9 +113,11 @@ export class VoiceGateway {
       ...options,
       fetcher: fetch,
       onSend: scene => {
+        this.openingMemory?.invalidate(afterTextChat);
         if (scene === this.voiceScene) this.conversation?.send({ type: 'response.cancel' });
       },
       onReply: (scene, text) => {
+        this.openingMemory?.schedule(afterTextChat);
         if (scene === this.voiceScene) this.conversation?.speak(text, [], 'text');
       },
       childStates: scene =>
@@ -126,6 +139,7 @@ export class VoiceGateway {
   async syncBinding() {
     if (this.legacy) return this.legacy.syncBinding();
     const key = this.identity;
+    if (this.preview && this.preview.identity !== key) this.preview.controller.abort();
     if (this.account && this.account !== key) await this.shutdown();
     else if (this.voiceScene && this.voiceScene !== this.options.binding()?.scene.scene_id) this.disconnect();
     if (key === this.account) return;
@@ -133,12 +147,21 @@ export class VoiceGateway {
     const binding = this.options.binding();
     if (binding) {
       const scope = this.taskScope(binding);
+      const store = this.chat.voiceStateStore(binding.connection.endpoint);
+      if (store) this.openingMemory = new VoiceOpeningMemory({
+        store, key: scope + 'voice-opening-memory', storage: this.options.secretStorage,
+        busy: () => this.options.canPrepareOpeningMemory?.() === false || !!this.session ||
+          !!this.chat.activeText(this.options.binding()?.scene.scene_id ?? '') ||
+          Array.from(this.tasks.values()).some(tasks => tasks.memoryPending),
+        request: (route, init) => this.requestBeing(binding.connection, route, init),
+      });
       for (const scene of this.options.scenes?.() ?? [binding.scene]) {
         const key = scope + scene.scene_id;
         const pendingCalls = this.chat.readVoiceTasks(binding.connection.endpoint, JSON.stringify([key, pendingCallMemoryKey]));
         if ((Array.isArray(pendingCalls) && pendingCalls.length) || this.chat.readVoiceTasks(binding.connection.endpoint, key))
           this.sceneTasks({ ...binding, scene });
       }
+      this.openingMemory?.schedule();
     }
   }
   async fetchChat(input: RequestInfo | URL, init?: RequestInit) {
@@ -151,8 +174,38 @@ export class VoiceGateway {
     await this.syncBinding();
     return this.chat.localHistory(pathname, init);
   }
+  speakerPreferences(endpoint: string, update?: VoiceSpeakerUpdate) {
+    return this.chat.speakerPreferences(endpoint, update);
+  }
+  async previewSpeaker(request: Request): Promise<Response> {
+    const input = await request.json().catch(() => null);
+    const binding = this.options.binding();
+    if (!binding || request.headers.get('X-Portal-Being-Endpoint') !== binding.connection.endpoint ||
+        new URL(request.url).pathname !== '/v1/realtime/' + encodeURIComponent(binding.connection.being))
+      return new Response('当前 Being 连接已更改。', { status: 403 });
+    if (!isSpeakerPreviewSession(input)) return new Response('试听参数无效。', { status: 400 });
+    if (this.legacy) return new Response('外部开发网关不支持试听。', { status: 409 });
+    if (this.session) return new Response('请先结束通话或语音输入，再试听音色。', { status: 409 });
+    this.preview?.controller.abort();
+    const controller = new AbortController();
+    this.preview = { identity: this.identity, controller };
+    try {
+      const signal = AbortSignal.any([request.signal, controller.signal]);
+      if (signal.aborted) return new Response(null, { status: 499 });
+      const fixture = this.options.packaged ? undefined : this.options.env || process.env;
+      return await renderSpeakerPreview(providerSocket(binding, fixture), input, signal);
+    } catch {
+      return new Response('无法连接试听服务，请检查 Being 连接。', { status: 502 });
+    } finally {
+      if (this.preview?.controller === controller) this.preview = undefined;
+    }
+  }
   private taskScope(binding: VoiceBinding) {
     return createHash('sha256').update(binding.connection.token).digest('hex') + ':';
+  }
+  private requestBeing(connection: Connection, route: string, init: RequestInit) {
+    const upstream = upstreamRequest(new Request('beings://chat' + route, init), connection);
+    return fetch(upstream.url, { ...init, headers: upstream.headers, redirect: 'error', credentials: 'omit' });
   }
   private sceneTasks(binding: VoiceBinding) {
     const { connection, scene } = binding,
@@ -160,6 +213,7 @@ export class VoiceGateway {
     const existing = this.tasks.get(id);
     if (existing) return existing;
     const storeKey = this.taskScope(binding) + id;
+    const openingMemory = this.openingMemory;
     const tasks = new VoiceTasks({
       callbackHost: true,
       textWork: () => this.chat.activeText(id),
@@ -170,16 +224,16 @@ export class VoiceGateway {
           current.connection.token === connection.token ? current.scene : scene;
       },
       onCallMemoryError: this.options.onCallMemoryError,
+      onMemoryChange: phase => {
+        if (phase === 'pending') openingMemory?.invalidate();
+        else openingMemory?.schedule();
+      },
       history: () => this.chat.recentVoiceContext(connection.endpoint, id),
       load: () => this.chat.readVoiceTasks(connection.endpoint, storeKey),
       save: rows => this.chat.saveVoiceTasks(connection.endpoint, storeKey, rows),
       read: key => this.chat.readVoiceTasks(connection.endpoint, JSON.stringify([storeKey, key])),
       write: (key, value) => this.chat.saveVoiceTasks(connection.endpoint, JSON.stringify([storeKey, key]), value),
-      request: (route, init) => {
-        const request = new Request('beings://chat' + route, init);
-        const upstream = upstreamRequest(request, connection);
-        return fetch(upstream.url, { ...init, headers: upstream.headers, redirect: 'error', credentials: 'omit' });
-      },
+      request: (route, init) => this.requestBeing(connection, route, init),
       emit: event => {
         if (this.voiceScene === id && this.conversation) this.options.emit(event);
       },
@@ -187,6 +241,7 @@ export class VoiceGateway {
         if (this.voiceScene === id) this.conversation?.speak(text, ids);
       },
       onTask: task => {
+        if (this.voiceScene === id) this.conversation?.refreshTaskContext();
         if (task.status !== 'completed' || !task.result) return;
         this.chat.recordVoice(
           'task-result:' + task.id,
@@ -215,8 +270,10 @@ export class VoiceGateway {
     const pending = new Map<string, ArchivedMessage>();
     const voice = new RealtimeVoice({
       connect,
+      outputPreferences: this.speakerPreferences(connection.endpoint),
       history: () => this.chat.recentVoiceContext(connection.endpoint, scene.scene_id),
-      context: () => ({ being_name: this.options.townName?.() || connection.being, scene }),
+      context: () => ({ being_name: this.options.townName?.() || connection.being, scene, being_memory: this.openingMemory?.current() }),
+      taskContext: () => tasks.taskContext(),
       captureTargets: () => tasks.cancellableIds(),
       tools: tasks.tools,
       runTool: call => tasks.run(call),
@@ -289,6 +346,7 @@ export class VoiceGateway {
       return this.session.client.start();
     }
     const startedAt = performance.now();
+    this.preview?.controller.abort();
     const connect = (handlers: VoiceWireHandlers) =>
       openProvider(binding, this.options.packaged ? undefined : this.options.env || process.env, handlers, this.options.logConnection);
     const voice = mode === 'dictation'
@@ -321,16 +379,20 @@ export class VoiceGateway {
     return this.boundVoice?.send(event) ?? false;
   }
   disconnect() {
+    this.preview?.controller.abort();
     if (this.legacy) return this.legacy.disconnect();
     this.generation++;
     if (this.conversation) this.tasks.get(this.voiceScene)?.suspend();
     this.session?.client.stop();
     this.session = undefined;
     this.voiceScene = '';
+    this.openingMemory?.schedule();
   }
   async shutdown() {
     if (this.legacy) return this.legacy.shutdown();
     this.disconnect();
+    this.openingMemory?.dispose();
+    this.openingMemory = undefined;
     for (const tasks of this.tasks.values()) tasks.dispose();
     this.tasks.clear();
     this.chat.dispose();
