@@ -1,11 +1,15 @@
 import { HistoryCache, historyCacheDatabaseName, type HistoryMessage } from './history-cache';
 import type { SceneSummary } from './client-commands';
+import type { ChatConnectorRecord } from '../../../shared/chat-connectors';
 
 const migrations = new Map<string, Promise<void>>();
 
 /** Desktop's history is owned by Gateway; IndexedDB is read only for legacy import. */
 export class GatewayHistory {
-  constructor(private endpoint: string, private request: typeof fetch = globalThis.fetch.bind(globalThis)) {}
+  private annotations: HistoryCache;
+  constructor(private endpoint: string, private request: typeof fetch = globalThis.fetch.bind(globalThis), cacheScope = endpoint) {
+    this.annotations = new HistoryCache(cacheScope);
+  }
 
   private async query(path: string, init: RequestInit = {}) {
     const response = await this.request('beings://chat/api/local-history' + path, { ...init,
@@ -56,6 +60,7 @@ export class GatewayHistory {
     if (!value || !Array.isArray(value.messages) || !Number.isSafeInteger(value.lastSeq) ||
         value.messages.some((row: HistoryMessage) => !Number.isSafeInteger(row.seq) || row.seq <= 0 || typeof row.content !== 'string'))
       throw new Error('本地历史响应格式无效。');
+    value.messages = await this.merge(value.messages);
     return value;
   }
 
@@ -75,10 +80,10 @@ export class GatewayHistory {
     return { messages, lastSeq };
   }
 
-  async readBefore(before: number, limit: number, include: (message: HistoryMessage) => boolean = () => true) {
+  async readBefore(before: number, limit: number, include: (message: HistoryMessage) => boolean = () => true, scene?: string) {
     const messages: HistoryMessage[] = [];
     while (messages.length < limit) {
-      const page = await this.page({ ...(Number.isFinite(before) ? { before } : {}), limit: 500 });
+      const page = await this.page({ ...(Number.isFinite(before) ? { before } : {}), ...(scene ? { scene } : {}), limit: 500 });
       if (!page.messages.length) break;
       messages.unshift(...(page.messages as HistoryMessage[]).filter(include).slice(-(limit - messages.length)));
       const next = page.messages[0].seq;
@@ -97,7 +102,8 @@ export class GatewayHistory {
     return [...before.messages, ...after.messages];
   }
 
-  async readScene(sceneId: string, limit = Infinity): Promise<HistoryMessage[]> {
+  async readScene(sceneId: string, limit = Infinity, include?: (message: HistoryMessage) => boolean): Promise<HistoryMessage[]> {
+    if (include) return this.readBefore(Infinity, limit, include, sceneId);
     if (Number.isFinite(limit)) return (await this.page({ scene: sceneId, limit: Math.min(500, limit) })).messages;
     const messages: HistoryMessage[] = [];
     let after = 0;
@@ -113,12 +119,20 @@ export class GatewayHistory {
 
   context(sceneId: string, limit = 50) { return this.readScene(sceneId, Math.min(50, limit)); }
   async scenes(): Promise<SceneSummary[]> { await this.migrate(); return (await this.query('/scenes')).scenes; }
-  async merge(messages: HistoryMessage[]) { return messages; }
+  async merge(messages: HistoryMessage[]) {
+    const annotations = await this.annotations.merge(messages);
+    return messages.map((message, index) => annotations[index].connectorRecords
+      ? { ...message, connectorRecords: annotations[index].connectorRecords } : message);
+  }
+  rememberConnectorRecord(message: HistoryMessage, record: ChatConnectorRecord) {
+    // The Gateway owns the transcript. Only the local card annotation uses IndexedDB.
+    return this.annotations.rememberConnectorRecord({ seq: message.seq, role: message.role, content: '' }, record);
+  }
   async write(_messages: HistoryMessage[], _cursor: number) { /* Gateway archives before emitting events. */ }
-  close() { /* No renderer-owned database or connection. */ }
+  close() { this.annotations.close(); }
 }
 
-export function createHistory(endpoint: string) {
-  return typeof location !== 'undefined' && location.protocol === 'beings:'
-    ? new GatewayHistory(endpoint) : new HistoryCache(endpoint);
+export function createHistory(endpoint: string, cacheScope = endpoint) {
+  return typeof location !== 'undefined' && location.protocol === 'beings:' && !endpoint.startsWith('home:')
+    ? new GatewayHistory(endpoint, undefined, cacheScope) : new HistoryCache(cacheScope);
 }

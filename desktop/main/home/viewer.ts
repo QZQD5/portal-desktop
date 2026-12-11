@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { HomeBounds, HomeState } from '../../shared/home';
+import type { DesktopTheme } from '../../shared/desktop-theme';
+import { HOME_PATH_PREFIX } from '../../shared/home';
 import { HOME_ORIGIN, viewerNavigation } from './protocol';
 import { HomeTransport, ViewerExpired, type HomeViewerLog } from './transport';
 /** One local canvas + isolated desktop-cookie session, retained across layout changes. */
@@ -16,7 +18,7 @@ export class HomeViewer {
   private current = 0;
   private removeIpc?: () => void;
   constructor(private window: () => BrowserWindow | null, private publish: (phase: HomeState['viewer']) => void,
-    private assets: string, private log: HomeViewerLog = () => {}) {}
+    private assets: string, private log: HomeViewerLog = () => {}, private palette?: () => DesktopTheme | undefined) {}
   open(url: string, computerId: string) {
     this.close();
     const owner = this.window();
@@ -33,7 +35,7 @@ export class HomeViewer {
     jar.webRequest.onBeforeRequest((details, callback) => {
       const target = new URL(details.url);
       const allowed = assets.has(details.url) || target.protocol === 'blob:' || details.url === url ||
-        (target.origin === HOME_ORIGIN && target.pathname.startsWith(`/desktop/${computerId}/browser/`) && !target.search && !target.hash);
+        (target.origin === HOME_ORIGIN && target.pathname.startsWith(`${HOME_PATH_PREFIX}/desktop/${computerId}/browser/`) && !target.search && !target.hash);
       callback({ cancel: !allowed });
     });
     const view = new WebContentsView({ webPreferences: { session: jar, sandbox: true, contextIsolation: true,
@@ -123,9 +125,10 @@ export class HomeViewer {
     const visible = !!b?.visible && !!this.owner?.isVisible() && !this.owner?.isMinimized();
     this.transport?.setActive(visible && b?.presentation === 'browser');
     if (this.view && !this.view.webContents.isDestroyed()) this.view.webContents.send('home-viewer:event', {
-      type: 'presentation', preview: b?.presentation !== 'browser', visible, dark: b?.dark === true,
+      type: 'presentation', preview: b?.presentation !== 'browser', visible, dark: b?.dark === true, palette: this.palette?.(),
     });
   }
+  refreshAppearance() { this.presentation(); }
   private layout() {
     if (!this.view || !this.owner || this.owner.isDestroyed()) return;
     const b = this.bounds;

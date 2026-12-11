@@ -144,22 +144,41 @@ try {
   assert.equal(initial.messages.some(m => m.scene_meta), false);
   // Switching views uses one all-scene cache/cursor and preserves the draft while rendering pages on demand.
   await open('&name=Willow&scene_id=loom-Willow&scene_label=Loom');
-  assert.equal(await page.getByRole('checkbox', { name: '显示全部场景上下文', exact: true }).isChecked(), false);
+  assert.equal(await page.getByRole('checkbox', { name: '显示全部对话上下文', exact: true }).isChecked(), false);
   await revealAll(67);
   assert.equal(await page.getByText('历史 3', { exact: true }).count(), 0);
   await page.locator('#input').fill('切换时保留草稿');
   await page.locator('#messages').evaluate(el => { el.scrollTop = 120; });
   await page.waitForFunction(() => document.querySelector('#messages').scrollTop === 120);
   const queryCount = queries.length;
-  await page.getByRole('checkbox', { name: '显示全部场景上下文', exact: true }).check();
+  await page.getByRole('checkbox', { name: '显示全部对话上下文', exact: true }).check();
   await revealAll(102);
   assert.equal(await page.getByText('历史 3', { exact: true }).count(), 1);
   assert.ok(await page.locator('.message-scene').getByText('town-mail', { exact: true }).count());
+  const otherSceneMessage = page.locator('.message').filter({ has: page.getByText('历史 3', { exact: true }) });
+  const otherSceneBubble = otherSceneMessage.locator('.message-bubble-body');
+  const otherSceneLabel = otherSceneMessage.locator('.message-scene');
+  assert.equal(await otherSceneLabel.textContent(), '小镇私信');
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  for (const seq of [1, 2]) {
+    const currentSceneMessage = page.locator(`.message[data-history-seq="${seq}"]`);
+    await currentSceneMessage.locator('.message-bubble-body').hover();
+    assert.equal(await currentSceneMessage.locator('.message-scene').count(), 0);
+  }
+  await page.mouse.move(0, 0);
+  assert.equal(await otherSceneLabel.evaluate(label => getComputedStyle(label).opacity), '0');
+  await otherSceneBubble.hover();
+  assert.equal(await otherSceneLabel.evaluate(label => getComputedStyle(label).opacity), '1');
+  const bubbleBounds = await otherSceneBubble.boundingBox();
+  assert((await otherSceneLabel.boundingBox()).y >= bubbleBounds.y + bubbleBounds.height);
   assert.equal(await page.locator('#input').evaluate(el => el.value ?? el.editor.getMarkdown()), '切换时保留草稿');
   assert.match(await page.locator('.chat-scope-caption').textContent(), /发送到：Loom/);
   await mkdir('test-results', { recursive: true });
   await page.screenshot({ path: 'test-results/chat-scenes-all.png' });
-  await page.getByRole('checkbox', { name: '显示全部场景上下文', exact: true }).uncheck();
+  await otherSceneBubble.focus();
+  await page.mouse.move(0, 0);
+  assert.equal(await otherSceneLabel.evaluate(label => getComputedStyle(label).opacity), '1');
+  await page.getByRole('checkbox', { name: '显示全部对话上下文', exact: true }).uncheck();
   await revealAll(67);
   assert.ok(queries.slice(queryCount).every(after => after === '102'), 'Scope refreshes retain the global history cursor');
   assert.equal((await cached()).messages.length, 102);

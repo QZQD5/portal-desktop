@@ -17,6 +17,7 @@ interface LifecycleOptions {
   finishServices(): void;
   resumeAfterFailedShutdown(): Promise<void>;
   cancelPairing(): void;
+  onWindowClose(): void;
   closePluginSessions(): void;
   recoverPlugins(): Promise<unknown> | undefined;
   matchesPlugin(pathname: string): boolean;
@@ -169,6 +170,7 @@ export class DesktopLifecycle {
         } catch { /* Unsupported links stay inside the sandbox. */ }
       },
       onBrowser: value => { this.browser = value; },
+      onWindowClose: this.options.onWindowClose,
       onClosed: value => { if (this.window === value) this.window = null; },
       onHideError: error => {
         const message = errorLog.report('window-hide', error);
@@ -180,7 +182,7 @@ export class DesktopLifecycle {
     const window = this.window = created.window;
     this.browser = created.browser;
     errorLog.info('client-window', '主窗口已创建');
-    window.webContents.on('console-message', (_event, level, message) => errorLog.info(`renderer-${level}`, message));
+    window.webContents.on('console-message', ({ level, message }) => errorLog.info(`renderer-${level}`, message));
     window.webContents.on('did-start-navigation', (_event, _url, inPlace, isMainFrame) => { if (isMainFrame && !inPlace) closePluginSessions(); });
     window.webContents.on('render-process-gone', (_event, details) => {
       errorLog.report('renderer-gone', JSON.stringify(details)); closePluginSessions();

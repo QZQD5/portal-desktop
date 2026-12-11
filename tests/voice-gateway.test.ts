@@ -441,9 +441,8 @@ it('binds and reconnects to a local manual Gateway without a token or owning its
   const opts = await options(env);
   const connection = parseConnection('https://being.example/fixture/?token=private-being');
   const sessions = new ChatSessions(opts.directory, scene);
-  await sessions.change(connection.endpoint, 'create', 'Other scene');
-  const other = sessions.current(connection.endpoint).scene_id;
-  await sessions.change(connection.endpoint, 'select', scene.scene_id);
+  const active = await sessions.create(connection.endpoint, 'Active scene');
+  const other = await sessions.create(connection.endpoint, 'Other scene', false);
   opts.binding = () => ({ connection, scene: sessions.current(connection.endpoint) });
   const voice = new VoiceGateway(opts);
   try {
@@ -451,22 +450,24 @@ it('binds and reconnects to a local manual Gateway without a token or owning its
     expect(requests).toHaveLength(0);
     await voice.start();
     expect(configs).toEqual([{ being_endpoint: 'https://being.example/fixture', being_token: 'private-being',
-      being_scene: scene }]);
+      being_scene: active }]);
     const original = [...wss.clients][0];
-    for (const [operation, value, id] of [
-      ['rename', 'Other renamed', other], ['delete', other, undefined], ['rename', 'Current renamed', undefined],
-      ['select', scene.scene_id, undefined],
-    ] as const) {
-      await sessions.change(connection.endpoint, operation, value, id);
+    for (const update of [
+      () => sessions.rename(connection.endpoint, other.scene_id, 'Other renamed'),
+      () => sessions.remove(connection.endpoint, other.scene_id),
+      () => sessions.rename(connection.endpoint, active.scene_id, 'Current renamed'),
+      () => sessions.select(connection.endpoint, active.scene_id),
+    ]) {
+      await update();
       await voice.syncBinding();
       expect(voice.send({ type: 'input.mute' })).toBe(true);
       expect([...wss.clients]).toEqual([original]);
     }
-    await sessions.change(connection.endpoint, 'create', 'New active scene');
+    await sessions.create(connection.endpoint, 'New active scene');
     await voice.syncBinding();
     expect(voice.send({ type: 'input.mute' })).toBe(false);
     await vi.waitFor(() => expect(original.readyState).toBe(3));
-    await sessions.change(connection.endpoint, 'select', scene.scene_id);
+    sessions.select(connection.endpoint, active.scene_id);
     await voice.shutdown();
     expect(server.listening).toBe(true);
     await voice.start();

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { checkLocalFiles } from '../desktop/renderer/app/services/local-file-check';
+import { checkLocalFiles } from '../desktop/renderer/shared/services/local-file-check';
 
 describe('local file check compatibility', () => {
   const path = '/Users/d5/portal-desktop Workspace/qimen-study/奇门遁甲.html';
@@ -20,5 +20,9 @@ describe('local file check compatibility', () => {
   it('distinguishes an unavailable bridge from a missing file', async()=>{
     expect(await checkLocalFiles({},[path])).toEqual([null]);
     expect(await checkLocalFiles({checkLocalFiles:async()=>{throw new Error('not ready');},previewLocalFile:async()=>{throw new Error('No handler registered');},releaseLocalFilePreview:async()=>{}},[path])).toEqual([null]);
+  });
+  it('preserves specific metadata failures instead of reducing them to missing', async () => {
+    const reasons = ['missing', 'unsupported', 'too-large', 'permission', 'invalid-path', 'unavailable'] as const;
+    expect(await checkLocalFiles({checkLocalFiles: async () => [...reasons]}, reasons.map(reason => `${reason}.txt`))).toEqual(reasons);
   });
 });

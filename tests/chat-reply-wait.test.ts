@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { ChatState, type Run, type Message } from '../desktop/renderer/chat/models/chat';
 import { ChatActivity } from '../desktop/renderer/chat/components/messages';
 import { createChatRuntime } from '../desktop/renderer/chat/services/runtime';
+import { placeReplyActivity, replyBubbles } from '../desktop/renderer/chat/models/reply-bubbles';
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -52,6 +53,30 @@ async function fixture(initial: 'live' | 'queued' | 'empty' = 'live') {
     close() { runtime.dispose(); try { stream?.close(); } catch {} },
   };
 }
+
+it('keeps activity anchored above the first commentary across tools, later speech and completion', async () => {
+  const f = await fixture();
+  try {
+    f.emit('content_block_delta', {delta: {text: '先核对材料。'}});
+    await vi.advanceTimersByTimeAsync(50);
+    const run = f.runs()[0];
+    const firstId = run.progressMessageId;
+    expect(f.state.items.find(item => item.id === firstId)).toMatchObject({role: 'being'});
+    for (const text of ['材料已核对，继续检查。', '检查完成。']) {
+      f.emit('tool_use', {id: text, name: 'read_file', input: {path: '/tmp/fixture.txt'}});
+      f.emit('tool_result', {toolCallId: text, content: 'ok'});
+      f.emit('content_block_delta', {delta: {text}});
+      await vi.advanceTimersByTimeAsync(50);
+      expect(run.progressMessageId).toBe(firstId);
+      const timeline = placeReplyActivity(replyBubbles(f.state.items));
+      expect(timeline.findIndex(item => item.id === run.id)).toBeLessThan(timeline.findIndex(item => item.id === firstId));
+    }
+    f.emit('message_stop');
+    f.finishStream();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(run).toMatchObject({status: 'done', progressMessageId: firstId});
+  } finally { f.close(); }
+});
 
 it('resumes a server-queued input and keeps a long task active, then waits afresh for its final reply', async () => {
   const f = await fixture();
@@ -112,6 +137,10 @@ it.each(['queued', 'empty'] as const)('reports an unconfirmed result after a gen
     expect(f.runs()[0].status).toBe(initial === 'queued' ? 'queued' : 'waiting');
     await vi.advanceTimersByTimeAsync(300100);
     expect(f.runs()[0]).toMatchObject({status: 'timeout', outcome: 'timeout', label: '等待超时，结果待确认'});
+    expect(f.runs()[0].replyWait).toMatchObject({httpStatus: initial === 'queued' ? 202 : 200,
+      active: {status: 204, state: 'idle'}, history: {failed: false}});
+    expect(f.runs()[0].replyWait?.boundary).toBe(initial === 'empty' ? 'sse-eof' : undefined);
+    expect(f.runs()[0].replyWait?.lastEvent).toBeUndefined();
     expect(f.activity.mock.lastCall?.[0]['desktop-test']).toBe('timeout');
     expect(f.fetcher.mock.calls.some(([url]) => new URL(url).pathname === '/api/stop')).toBe(false);
   } finally { f.close(); }
@@ -132,9 +161,40 @@ it('does not let another scene or empty deltas extend the current wait, and pres
       await vi.advanceTimersByTimeAsync(30000);
     }
     expect(f.runs()[0].status).toBe('timeout');
+    expect(f.runs()[0].replyWait).toMatchObject({boundary: 'message-stop', lastEvent: {type: 'tool_use', source: 'sse'}});
     const html = renderToStaticMarkup(createElement(ChatActivity, {run: f.runs()[0]}));
-    expect(html).toContain('1 次结果未确认');
+    expect(html).not.toContain('结果未确认');
     expect(html).not.toContain('class="run-entry"');
+  } finally { f.close(); }
+});
+
+it('reports the last tool result, EOF and failed recovery checks for the same reply without logging content', async () => {
+  const f = await fixture();
+  try {
+    f.setActive(() => new Response('upstream busy', {status: 503}));
+    f.setHistory(async () => new Response('history unavailable', {status: 502}));
+    f.emit('meta', {stream_id: 'fixture-stream'});
+    f.emit('reasoning', {text: 'private reasoning text'});
+    f.emit('tool_use', {id: 'tool-1', name: 'portal_exec', input: {command: 'private tool argument'}});
+    f.emit('tool_result', {tool_use_id: 'tool-1', is_error: true, content: 'private tool result'});
+    f.finishStream();
+    await vi.advanceTimersByTimeAsync(2100);
+    const run = f.runs()[0];
+    const expected = {httpStatus: 200, boundary: 'sse-eof', lastEvent: {type: 'tool_result', source: 'sse'},
+      active: {status: 503, state: 'unavailable'}, history: {failed: true}};
+    expect(run).toMatchObject({status: 'waiting', replyWait: expected});
+    const waiting = renderToStaticMarkup(createElement(ChatActivity, {run, showDetails: false}));
+    expect(waiting).toContain('已读到 SSE 响应末尾，最终回复待确认。');
+    expect(waiting).not.toContain('请刷新会话。');
+    await vi.advanceTimersByTimeAsync(298000);
+    expect(run).toMatchObject({status: 'timeout', replyWait: expected});
+    expect(run.hint).toContain('请刷新会话。');
+    expect(renderToStaticMarkup(createElement(ChatActivity, {run, showDetails: false}))).toContain('请刷新会话。');
+    const logs = vi.mocked(console.info).mock.calls;
+    const wait = logs.filter(([tag]) => tag === '[chat-reply-wait]').map(([, line]) => JSON.parse(line));
+    expect(wait.at(-1)).toMatchObject({...expected, event: 'timeout', timeoutReason: 'deadline',
+      sceneId: 'desktop-test', streamId: 'fixture-stream', runId: run.id, toolCount: 1});
+    expect(JSON.stringify(logs)).not.toMatch(/private |upstream busy|history unavailable/);
   } finally { f.close(); }
 });
 
@@ -162,7 +222,7 @@ it('cancels the initial 202 wait when replay discovers progress and accepts a re
   } finally { f.close(); }
 });
 
-it('distinguishes waiting timeout from failed tools in the collapsed activity summary', () => {
+it('shows the waiting timeout without tool alerts in the collapsed activity summary', () => {
   const run: Run = {kind: 'run', id: 'r', start: 1, end: 664001, status: 'timeout', outcome: 'timeout',
     label: '等待超时，结果待确认', hint: '后台任务可能仍在运行', arg: '',
     entries: [{type: 'tool', done: true}, {type: 'tool', done: true, error: true}, {type: 'tool'}]};
@@ -170,8 +230,8 @@ it('distinguishes waiting timeout from failed tools in the collapsed activity su
   const summary = html.split('</summary>')[0];
   expect(summary).toContain('data-status="timeout"');
   expect(summary).not.toContain('class="run-entry"');
-  expect(summary).toContain('1 次工具调用失败');
-  expect(summary).toContain('1 次结果未确认');
+  expect(summary).not.toContain('1 次工具调用失败');
+  expect(summary).not.toContain('结果未确认');
   expect(summary).not.toContain('含失败项');
 });
 
@@ -203,7 +263,9 @@ it('does not settle a retry with delayed old history or a persisted yielded part
     ]}));
     await vi.advanceTimersByTimeAsync(2100);
     expect(f.runs()[0]).toMatchObject({status: 'queued', waitingForReply: true});
-    expect(f.state.items.some(i => i.kind === 'message' && i.role === 'user' && i.text === 'long task')).toBe(true);
+    const request = f.state.items.find(i => i.kind === 'message' && i.role === 'user' && i.text === 'long task');
+    expect(request).toBeDefined();
+    expect(f.runs()[0].progressMessageId).toBe(request?.id);
     expect(f.state.items.filter(i => i.kind === 'separator' && !i.marker)).toHaveLength(0);
     // A delayed marker's old timestamp must not override durable seq order.
     // The unconfirmed user bubble remains intact until its own history arrives.
@@ -213,7 +275,9 @@ it('does not settle a retry with delayed old history or a persisted yielded part
       {seq: 4, role: 'being', content: 'final reply', from: 'final', scene_id: 'desktop-test', at: new Date().toISOString()},
     ]}));
     await vi.advanceTimersByTimeAsync(4100);
-    expect(f.runs()[0]).toMatchObject({status: 'done', outcome: 'done'});
+    const answer = f.state.items.find(i => i.kind === 'message' && i.historySeq === 4);
+    expect(answer).toBeDefined();
+    expect(f.runs()[0]).toMatchObject({status: 'done', outcome: 'done', progressMessageId: answer?.id});
   } finally { f.close(); }
 });
 

@@ -32,16 +32,16 @@
   flex-shrink: 0;
   background: var(--bg-softer);
   padding: 3px;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
 }
 
 .chat-scope-switch button {
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--radius-compact);
   background: transparent;
   color: var(--text-dim);
   padding: 5px 11px;
-  font: 12px/1.5 var(--font-sans);
+  font: var(--font-xs) / var(--lh-ui) var(--font-sans);
   cursor: pointer;
   white-space: nowrap;
 }
@@ -53,7 +53,7 @@
 }
 
 .chat-scope-switch button:disabled {
-  opacity: 0.45;
+  opacity: var(--opacity-disabled);
   cursor: default;
 }
 
@@ -63,7 +63,7 @@
 }
 
 .chat-scope-caption {
-  font-size: 12px;
+  font-size: var(--font-xs);
   color: var(--text-dim);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -71,25 +71,38 @@
   min-width: 0;
 }
 
-.message-scene {
-  display: inline-block;
-  max-width: 220px;
-  margin-left: 8px;
+.message-scene,
+.run-origin {
   padding: 1px 6px;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   background: var(--bg-softer);
   color: var(--text-dim);
-  vertical-align: bottom;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.message-scene {
+  display: block;
+  inline-size: fit-content;
+  max-inline-size: 100%;
+  margin-block-start: 4px;
+  font-size: var(--font-xs);
+  line-height: var(--lh-ui);
+  pointer-events: none;
+}
+
+.run-origin {
+  display: inline-block;
+  max-inline-size: 220px;
+  margin-inline-start: 8px;
 }
 
 .chat-scope-empty {
   padding: 48px 12px;
   text-align: center;
   color: var(--text-dim);
-  font-size: 13px;
+  font-size: var(--font-sm);
 }
 
 .chat-scope-empty button {
@@ -110,11 +123,11 @@
   }
 
   .chat-scope-caption {
-    font-size: 12px;
+    font-size: var(--font-xs);
   }
 
-  .message-scene {
-    max-width: 160px;
+  .run-origin {
+    max-inline-size: 160px;
   }
 }
 
@@ -140,7 +153,7 @@ button.step2-back {
 .loom-version {
   padding: 12px 16px 8px;
   text-align: center;
-  font-size: 11px;
+  font-size: var(--font-caption);
   color: var(--text-muted);
 }
 
@@ -197,7 +210,8 @@ button.step2-back {
 
 /* The row owns the width limit; do not apply the role's percentage again inside it. */
 .message:is(.user, .being, .system) .message-bubble-body > .content,
-.message .message-bubble-body > .intelligent-answer > .content {
+.message .message-bubble-body > .intelligent-answer > .content,
+.message.being .plain-chat-answer > .intelligent-answer > .content {
   max-width: 100%;
 }
 
@@ -220,14 +234,14 @@ button.step2-back {
 
 #input:disabled {
   cursor: default;
-  opacity: 0.6;
+  opacity: var(--opacity-disabled-secondary);
 }
 
 /* Process metadata lives inside the existing reasoning disclosure. */
 .scene-scheduling {
   margin: 14px 0 24px;
   color: var(--muted, #838b83);
-  font-size: 13px;
+  font-size: var(--font-sm);
   line-height: 1.65;
 }
 
@@ -253,7 +267,7 @@ button.step2-back {
 .scene-task-summary {
   flex: none;
   color: var(--muted, #838b83);
-  font-size: 12px;
+  font-size: var(--font-xs);
   font-variant-numeric: tabular-nums;
 }
 
@@ -268,7 +282,7 @@ button.step2-back {
 .scene-scheduling > p.scene-task-note {
   margin: 8px 0 10px;
   color: var(--muted, #838b83);
-  font-size: 12px;
+  font-size: var(--font-xs);
 }
 
 .scene-scheduling pre {
@@ -299,7 +313,7 @@ button.step2-back {
   grid-column: 2;
   overflow-wrap: anywhere;
   color: var(--muted, #838b83);
-  font-size: 11px;
+  font-size: var(--font-caption);
   font-variant-numeric: tabular-nums;
 }
 
@@ -315,7 +329,7 @@ button.step2-back {
 
 .scene-task-status {
   color: var(--muted, #838b83);
-  font-size: 12px;
+  font-size: var(--font-xs);
   white-space: nowrap;
 }
 
@@ -348,7 +362,7 @@ button.step2-back {
   margin-right: 8px;
   border: 1.5px solid currentcolor;
   border-right-color: transparent;
-  border-radius: 50%;
+  border-radius: var(--radius-circle);
   animation: scene-task-spin 1s linear infinite;
 }
 
@@ -370,7 +384,7 @@ button.step2-back {
   gap: 12px;
   margin-top: 12px;
   color: var(--text-muted, #888);
-  font-size: 13px;
+  font-size: var(--font-sm);
 }
 
 .local-queue-status button {
@@ -384,14 +398,14 @@ button.step2-back {
 label.chat-scope-switch {
   align-items: center;
   gap: 8px;
-  font-size: 12px;
+  font-size: var(--font-xs);
   color: var(--text-muted);
   cursor: pointer;
 }
 
 label.chat-scope-switch input {
   margin: 0;
-  accent-color: var(--accent);
+  accent-color: var(--theme-accent, var(--accent));
 }
 
 .message-hover-actions {
@@ -435,7 +449,7 @@ label.chat-scope-switch input {
 
 .message-hover-time {
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: var(--font-caption);
   line-height: 14px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -451,7 +465,7 @@ label.chat-scope-switch input {
     height: 28px;
     padding: 6px;
     border: 0;
-    border-radius: 7px;
+    border-radius: var(--radius-sm);
     background: transparent;
     color: inherit;
     cursor: pointer;

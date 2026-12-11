@@ -1,8 +1,27 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { GatewayHistory } from '../desktop/renderer/chat/services/gateway-history';
+import { createHistory, GatewayHistory } from '../desktop/renderer/chat/services/gateway-history';
 import { HistoryCache } from '../desktop/renderer/chat/services/history-cache';
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+it('keeps Home history local and sends the actual Loom endpoint when an account-specific cache scope is used', async () => {
+  vi.stubGlobal('location', new URL('beings://chat'));
+  vi.stubGlobal('indexedDB', undefined);
+  const endpoint = 'https://fixture.test/being';
+  const request = vi.fn(async (_url: string, init: RequestInit) => {
+    expect(new Headers(init.headers).get('X-Portal-Being-Endpoint')).toBe(endpoint);
+    return Response.json({ messages: [], lastSeq: 0 });
+  });
+  vi.stubGlobal('fetch', request);
+  const home = createHistory('home:account:being');
+  const loom = createHistory(endpoint, 'loom:account:' + encodeURIComponent(endpoint));
+  try {
+    expect(await home.read(10)).toBeNull();
+    expect(request).not.toHaveBeenCalled();
+    expect(await loom.read(10)).toEqual({ messages: [], lastSeq: 0 });
+    expect(request).toHaveBeenCalledOnce();
+  } finally { home.close(); loom.close(); }
+});
 
 it('imports legacy history before reads and never writes a second renderer history database', async () => {
   const endpoint = 'https://fixture.test/migration';

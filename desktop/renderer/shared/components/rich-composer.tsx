@@ -33,7 +33,7 @@ export function RichComposer({ textareaRef, value, onChange, onKeyDown, onCompos
   const literal = !!value && format === 'auto' && (sourceDraft.current === value || hasStructuredTextSuffix(value));
   const rich = language === 'markdown' && !source && !literal;
   const change = (text: string) => {
-    restoreFocus.current = Boolean(root.current?.contains(document.activeElement));
+    restoreFocus.current = Boolean(root.current?.contains(root.current.ownerDocument.activeElement));
     sourceDraft.current = literal ? text : undefined;
     onChange(text);
   };
@@ -53,7 +53,7 @@ export function RichComposer({ textareaRef, value, onChange, onKeyDown, onCompos
       </select>
       {language === 'markdown' && <button type="button" aria-pressed={source} onClick={() => setSource(value => !value)}>{source ? '排版' : '源码'}</button>}
     </div>}
-    {rich ? <MarkdownEditor inputRef={textareaRef} id={props.id} label={props['aria-label']} placeholder={props.placeholder}
+    {rich ? <MarkdownEditor inputRef={textareaRef} id={props.id} label={props['aria-label']} shortcuts={props['aria-keyshortcuts']} placeholder={props.placeholder}
       value={value} onChange={change} onSourcePaste={format === 'auto' ? (text, caret) => {
         sourceDraft.current = text;
         pasteCaret.current = caret;

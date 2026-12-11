@@ -20,9 +20,10 @@ export const shellTooltipAppearance: AnchorAppearance = {
 
 // Delegate on the DOM so native summaries, hit areas and portaled plugin controls
 // can share the upstream Warm Tooltip group without an extra trigger element.
-export function WarmTooltipAnchors({ rootRef, appearance, selector = '[data-warm-tooltip]' }: {
+export function WarmTooltipAnchors({ rootRef, appearance, getSide, selector = '[data-warm-tooltip]' }: {
   rootRef: RefObject<HTMLElement | null>;
   appearance: AnchorAppearance;
+  getSide?: (trigger: HTMLElement) => AnchorAppearance['side'];
   selector?: string;
 }) {
   const group = useContext(WarmTooltipGroupContext)!;
@@ -31,7 +32,7 @@ export function WarmTooltipAnchors({ rootRef, appearance, selector = '[data-warm
     group.show({
       id, trigger, content: <span>{label}</span>,
       shortcut: trigger.dataset.warmTooltipShortcut ?? trigger.dataset.railShortcut,
-      ...appearance, arrow: false,
+      ...appearance, side: getSide?.(trigger) ?? appearance.side, arrow: false,
       popDuration: reduced ? 0 : 120, popScale: 1, popBlur: 0, warmWindow: group.warmWindow,
     }, mode);
   });
@@ -58,13 +59,16 @@ export function WarmTooltipAnchors({ rootRef, appearance, selector = '[data-warm
       close(id, instant);
       current = undefined;
     };
-    const find = (target: EventTarget | null) =>
-      target instanceof Element && target.closest('[data-warm-tooltip-scope]') === root
-        ? target.closest<HTMLElement>(selector) : null;
+    const find = (target: EventTarget | null) => {
+      const element = target as Element | null;
+      return element?.closest?.('[data-warm-tooltip-scope]') === root ? element.closest<HTMLElement>(selector) : null;
+    };
     const canShow = (trigger: HTMLElement) => root.contains(trigger)
       && !trigger.matches(':disabled, [aria-disabled="true"], details[open] > summary')
       && !trigger.closest('[inert], [data-sorting]')
-      && !root.querySelector('[data-queue-dragging]');
+      && !root.querySelector('[data-queue-dragging]')
+      && (!trigger.hasAttribute('data-warm-tooltip-overflow')
+        || trigger.scrollWidth > trigger.clientWidth || trigger.scrollHeight > trigger.clientHeight);
     const enter = (trigger: HTMLElement, instant: boolean) => {
       if (current?.trigger === trigger || !canShow(trigger)) return;
       const label = trigger.dataset.warmTooltip ?? trigger.dataset.railTooltip
@@ -102,13 +106,13 @@ export function WarmTooltipAnchors({ rootRef, appearance, selector = '[data-warm
     }, options);
     root.addEventListener('pointerdown', () => hide(true), options);
     root.addEventListener('click', () => hide(true), options);
-    document.addEventListener('keydown', event => {
+    root.ownerDocument.addEventListener('keydown', event => {
       if (event.key === 'Escape') {
         hide(true);
         reset();
       }
     }, options);
-    window.addEventListener('blur', () => { hide(true); reset(); }, options);
+    root.ownerDocument.defaultView?.addEventListener('blur', () => { hide(true); reset(); }, options);
     return () => { listeners.abort(); hide(true); };
   }, [rootRef, selector, tooltipId, delay]);
 

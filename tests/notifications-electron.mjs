@@ -4,13 +4,14 @@ import { mkdtemp, mkdir, readFile, unlink, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { launchDesktop } from './support/electron-lifecycle.mjs';
-import { desktopExecutable } from './support/desktop.mjs';
+import { clickWhenPointerReady, desktopExecutable } from './support/desktop.mjs';
 
 const directory = await mkdtemp(path.join(os.tmpdir(), 'town-notifications-electron-'));
 let app;
 try {
   app = await launchDesktop({ executablePath: await desktopExecutable(), env: { ...process.env, PORTAL_DESKTOP_USER_DATA: directory } });
   const page = await app.firstWindow();
+  await page.emulateMedia({ reducedMotion: 'reduce' });
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   await page.locator('#options-trigger').click();
@@ -21,7 +22,7 @@ try {
   await page.screenshot({ path: 'output/playwright/client-version-menu.png' });
   await page.locator('#client-settings-button').click();
   await page.locator('#settings-tab-general').click();
-  await page.getByRole('button',{name:'通知设置 桌面通知、私信、围炉与场景提醒',exact:true}).click();
+  await page.getByRole('button',{name:'通知设置 桌面通知、私信、围炉与对话提醒',exact:true}).click();
   assert.equal(await page.locator('#notification-test').count(), 0);
   await assert.rejects(page.evaluate(() => window.beings.testNotification()), /No handler registered/);
   assert.equal(await page.locator('#notification-enabled').isChecked(), false);
@@ -104,8 +105,9 @@ try {
   assert.equal(await page.getByText('来自对话中的内容链接', { exact: true }).count(), 0);
   console.log('Native notification events:', await app.evaluate(() => globalThis.notificationEvents));
   await page.locator('#back-to-chat').click();
-  await page.locator('#options-trigger').click();
-  await page.locator('#client-settings-button').click();
+  await page.locator('body[data-view="chat"]').waitFor();
+  await clickWhenPointerReady(page, page.locator('#options-trigger'));
+  await clickWhenPointerReady(page, page.locator('#client-settings-button'));
   await page.locator('#settings-tab-general').click();
   await page.locator('#notification-enabled').waitFor({state:'visible'});
   await mkdir('output/playwright', { recursive: true });

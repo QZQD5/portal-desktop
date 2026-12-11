@@ -328,15 +328,17 @@ describe("React desktop state lifecycle", () => {
     app.applySnapshot(snapshot, true);
     expect(new URL(app.chatSource).searchParams.get('scene_scope')).toBe(scope);
     app.applySnapshot({ ...snapshot, settings: state('river').settings }, true);
-    expect(app.chatHistoryScope).toBe('current');
-    expect(new URL(app.chatSource).searchParams.get('scene_scope')).toBe('current');
+    expect(app.chatHistoryScope).toBe('all');
+    expect(new URL(app.chatSource).searchParams.get('scene_scope')).toBe('all');
   });
-  it('restores both history views after restart and keeps preferences separate by Being and scene', async () => {
+  it('shows all scenes in main and scopes history visits and jumps to their original conversation', async () => {
     vi.useFakeTimers();
     const saved = new Map<string, string>();
     vi.stubGlobal('localStorage', { getItem: (key: string) => saved.get(key) ?? null, setItem: (key: string, value: string) => saved.set(key, value) });
-    const first = { ...state(), chatScene: { scene_id: 'desktop-first', scene_meta: { client: 'portal-desktop', scene_label: 'First' } } };
-    const second = { ...first, chatScene: { ...first.chatScene, scene_id: 'desktop-second' } };
+    const main = { scene_id: 'desktop-first', scene_meta: { client: 'portal-desktop', scene_label: 'First' } };
+    const legacy = { ...main, scene_id: 'desktop-second' };
+    const first = { ...state(), chatScene: main, chatSessions: [main, legacy] };
+    const second = { ...first, chatScene: legacy };
     const changeChatSession = vi.fn().mockResolvedValue(second);
     const create = (snapshot = first) => {
       const app = new AppModel(api({ changeChatSession }).value);
@@ -348,24 +350,24 @@ describe("React desktop state lifecycle", () => {
     };
     try {
       const app = create();
-      expect(app.chatHistoryScope).toBe('current');
-      app.changeChatHistoryScope('all');
+      expect(app.chatHistoryScope).toBe('all');
+      app.changeChatHistoryScope('current');
       const restored = create();
       expect(restored.chatHistoryScope).toBe('all');
       expect(new URL(restored.chatSource).searchParams.get('scene_scope')).toBe('all');
       expect(restored.post).toHaveBeenCalledWith(expect.objectContaining({ type: 'beings:session-select', scope: 'all' }));
-      expect(create({ ...first, settings: state('river').settings }).chatHistoryScope).toBe('current');
+      expect(create({ ...first, settings: state('river').settings }).chatHistoryScope).toBe('all');
       await restored.changeChatSession('select', second.chatScene.scene_id);
       expect(restored.chatHistoryScope).toBe('current');
       changeChatSession.mockResolvedValue(first);
       await restored.changeChatSession('select', first.chatScene.scene_id);
       expect(restored.chatHistoryScope).toBe('all');
       expect(restored.post).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'beings:session-select', scope: 'all' }));
-      await restored.changeChatSession('select', first.chatScene.scene_id, undefined, 42);
+      await restored.changeChatSession('select', first.chatScene.scene_id, 42);
       expect(restored.chatHistoryScope).toBe('current');
-      expect(create().chatHistoryScope).toBe('all');
-      restored.changeChatHistoryScope('current');
-      expect(create().chatHistoryScope).toBe('current');
+      expect(restored.post).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'beings:session-select', scope: 'current', historySeq: 42 }));
+      await restored.returnToMainChat();
+      expect(restored.chatHistoryScope).toBe('all');
     } finally { vi.unstubAllGlobals(); }
   });
   it('uses default history views for invalid or unavailable local preferences', () => {
@@ -377,7 +379,7 @@ describe("React desktop state lifecycle", () => {
         if (unavailable) getItem.mockImplementation(() => { throw new Error('Storage unavailable'); });
         const app = new AppModel(api().value);
         app.applySnapshot(snapshot);
-        expect(app.chatHistoryScope).toBe('current');
+        expect(app.chatHistoryScope).toBe('all');
         app.frameLoaded();
         app.setChatHistoryScope('current');
         app.changeChatHistoryScope('all');
@@ -388,7 +390,7 @@ describe("React desktop state lifecycle", () => {
       }
     } finally { vi.unstubAllGlobals(); }
   });
-  it("updates scene context without showing a toast when switching or renaming", async () => {
+  it("opens a saved history conversation without showing a toast", async () => {
     vi.useFakeTimers();
     const original = { scene_id: "desktop-original", scene_meta: { client: "portal-desktop", scene_label: "日常对话" } };
     const discussion = { scene_id: "desktop-discussion", scene_meta: { client: "portal-desktop", scene_label: "方案讨论" } };
@@ -407,9 +409,6 @@ describe("React desktop state lifecycle", () => {
     expect(app.toastMessage).toBe("");
     expect(app.view).toBe("bonfire");
 
-    await app.changeChatSession("rename", "技术方案", discussion.scene_id);
-    expect(app.snapshot?.chatScene?.scene_meta.scene_label).toBe("技术方案");
-    expect(app.toastMessage).toBe("");
   });
   it("returns to the main scene without closing the right page from the Being shortcut", async () => {
     const main = { scene_id: "desktop-main", scene_meta: { client: "portal-desktop", scene_label: "日常对话" } };
@@ -428,6 +427,42 @@ describe("React desktop state lifecycle", () => {
     await app.returnToMainChat();
     expect(changeChatSession).toHaveBeenCalledTimes(1);
   });
+  it('refreshes the scene list and opens the selected conversation in the existing chat pane', async () => {
+    const main = { scene_id: 'desktop-main', scene_meta: { client: 'portal-desktop', scene_label: '主对话' } };
+    const created = { scene_id: 'desktop-created', scene_meta: { client: 'portal-desktop', scene_label: '项目讨论' } };
+    const initial = { ...state(), chatScene: main, chatSessions: [main] };
+    const snapshot = vi.fn().mockResolvedValueOnce(initial).mockResolvedValue({ ...initial, chatSessions: [main, created] });
+    const subscribe = vi.fn((_notify: (endpoint: string, open: boolean) => void) => () => {});
+    const app = new AppModel(api({ snapshot, onChatSessionsChanged: subscribe }).value);
+    app.post = vi.fn();
+    const stop = app.start();
+    try {
+      await vi.waitFor(() => expect(app.startup).toBe('ready'));
+      const source = app.chatSource;
+      const notify = subscribe.mock.calls[0][0];
+      notify('https://fixture.test/other', false);
+      expect(snapshot).toHaveBeenCalledTimes(1);
+      notify(initial.settings.endpoint, false);
+      await vi.waitFor(() => expect(app.snapshot?.chatSessions).toEqual([main, created]));
+      expect(app.chatSource).toBe(source);
+      expect(app.post).toHaveBeenCalledWith(expect.objectContaining({ type: 'beings:session-select', scene: main, scenes: [main, created], scope: 'all' }));
+
+      app.navigate('bonfire');
+      app.toggleChatSplit();
+      snapshot.mockResolvedValue({ ...initial, chatScene: created, chatSessions: [main, created] });
+      notify(initial.settings.endpoint, true);
+      await vi.waitFor(() => expect(app.snapshot?.chatScene).toEqual(created));
+      expect(app.chatSplitOpen).toBe(true);
+      expect(app.view).toBe('bonfire');
+      expect(app.chatSource).toBe(source);
+      expect(app.post).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'beings:session-select', scene: created, scenes: [main, created], scope: 'current' }));
+
+      snapshot.mockResolvedValue({ ...initial, chatSessions: [main, created] });
+      notify(initial.settings.endpoint, true);
+      await vi.waitFor(() => expect(app.snapshot?.chatScene).toEqual(main));
+      expect(app.post).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'beings:session-select', scene: main, scope: 'all' }));
+    } finally { stop(); }
+  });
   it("prevents duplicate log collections and allows retry after an export failure", async () => {
     vi.useFakeTimers();
     const pending = deferred<string>();
@@ -442,7 +477,7 @@ describe("React desktop state lifecycle", () => {
     expect(app.toastMessage).toContain('日志已打包');
     await app.collectLogs();
     expect(app.collectingLogs).toBe(false);
-    expect(app.toastMessage).toContain('权限不足');
+    expect(app.toastMessage).toContain('请检查访问权限');
   });
   it("previews Portal logs through Together without posting until the user composes a reference", async () => {
     vi.useFakeTimers();
@@ -605,13 +640,24 @@ describe("React desktop state lifecycle", () => {
     });
     expect(app.chatSource).toBe("");
   });
+  it.each([['connected', '已连接'], ['starting', '启动中'], ['running', '云端连接未确认'], ['reconnecting', '重连中'], ['error', '运行异常']] as const)('reports the returned %s phase after saving connection settings', async (phase, label) => {
+    const next = state(); next.portal.phase = phase; next.portal.beingEndpoint = next.settings.endpoint;
+    const app = new AppModel(api({save: async () => next}).value);
+    app.applySnapshot(state());
+    app.openConnectionSettings('portal');
+    app.editForm('portalName', 'new-name');
+    const toast = vi.spyOn(app, 'toast');
+    await app.saveSettings();
+    expect(toast).toHaveBeenCalledWith(`设置已保存，Portal ${label}。`);
+    app.closeSettings();
+  });
   it("does not overwrite an edited Portal name with late defaults", async () => {
     const pending = deferred<{ portalName: string; source: string }>();
     const app = new AppModel(
       api({ connectionDefaults: () => pending.promise }).value,
     );
     app.applySnapshot(state());
-    app.showSettings();
+    app.openConnectionSettings("portal");
     app.editForm("portalName", "my-portal");
     pending.resolve({ portalName: "detected", source: "old config" });
     await settle();
@@ -619,18 +665,108 @@ describe("React desktop state lifecycle", () => {
     expect(app.portalNameHelp).toContain("保留你填写的名称");
     app.closeSettings();
   });
-  it("invalidates closed forms and clears the connection secret", async () => {
+  it.each(['supervised', 'full-access'] as const)("saves other draft edits with the latest unedited permission: %s", async initialMode => {
+    const initial = state();
+    initial.settings.permissionMode = initialMode;
+    const nextMode = initialMode === 'supervised' ? 'full-access' : 'supervised';
+    const updated = { ...initial, settings: { ...initial.settings, permissionMode: nextMode } } as Snapshot;
+    const save = vi.fn(async () => updated);
+    const app = new AppModel(api({ save }).value);
+    app.applySnapshot(initial);
+    app.openConnectionSettings('portal');
+    app.editForm('portalName', 'edited-portal');
+    app.editForm('workspace', '/edited-workspace');
+    app.applySnapshot(updated);
+    expect(app.form).toMatchObject({ permissionMode: nextMode, portalName: 'edited-portal', workspace: '/edited-workspace' });
+    expect(app.hasConnectionDraft).toBe(true);
+    await app.saveSettings();
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ permissionMode: nextMode, portalName: 'edited-portal', workspace: '/edited-workspace' }));
+    app.closeSettings();
+  });
+  it("updates permission baselines without creating a draft and retains explicit permission choices", async () => {
+    const initial = state();
+    initial.settings.permissionMode = 'supervised';
+    const updated = { ...initial, settings: { ...initial.settings, permissionMode: 'full-access' } } as Snapshot;
+    const save = vi.fn(async () => initial);
+    const app = new AppModel(api({ save }).value);
+    app.applySnapshot(initial);
+    app.openConnectionSettings('portal');
+    await settle();
+    app.applySnapshot(updated);
+    app.applySnapshot(updated);
+    expect(app.form?.permissionMode).toBe('full-access');
+    expect(app.hasConnectionDraft).toBe(false);
+    app.editForm('permissionMode', 'supervised');
+    app.applySnapshot(updated);
+    expect(app.form?.permissionMode).toBe('supervised');
+    expect(app.hasConnectionDraft).toBe(true);
+    await app.saveSettings();
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ permissionMode: 'supervised' }));
+    app.closeSettings();
+  });
+  it("preserves an explicit choice back to the original permission", () => {
+    const initial = state();
+    initial.settings.permissionMode = 'supervised';
+    const app = new AppModel(api().value);
+    app.applySnapshot(initial);
+    app.openConnectionSettings('portal');
+    app.editForm('permissionMode', 'full-access');
+    app.editForm('permissionMode', 'supervised');
+    app.applySnapshot({ ...initial, settings: { ...initial.settings, permissionMode: 'full-access' } });
+    expect(app.form?.permissionMode).toBe('supervised');
+    expect(app.hasConnectionDraft).toBe(true);
+    app.closeSettings();
+  });
+  it("syncs hidden drafts without losing other edits and clears permission intent on discard", () => {
+    const app = new AppModel(api().value);
+    app.applySnapshot(state());
+    app.openConnectionSettings('portal');
+    app.editForm('portalName', 'edited-portal');
+    app.editForm('workspace', '/edited-workspace');
+    app.editForm('connectionLink', 'https://fixture.test/willow?token=draft');
+    app.returnToClientSettings();
+    const updated = { ...state(), settings: { ...state().settings, permissionMode: 'full-access' } } as Snapshot;
+    app.applySnapshot(updated);
+    app.openConnectionSettings('portal');
+    expect(app.form).toMatchObject({ permissionMode: 'full-access', portalName: 'edited-portal', workspace: '/edited-workspace', connectionLink: 'https://fixture.test/willow?token=draft' });
+    app.editForm('permissionMode', 'supervised');
+    app.discardConnectionDraft();
+    expect(app.form?.permissionMode).toBe('full-access');
+    expect(app.hasConnectionDraft).toBe(false);
+    app.applySnapshot(state());
+    expect(app.form?.permissionMode).toBe('supervised');
+    expect(app.hasConnectionDraft).toBe(false);
+    app.closeSettings();
+  });
+  it.each(['close', 'save', 'connection'] as const)("does not carry permission intent into a new form after %s", async action => {
+    const initial = state();
+    initial.settings.permissionMode = 'supervised';
+    const app = new AppModel(api({ save: async () => ({ ...initial, settings: { ...initial.settings, permissionMode: 'full-access' } }) }).value);
+    app.applySnapshot(initial);
+    app.openConnectionSettings('portal');
+    app.editForm('permissionMode', 'full-access');
+    if (action === 'save') await app.saveSettings();
+    else if (action === 'close') app.closeSettings();
+    else app.applySnapshot(state('river'));
+    app.openConnectionSettings('portal');
+    const next = { ...app.snapshot!, settings: { ...app.snapshot!.settings, permissionMode: action === 'save' ? 'supervised' : 'full-access' } } as Snapshot;
+    app.applySnapshot(next);
+    expect(app.form?.permissionMode).toBe(next.settings.permissionMode);
+    expect(app.hasConnectionDraft).toBe(false);
+    app.closeSettings();
+  });
+  it("invalidates closed forms and clears the subagent API key", async () => {
     const pending = deferred<{ portalName: string }>();
     const app = new AppModel(
       api({ connectionDefaults: () => pending.promise }).value,
     );
     app.applySnapshot(state());
-    app.showSettings();
-    app.editForm("connectionLink", "https://fixture.test/?token=secret");
+    app.openConnectionSettings("subagent");
+    app.editForm("subagentSetup", { provider: "openai", model: "fixture", api_key: "draft-secret", thinking: "medium" });
     app.closeSettings();
     pending.resolve({ portalName: "late" });
     await settle();
-    expect(app.form?.connectionLink).toBe("");
+    expect(app.form?.subagentSetup).toBeUndefined();
     expect(app.form?.portalName).toBe("portal");
   });
   it("returns from the subagent side panel without losing connection drafts", () => {
@@ -638,7 +774,7 @@ describe("React desktop state lifecycle", () => {
     const app = new AppModel(fixture.value), post = vi.fn();
     app.post = post;
     app.applySnapshot(state());
-    app.showSettings();
+    app.openConnectionSettings("portal");
     app.editForm("connectionLink", "https://fixture.test/?token=draft");
     const form = app.form;
     app.openSubagentSettings(true);
@@ -657,7 +793,7 @@ describe("React desktop state lifecycle", () => {
   it("preserves a connection draft through navigation and discards it explicitly", async () => {
     const app = new AppModel(api().value);
     app.applySnapshot(state());
-    app.openConnectionSettings();
+    app.openConnectionSettings("portal");
     await settle();
     app.editForm("workspace", "/draft-directory");
     app.editForm("connectionLink", "https://fixture.test/?token=draft");
@@ -665,28 +801,28 @@ describe("React desktop state lifecycle", () => {
     app.returnToClientSettings();
     app.openPortalSettings();
     app.returnToClientSettings();
-    app.openConnectionSettings();
+    app.openConnectionSettings("portal");
     expect(app.form?.workspace).toBe("/draft-directory");
     expect(app.form?.connectionLink).toContain("token=draft");
     app.discardConnectionDraft();
     expect(app.form?.workspace).toBe("/workspace");
-    expect(app.form?.connectionLink).toBe("");
+    expect(app.form?.connectionLink).toBeUndefined();
     expect(app.hasConnectionDraft).toBe(false);
     app.closeClientSettings();
   });
   it("does not restore another Being's draft or a discarded secret", () => {
     const app = new AppModel(api().value);
     app.applySnapshot(state());
-    app.openConnectionSettings();
+    app.openConnectionSettings("portal");
     app.editForm("connectionLink", "https://fixture.test/?token=old");
     app.returnToClientSettings();
     app.applySnapshot(state("river"));
-    app.openConnectionSettings();
-    expect(app.form?.connectionLink).toBe("");
+    app.openConnectionSettings("portal");
+    expect(app.form?.connectionLink).toBeUndefined();
     expect(app.hasConnectionDraft).toBe(false);
     app.editForm("workspace", "/discard-me");
     app.closeClientSettings();
-    app.openConnectionSettings();
+    app.openConnectionSettings("portal");
     expect(app.form?.workspace).toBe("/workspace");
     app.closeClientSettings();
   });
@@ -717,7 +853,7 @@ describe("React desktop state lifecycle", () => {
     app.applySnapshot(state());
 
     await app.openClientSettings();
-    app.openConnectionSettings();
+    app.openConnectionSettings("subagent");
     expect(app.settingsRoute).toBe("connection");
     expect(app.settingsOpen).toBe(true);
     app.returnToClientSettings();

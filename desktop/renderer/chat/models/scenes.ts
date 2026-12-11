@@ -7,6 +7,7 @@ export interface MessageScene {
   strict?: boolean;
 }
 export type HistoryScope = "current" | "all";
+export const MESSAGE_GROUP_GAP_MS = 60_000;
 
 const sceneTransitionPattern = /^【新消息来自 scene「[^」\r\n]{1,256}」】\r?\n\r?\n/;
 
@@ -45,7 +46,7 @@ export function messageScene(value: unknown): MessageScene {
 export function sceneName(scene: MessageScene, current: MessageScene, names: Record<string, string> = {}): string {
   const localName = scene.sceneId && Object.hasOwn(names, scene.sceneId) ? names[scene.sceneId] : undefined;
   return localName || (scene.sceneId && scene.sceneId === current.sceneId ? current.sceneLabel : undefined) ||
-    scene.sceneLabel || scene.sceneId || "未标记场景";
+    scene.sceneLabel || scene.sceneId || "未标记对话";
 }
 
 /** Unaddressed Being messages belong to the shared timeline, not a user room.

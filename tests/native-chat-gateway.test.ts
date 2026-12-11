@@ -55,6 +55,20 @@ function fixture(
   return { gateway, proxy, directory, get, post, send };
 }
 
+it('keeps Home relay credentials in the Heart header and uses the new credential after rotation', async () => {
+  let binding = { ...connection, token: '', relaySecret: 'first-secret', authMode: 'relay_header' as const, homeAccountId: 'account' };
+  const credentials: (string | null)[] = [];
+  const { send } = fixture(async (url, init) => {
+    expect(new URL(String(url)).searchParams.has('token')).toBe(false);
+    credentials.push(new Headers(init?.headers).get('X-Relay-Secret'));
+    return new Response(frames, { headers: { 'content-type': 'text/event-stream' } });
+  }, { binding: () => ({ scene, connection: binding }) });
+  await (await send('first')).text();
+  binding = { ...binding, relaySecret: 'next-secret' };
+  await (await send('second')).text();
+  expect(credentials).toEqual(['first-secret', 'next-secret']);
+});
+
 it('passes the visible prepared JSON to Heart and deduplicates its local receipt without sending the receipt upstream', async () => {
   const body = JSON.stringify({ message: '语音提问', ...scene });
   const upstream = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {

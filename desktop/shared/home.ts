@@ -1,9 +1,38 @@
-export const HOME_ORIGIN = 'https://home.beings.town';
+declare const PORTAL_DESKTOP_HOME_DEV: boolean | undefined;
+export const HOME_DEV = typeof PORTAL_DESKTOP_HOME_DEV !== 'undefined' && PORTAL_DESKTOP_HOME_DEV;
+export const HOME_BASE_URL = HOME_DEV ? 'https://dev.beings.town/being-home' : 'https://home.beings.town';
+const homeBase = new URL(HOME_BASE_URL);
+export const HOME_ORIGIN = homeBase.origin;
+export const HOME_PATH_PREFIX = homeBase.pathname.replace(/\/$/, '');
+export function resolveHomeResource(value: string): URL {
+  if (value.startsWith('/') && !value.startsWith('//') && HOME_PATH_PREFIX &&
+      value !== HOME_PATH_PREFIX && !value.startsWith(HOME_PATH_PREFIX + '/'))
+    return new URL(HOME_PATH_PREFIX + value, HOME_ORIGIN);
+  return new URL(value, HOME_BASE_URL + '/');
+}
+export interface HomeHeart { configured: boolean; conflicted?: boolean; origin?: string; heart_being_id?: string }
+export function matchesHomeHeart(connection: { endpoint: string; being: string } | null, heart?: HomeHeart) {
+  return !!connection && !!heart?.configured && !heart.conflicted &&
+    heart.heart_being_id === connection.being && heart.origin === new URL(connection.endpoint).origin;
+}
 /** Credential-free native Home contract. Remote viewer URLs never cross IPC. */
 export interface HomeComputer { id: string; being_profile_id: string; status: string; desired_state: string; generation: number }
 export interface HomeOperation { id: string; computer_id: string; kind: string; status: string; target_generation: number; error_code: string | null }
-export type HomeAction = 'login' | 'cancel-login' | 'initialize' | 'bind' | 'wake' | 'stop' | 'recreate' | 'open' | 'close' | 'logout';
+export type HomeAction = 'login' | 'cancel-login' | 'initialize' | 'bind' | 'wake' | 'stop' | 'recreate' | 'open' | 'close' | 'logout' | 'retry-being' | 'manage-binding';
+export const HOME_CHAT_PATH = '/v1/me/heart/chat';
+export type HomeDesktopAccess = 'legacy' | 'locked' | 'linked' | 'home';
+export type HomeBeingConnectionState = 'checking' | 'ready' | 'not_bound' | 'unavailable' | 'legacy';
 export interface HomeState {
+  beingConnection?: HomeBeingConnectionState;
+  localPortalUnavailable?: boolean;
+  homeBound?: boolean;
+  revision?: number;
+  desktopAccess?: HomeDesktopAccess;
+  relinkRequired?: boolean;
+  accountId?: string;
+  sessionVersion?: number;
+  chatBeingId?: string;
+  contextVersion?: string;
   authenticated: boolean;
   authenticating: boolean;
   username?: string;
@@ -22,6 +51,7 @@ export interface HomeState {
 export interface HomeBounds { x: number; y: number; width: number; height: number; visible: boolean; presentation?: 'preview' | 'browser'; dark?: boolean }
 export interface HomeAPI {
   files?: HomeFilesAPI;
+  connectorResources?: import('./connector-resources').ConnectorAccess;
   connectors?: HomeConnectorAPI;
   state(): Promise<HomeState>;
   refresh(): Promise<HomeState>;
@@ -88,6 +118,7 @@ export interface HomeConnectorAccount {
 export interface HomeConnectorField { name: string; label?: string; type?: string; required?: boolean; secret?: boolean; description?: string | null; placeholder?: string | null }
 export interface HomeConnectorSkill { export: string; name: string; description: string }
 export interface HomeConnectorDetail {
+  pairing?: 'weixin_qr' | null;
   name: string;
   /** Absolute URL resolved by the main process from Home's service-relative icon URL. */
   icon_url?: string | null;
@@ -111,9 +142,9 @@ export const MAX_LOCAL_KIT_BUNDLE = 64 * 1024 * 1024;
 /** Only published Home bundle resources can cross the desktop download bridge. */
 export function homeKitBundlePath(releaseId: string, bundle: NonNullable<HomeLocalKitDetail['bundle']>) {
   if (!/^[0-9a-f-]{36}$/i.test(releaseId) || !/^[0-9a-f]{64}$/.test(bundle.sha256) || !Number.isSafeInteger(bundle.size_bytes) || bundle.size_bytes <= 0 || bundle.size_bytes > MAX_LOCAL_KIT_BUNDLE) throw new Error('本地 Kit 安装包信息无效或超过 64 MB。');
-  const url = new URL(bundle.download_url, HOME_ORIGIN + '/');
+  const url = resolveHomeResource(bundle.download_url);
   const expected = `/v1/local-kit-bundles/${releaseId}/${bundle.sha256}`;
-  if (url.origin !== HOME_ORIGIN || url.pathname !== expected || url.search || url.hash || url.username || url.password) throw new Error('Home 返回了无效的本地 Kit 下载地址。');
+  if (url.origin !== HOME_ORIGIN || url.pathname !== HOME_PATH_PREFIX + expected || url.search || url.hash || url.username || url.password) throw new Error('Home 返回了无效的本地 Kit 下载地址。');
   return expected;
 }
 export interface HomeConnectorPreview { id: string; expires_at: string; requires_adoption: boolean; read_actions: string[]; write_actions: string[]; scopes: string[]; permission_notes: string[] }
@@ -123,6 +154,11 @@ export interface HomeConnectorTool {
   read_only: boolean; enabled: boolean; available: boolean; account_authorized: boolean; revision: number; contract_digest: string;
 }
 export interface HomeConnectorBeingAccess { enabled: boolean; revision: number; being_profile_id: string }
+export interface HomeConnectorToolChange {
+  component_id: string; connection_id: string; export: string; contract_digest: string;
+  request_id: string; expected_revision: number; being_profile_id?: string; enabled: boolean; confirm_write: boolean;
+}
+export interface HomeConnectorEnableAll { tools: (Omit<HomeConnectorToolChange, 'enabled'> & { enabled: true })[] }
 export const CONNECTOR_NETWORK_METHODS = {
   'app-detail': 'GET', 'local-kit-bundle': 'GET',
   catalog: 'GET', 'legacy-catalog': 'GET', 'local-kit-history': 'GET', 'report-local-kit-history': 'POST', installations: 'GET', installation: 'GET', detail: 'GET',
@@ -177,7 +213,7 @@ export interface HomeConnectorAPI {
   cancel(intentId: string): Promise<HomeConnectorEnableState>;
   openAuthorization(url: string): Promise<void>;
   tools(installationId: string): Promise<HomeConnectorTool[]>;
-  setTool(installationId: string, input: { component_id: string; connection_id: string; export: string; contract_digest: string; request_id: string; expected_revision: number; enabled: boolean; confirm_write: boolean }): Promise<HomeConnectorTool>;
+  setTool(installationId: string, input: HomeConnectorToolChange): Promise<HomeConnectorTool>;
   beingAccess(installationId: string): Promise<HomeConnectorBeingAccess>;
   setBeingAccess(installationId: string, enabled: boolean, expectedRevision: number): Promise<HomeConnectorBeingAccess>;
   lifecycle(installationId: string, action: 'enable' | 'disable' | 'uninstall', expectedRevision: number, requestId?: string): Promise<{ accepted: true } | { accepted: false; message: string }>;

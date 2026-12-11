@@ -84,6 +84,7 @@ try {
   app = await launchDesktop({ executablePath: await desktopExecutable(), timeout: 30_000,
     env: { ...process.env, PORTAL_DESKTOP_USER_DATA: path.join(temporary, 'profile') } });
   page = await app.firstWindow();
+  await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.waitForFunction(() => Boolean(window.beings));
   await until(async () => (await state()).phase === 'connected');
   const reopened = await page.evaluate(() => window.beings.snapshot());
@@ -124,9 +125,8 @@ try {
   });
   await waitForChatReady(page);
   await page.locator('#options-trigger').click();
-  await page.screenshot({ path: path.join(os.tmpdir(), 'beings-open-loom.png') });
-  await page.locator('#options-help').click();
-  await page.locator('#open-loom').click();
+  await clickWhenPointerReady(page, page.locator('#options-help'));
+  await clickWhenPointerReady(page, page.locator('#open-loom'));
   assert.equal((await page.evaluate(() => window.beings.browserState())).open, true);
   await page.evaluate(() => window.beings.browserAction('external'));
   assert.deepEqual(await app.evaluate(() => globalThis.loomTargets), [`http://127.0.0.1:${server.address().port}/fixture/?token=${token}`]);
@@ -209,13 +209,18 @@ try {
   assert(!preview.includes(token));
   assert.equal(chatRequests.length, 0);
   await page.locator('#scene-compose').click();
-  await page.getByText('对话输入框已有草稿，请先处理原草稿，再放入引用。', { exact: true }).waitFor();
+  await page.getByText('对话输入框已有草稿，请先处理原草稿。', { exact: true }).waitFor();
   assert.equal(await frame.locator('#input').evaluate(el => el.value ?? el.editor.getMarkdown()), '保留未发送草稿');
   assert.equal(await frame.locator('#pending-files.active').count(), 1);
   assert.equal(chatRequests.length, 0);
-  await frame.locator('#input').fill('');
+  const draftInput = frame.locator('#input');
+  await draftInput.press('ControlOrMeta+a');
+  await draftInput.press('Backspace');
+  assert.equal(await draftInput.evaluate(el => el.value ?? el.editor.getMarkdown()), '');
   await frame.locator('#pending-files .pending-file').hover();
   await frame.getByRole('button', { name: '移除 draft.txt', exact: true }).click();
+  await page.locator('#companion-panel').waitFor({ state: 'hidden' });
+  await page.locator('#toggle-companion').click();
   await page.locator('#scene-compose').click();
   await page.locator('#companion-panel').waitFor({ state: 'hidden' });
   const quote = await frame.locator('#input').evaluate(el => el.value ?? el.editor.getMarkdown());
@@ -242,7 +247,7 @@ try {
   await until(async () => (await state()).phase === 'connected');
   for (const enabled of [true, false]) {
     await openPortal();
-    await page.getByRole('button',{name:'本机配置 名称、工作目录、后台常驻与工具权限',exact:true}).click();
+    await page.getByRole('button',{name:'本机配置',exact:true}).click();
     assert.equal(await page.locator('#screenshot-input').count(), 0);
     assert.equal(await page.locator('#exec-input').isEnabled(), true);
     assert.equal(await page.locator('#kits-input').isEnabled(), true);
@@ -290,6 +295,14 @@ try {
   await app.close(); app = null;
   assert.throws(() => process.kill(exitPid, 0), /ESRCH/);
   console.log('PASS: bundled Portal lifecycle and reconnect, imported config switches on/off, screenshot without extra setting, nonempty log export, Together log preview and quotation with explicit user send, existing draft/attachment protection, concise errors, current Being routing and scoped file access');
+} catch (error) {
+  console.error((await readFile(path.join(path.join(temporary, 'profile'), 'logs', 'client-errors.log'), 'utf8').catch(() => '')).split('\n').slice(-15).join('\n'));
+  const page = app?.windows()[0];
+  if (page) console.error(await page.evaluate(async () => {
+    const { portal, notice } = await window.beings.snapshot();
+    return { phase: portal.phase, message: portal.message, notice, logs: portal.logs.slice(-12) };
+  }).catch(() => 'Portal snapshot unavailable'));
+  throw error;
 } finally {
   if (app) await app.close().catch(() => {});
   for (const request of pending.values()) clearTimeout(request.timer);

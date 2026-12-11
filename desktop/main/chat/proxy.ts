@@ -1,9 +1,12 @@
+import { randomUUID } from 'node:crypto';
 import { ATTACHMENT_TRANSFER_TIMEOUT_MS } from '../../shared/attachment-limits';
 import {attachmentError} from '../../shared/attachment-error';
 import { attachmentRoute, handleAttachment } from './attachments';
 import { handleImageGeneration, imageGenerationRoute } from './image-generations';
 import type { Connection } from './connection';
-import type { ChatScene } from '../../shared/types';
+import { submittedWorkSplits, type SubmittedWorkSplit } from '../../shared/work-split';
+import type { ChatScene, PreparedChatScene } from '../../shared/types';
+import { workCommandHint, workPageHint } from '../../shared/work';
 import { stripScenePortalNotice, withScenePortalNotice } from '../../shared/scene-portal-context';
 
 export interface ChatGatewayRequest extends RequestInit { portalRequestId?: string }
@@ -28,22 +31,25 @@ export function upstreamRequest(request: Request, connection: Connection) {
     const route = local.searchParams.get('route');
     if (route && route.length <= 256) url.searchParams.set('route', route);
   }
-  url.searchParams.set('token', connection.token);
   const headers = new Headers();
+  if (connection.authMode === 'relay_header') headers.set('X-Relay-Secret', connection.relaySecret);
+  else url.searchParams.set('token', connection.token);
   if (request.headers.has('content-type')) headers.set('content-type', request.headers.get('content-type')!);
   headers.set('accept', request.headers.get('accept') || '*/*');
-  if (local.pathname.startsWith('/api/llm/')) headers.set('X-Relay-Secret', connection.relaySecret);
+  if (!connection.homeAccountId && local.pathname.startsWith('/api/llm/')) headers.set('X-Relay-Secret', connection.relaySecret);
   return { url: url.href, headers };
 }
 
 export class ChatProxy {
   localHistory?: (path: string, init: RequestInit) => Promise<Response>;
+  onWorkSplit?: (endpoint: string, sceneId: string, split: SubmittedWorkSplit) => Promise<string>;
   onAttachmentUploaded?: (token:string, endpoint:string, id:string, checksum:string) => Promise<void>;
   private requests = new Set<AbortController>();
+  private lastWorkSource?: { endpoint: string; reference: string; source: { sceneId: string; seq: number } };
   private noticeSequence = 0;
   private portalRevision = 0;
   private acceptedNotice?: { key: string; sequence: number };
-  private prepared = new Map<string, { key: string; sequence: number; includePortalNotice: boolean }>();
+  private prepared = new Map<string, { key: string; sequence: number; includePortalNotice: boolean; plainWork?: boolean }>();
   constructor(private getConnection: () => Connection | null, private fetchUpstream: typeof fetch, private scene?: ChatScene | (() => ChatScene | undefined), private resolveScene?: (id: string) => ChatScene | undefined, private notifyScenePortal = false) {}
   setFetchUpstream(fetcher: typeof fetch) { this.fetchUpstream = fetcher; }
   abortAll() { for (const controller of this.requests) controller.abort(); this.requests.clear(); this.prepared.clear(); }
@@ -59,6 +65,64 @@ export class ChatProxy {
     // The shell may close between preparing the visible body and submitting it.
     setTimeout(() => { if (this.prepared.get(requestId) === prepared) this.prepared.delete(requestId); }, 30_000).unref();
     return { scene, includePortalNotice: prepared.includePortalNotice };
+  }
+  async prepareChatScene(endpoint: string, sceneId: string, requestId: string, text?: string): Promise<PreparedChatScene | null> {
+    const capture = this.prepareScene(endpoint, sceneId, requestId);
+    if (!capture || typeof text !== 'string' || !text.includes('[/客户端斜杠功能上下文]')) return capture;
+    const prepared = this.prepared.get(requestId)!;
+    const work = await this.prepareWorkMessage(endpoint, sceneId, text);
+    if (this.prepared.get(requestId) !== prepared) return null;
+    if (work.plainWork) {
+      prepared.plainWork = true;
+      prepared.includePortalNotice = false;
+    }
+    return { scene: capture.scene, includePortalNotice: prepared.includePortalNotice, message: work.text };
+  }
+  private async prepareWorkMessage(endpoint: string, sceneId: string, text: string) {
+    if (this.onWorkSplit) {
+      const splits = submittedWorkSplits(text);
+      if (splits.length) {
+        const refs = [];
+        for (const split of splits) {
+          const ref = await this.onWorkSplit(endpoint, sceneId, split);
+          refs.push(`${split.title} → ${ref}`);
+        }
+        const hint = `本轮确认的拆分记录（按方案顺序）：${refs.join('；')}。单项任务确认按交付要求创建或更新一项任务；目标确认按预期和验收条件创建或更新目标，并落实已选任务及依赖。显式自定义的任务步骤沿用确认的编排。对本方案执行 @work create、create-goal、update、update-goal 时在 JSON 加入对应的 splitRef，复用已有任务时用 update 关联原记录。`;
+        text = text.replace('\n[/客户端斜杠功能上下文]', () => '\n' + hint + ' 任务的 quote 字段逐字引用确认方案正文中对应本任务的交付要求，最多 2000 字；你的补充写入 description 或 specification。\n[/客户端斜杠功能上下文]');
+      }
+    }
+    const context = text.split('\n\n[客户端斜杠功能上下文]\n').at(-1);
+    const workHintEnd = workCommandHint + '\n[/客户端斜杠功能上下文]';
+    const plainWork = context === workHintEnd || (context?.startsWith(workPageHint) && context.endsWith('\n' + workHintEnd));
+    if (!plainWork && text.includes('[/客户端斜杠功能上下文]') &&
+        /(?:\/work\b|@work\b)/.test(text)) {
+      const reference = randomUUID();
+      text = text.replace('\n[/客户端斜杠功能上下文]', () =>
+        '\n事项消息标识 ' + reference + '。本轮创建或更新任务、目标时将此标识作为 sourceRef 传给 @work。\n[/客户端斜杠功能上下文]');
+    }
+    return { text, plainWork };
+  }
+  async workChatSource(endpoint: string, sceneId: string, reference: string, signal: AbortSignal) {
+    const connection = this.getConnection();
+    if (connection?.endpoint !== endpoint || !/^(?:[0-9a-f]{24}|[0-9a-f-]{36})$/.test(reference)) return;
+    const cached = this.lastWorkSource;
+    if (cached?.endpoint === endpoint && cached.reference === reference && cached.source.sceneId === sceneId) return cached.source;
+    const history = upstreamRequest(new Request('beings://chat/api/history?limit=100'), connection);
+    const marker = reference.length === 24 ? ' → ' + reference : '事项消息标识 ' + reference;
+    try {
+      const response = await this.fetchUpstream(history.url, { headers: history.headers, redirect: 'error', credentials: 'omit',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(2500)]) });
+      if (!response.ok) return;
+      const data = await response.json() as { messages?: { role: string; seq: number; scene_id: string; content: string }[] };
+      const matches = data.messages?.filter(row => row.role === 'user' && row.scene_id === sceneId &&
+        Number.isSafeInteger(row.seq) && row.seq > 0 && typeof row.content === 'string' &&
+        row.content.split('\n\n[客户端').slice(1).some(context => context.includes(marker)));
+      if (matches?.length === 1) {
+        const source = { sceneId, seq: matches[0].seq };
+        if (reference.length === 36) this.lastWorkSource = { endpoint, reference, source };
+        return source;
+      }
+    } catch { /* The task can still keep its conversation when history is unavailable. */ }
   }
   async handle(request: Request): Promise<Response> {
     const connection = this.getConnection();
@@ -142,12 +206,12 @@ export class ChatProxy {
     const isChatSend = request.method === 'POST' && new URL(request.url).pathname === '/api/chat/stream';
     const localId = isChatSend ? request.headers.get('X-Portal-Request-Id') : null;
     if (isChatSend && !scene) {
-      return Response.json({ error: '客户端场景不可用，暂时无法发送消息。请检查启动提示并重启客户端。' }, { status: 409 });
+      return Response.json({ error: '客户端对话不可用，暂时无法发送消息。请检查启动提示并重启客户端。' }, { status: 409 });
     }
     const expectedScene = request.headers.get('X-Portal-Scene-Id');
     if (isChatSend && expectedScene && expectedScene !== scene?.scene_id) scene = this.resolveScene?.(expectedScene);
     if (isChatSend && expectedScene && expectedScene !== scene?.scene_id)
-      return Response.json({ error: '场景已切换，请在原场景中重试。' }, { status: 409 });
+      return Response.json({ error: '对话已切换，请在原对话中重试。' }, { status: 409 });
     const controller = new AbortController();
     this.requests.add(controller);
     const abort = () => controller.abort();
@@ -195,11 +259,15 @@ export class ChatProxy {
             clearTimeout(timeout); cleanup();
             return Response.json({ error: '场景上下文已变化，请重试。' }, { status: 409 });
           }
-          if (this.notifyScenePortal) notice = { key, sequence: prepared.sequence };
-        } else if (this.notifyScenePortal && scene && typeof message.message === 'string') {
-          notice = { key, sequence: ++this.noticeSequence };
-          message.message = stripScenePortalNotice(message.message);
-          if (notice.key !== this.acceptedNotice?.key) message.message = withScenePortalNotice(message.message, scene);
+          if (this.notifyScenePortal && !prepared.plainWork) notice = { key, sequence: prepared.sequence };
+        } else if (scene && typeof message.message === 'string') {
+          const work = await this.prepareWorkMessage(connection.endpoint, scene.scene_id, message.message);
+          message.message = work.text;
+          if (!work.plainWork && this.notifyScenePortal) {
+            notice = { key, sequence: ++this.noticeSequence };
+            message.message = stripScenePortalNotice(message.message);
+            if (notice.key !== this.acceptedNotice?.key) message.message = withScenePortalNotice(message.message, scene);
+          }
         }
         body = JSON.stringify({ ...message, ...scene });
         upstream.headers.set('content-type', 'application/json');

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { loadDesktopScene } from '../desktop/main/chat/scene';
+import { ChatSessions, loadDesktopScene } from '../desktop/main/chat/scene';
 import { ChatProxy } from '../desktop/main/chat/proxy';
 import { parseConnection } from '../desktop/main/chat/connection';
 
@@ -21,31 +21,31 @@ afterEach(async () => {
 });
 
 describe('persistent desktop room', () => {
-  it('keeps its ID across restart and upgrade, updates labels, and separates profiles', async () => {
+  it('keeps its ID and main label across restart and upgrade, and separates profiles', async () => {
     const directory = await profile();
-    const first = await loadDesktopScene(directory, '0.1.2', '广春泽PC');
+    const first = await loadDesktopScene(directory, '0.1.2');
     expect(first.scene_id).toMatch(/^desktop-[0-9a-f-]{36}$/);
-    expect(first.scene_meta).toEqual({ client: 'portal-desktop/0.1.2', scene_label: '桌面·广春泽PC' });
-    expect(await loadDesktopScene(directory, '0.1.2', '广春泽PC')).toEqual(first);
-    const upgraded = await loadDesktopScene(directory, '0.1.3', '新设备名');
+    expect(first.scene_meta).toEqual({ client: 'portal-desktop/0.1.2', scene_label: '主对话' });
+    expect(await loadDesktopScene(directory, '0.1.2')).toEqual(first);
+    const upgraded = await loadDesktopScene(directory, '0.1.3');
     expect(upgraded.scene_id).toBe(first.scene_id);
-    expect(upgraded.scene_meta).toEqual({ client: 'portal-desktop/0.1.3', scene_label: '桌面·新设备名' });
+    expect(upgraded.scene_meta).toEqual({ client: 'portal-desktop/0.1.3', scene_label: '主对话' });
     expect(JSON.parse(await readFile(path.join(directory, 'chat-scene.json'), 'utf8'))).toEqual({ scene_id: first.scene_id });
-    const other = await loadDesktopScene(path.join(directory, 'other-profile'), '0.1.2', '广春泽PC');
+    const other = await loadDesktopScene(path.join(directory, 'other-profile'), '0.1.2');
     expect(other.scene_id).not.toBe(first.scene_id);
   });
 
   it.each(['{incomplete', '{"scene_id":""}'])('preserves an invalid saved identity instead of silently switching rooms: %s', async saved => {
     const directory = await profile(), file = path.join(directory, 'chat-scene.json');
     await writeFile(file, saved);
-    await expect(loadDesktopScene(directory, '0.1.2', 'PC')).rejects.toThrow();
+    await expect(loadDesktopScene(directory, '0.1.2')).rejects.toThrow();
     expect(await readFile(file, 'utf8')).toBe(saved);
   });
 
   it('does not return a temporary identity if persistence fails', async () => {
     const directory = await profile();
     await mkdir(path.join(directory, 'chat-scene.json.tmp'));
-    await expect(loadDesktopScene(directory, '0.1.2', 'PC')).rejects.toThrow();
+    await expect(loadDesktopScene(directory, '0.1.2')).rejects.toThrow();
     await expect(readFile(path.join(directory, 'chat-scene.json'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });
@@ -85,7 +85,7 @@ describe('desktop scene request scope', () => {
     const proxy = new ChatProxy(() => connection, upstream);
     const result = await proxy.handle(new Request('beings://chat/api/chat/stream', { method: 'POST', body: JSON.stringify({ message: '你好', ...suppliedScene }) }));
     expect(result.status).toBe(409);
-    expect(await result.json()).toEqual({ error: '客户端场景不可用，暂时无法发送消息。请检查启动提示并重启客户端。' });
+    expect(await result.json()).toEqual({ error: '客户端对话不可用，暂时无法发送消息。请检查启动提示并重启客户端。' });
     expect(upstream).not.toHaveBeenCalled();
   });
 
@@ -99,81 +99,52 @@ describe('desktop scene request scope', () => {
 });
 
 describe('multiple sessions for one Being', () => {
-  it('binds external scene IDs, deduplicates, persists and only removes the local entry', async () => {
-    const { ChatSessions } = await import('../desktop/main/chat/scene');
+  it('opens the original main conversation and preserves all saved history across restarts', async () => {
     const directory = await profile();
-    const original = await loadDesktopScene(directory, 'test', 'PC');
-    const sessions = new ChatSessions(directory, original);
+    const fallback = await loadDesktopScene(directory, 'test');
+    const main = { ...fallback, scene_id: 'desktop-previous-main' };
+    const legacy = { ...main, scene_id: 'existing-bound-chat', scene_meta: { ...main.scene_meta, scene_label: '旧讨论' } };
+    const oldMain = { ...main, scene_meta: { ...main.scene_meta, scene_label: 'desktop-mac' } };
+    const saved = JSON.stringify({ version: 1, groups: { alice: { active: legacy.scene_id, scenes: [oldMain, legacy] } } });
+    const file = path.join(directory, 'chat-sessions.json');
+    await writeFile(file, saved);
+    const sessions = new ChatSessions(directory, fallback);
     await sessions.load();
-    await sessions.change('alice', 'bind', '共享会话', ' feishu-shared ');
-    expect(sessions.current('alice').scene_id).toBe('feishu-shared');
-    await sessions.change('alice', 'bind', '重复名称', 'feishu-shared');
-    expect(sessions.list('alice')).toHaveLength(2);
-    expect(sessions.current('alice').scene_meta.scene_label).toBe('共享会话');
-    expect(sessions.list('bob')).toEqual([original]);
-    const reopened = new ChatSessions(directory, original);
-    await reopened.load();
-    expect(reopened.current('alice').scene_id).toBe('feishu-shared');
-    for (const invalid of ['', 'a b', 'a\nb', 'x'.repeat(257)]) {
-      await expect(reopened.change('alice', 'bind', '无效', invalid)).rejects.toThrow('场景 ID');
-    }
-    await reopened.change('alice', 'delete', 'feishu-shared');
-    expect(reopened.list('alice')).toEqual([original]);
-    await reopened.change('alice', 'bind', '重新绑定', 'feishu-shared');
-    expect(reopened.current('alice').scene_id).toBe('feishu-shared');
+    expect(sessions.current('alice')).toEqual(main);
+    expect(sessions.list('alice')).toEqual([main, legacy]);
+    sessions.select('alice', legacy.scene_id);
+    expect(sessions.current('alice')).toEqual(legacy);
+    expect(() => sessions.select('bob', legacy.scene_id)).toThrow();
+    expect(sessions.list('bob')).toEqual([fallback]);
+    await sessions.load();
+    expect(sessions.current('alice')).toEqual(main);
+    expect(await readFile(file, 'utf8')).toBe(saved);
   });
 
-  it('migrates the existing room, persists multiple scenes and selections, and separates Beings', async () => {
-    const { ChatSessions } = await import('../desktop/main/chat/scene');
+  it('persists removal of a historical scene for one Being and falls back to the main scene', async () => {
     const directory = await profile();
-    const original = await loadDesktopScene(directory, 'test', 'PC');
-    const sessions = new ChatSessions(directory, original);
+    const main = await loadDesktopScene(directory, 'test');
+    const legacy = { ...main, scene_id: 'existing-bound-chat' };
+    const group = { active: main.scene_id, scenes: [main, legacy] };
+    const file = path.join(directory, 'chat-sessions.json');
+    const saved = JSON.stringify({ version: 1, groups: { alice: group, bob: group } });
+    await writeFile(file, saved);
+    const sessions = new ChatSessions(directory, main);
     await sessions.load();
-    expect(sessions.current('alice')).toEqual(original);
-    await sessions.change('alice', 'create', '方案讨论');
-    const discussion = sessions.current('alice');
-    expect(discussion.scene_id).not.toBe(original.scene_id);
-    await sessions.change('alice', 'create', '日常聊天');
-    expect(sessions.list('alice')).toHaveLength(3);
-    expect(sessions.list('bob')).toEqual([original]);
-    await sessions.change('alice', 'select', discussion.scene_id);
-    await sessions.change('alice', 'rename', '技术方案');
-    const reopened = new ChatSessions(directory, original);
-    await reopened.load();
-    expect(reopened.current('alice')).toMatchObject({ scene_id: discussion.scene_id, scene_meta: { scene_label: '技术方案' } });
-    expect(reopened.list('alice')).toHaveLength(3);
-    await expect(reopened.change('alice', 'select', 'missing')).rejects.toThrow('不存在');
-    await expect(reopened.change('alice', 'create', '  ')).rejects.toThrow('名称');
-    await mkdir(path.join(directory, 'chat-sessions.json.tmp'));
-    await expect(reopened.change('alice', 'create', '保存失败')).rejects.toThrow();
-    expect(reopened.list('alice')).toHaveLength(3);
-  });
+    sessions.select('alice', legacy.scene_id);
+    await expect(sessions.remove('alice', main.scene_id)).rejects.toThrow('主对话不能删除');
+    await mkdir(file + '.tmp');
+    await expect(sessions.remove('alice', legacy.scene_id)).rejects.toThrow();
+    expect(sessions.current('alice')).toEqual(legacy);
+    expect(await readFile(file, 'utf8')).toBe(saved);
+    await rm(file + '.tmp', { recursive: true });
 
-  it('renames a targeted inactive scene, deletes durably and replaces the last scene', async () => {
-    const { ChatSessions } = await import('../desktop/main/chat/scene');
-    const directory = await profile();
-    const original = await loadDesktopScene(directory, 'test', 'PC');
-    const sessions = new ChatSessions(directory, original);
+    await sessions.remove('alice', legacy.scene_id);
+    expect(sessions.current('alice')).toEqual(main);
     await sessions.load();
-    await sessions.change('alice', 'create', 'B');
-    const b = sessions.current('alice').scene_id;
-    await sessions.change('alice', 'rename', 'A renamed', original.scene_id);
-    expect(sessions.current('alice').scene_id).toBe(b);
-    expect(sessions.list('alice')[0].scene_meta.scene_label).toBe('A renamed');
-    await expect(sessions.change('alice', 'delete', 'missing')).rejects.toThrow('不存在');
-    await sessions.change('alice', 'delete', original.scene_id);
-    expect(sessions.current('alice').scene_id).toBe(b);
-    expect(sessions.list('bob')).toEqual([original]);
-    await sessions.change('alice', 'delete', b);
-    const fresh = sessions.current('alice');
-    expect(fresh.scene_id).not.toBe(b);
-    expect(fresh.scene_id).not.toBe(original.scene_id);
-    const reopened = new ChatSessions(directory, original);
-    await reopened.load();
-    expect(reopened.list('alice')).toEqual([fresh]);
-    await mkdir(path.join(directory, 'chat-sessions.json.tmp'));
-    await expect(reopened.change('alice', 'delete', fresh.scene_id)).rejects.toThrow();
-    expect(reopened.current('alice')).toEqual(fresh);
+    expect(sessions.list('alice')).toEqual([main]);
+    expect(sessions.list('bob')).toEqual([main, legacy]);
+    expect(() => sessions.select('alice', legacy.scene_id)).toThrow('本机没有这条对话');
   });
 
   it('rejects sends from the previously selected scene and snapshots identity before reading the body', async () => {

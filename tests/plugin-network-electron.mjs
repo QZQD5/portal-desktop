@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
+import { build as rendererBuild } from '../scripts/renderer-build.mjs';
 import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { _electron as electron } from 'playwright';
+import { expect } from 'playwright/test';
 
 const root = await mkdtemp(path.join(os.tmpdir(), 'plugin-network-electron-'));
 const server = createServer(async (req, res) => {
@@ -18,8 +20,8 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
 let app;
 try {
-  await writeFile(path.join(root, 'index.html'), '<html><body><div id="root"></div><script src="shell.js"></script></body></html>');
-  await build({ stdin: { loader: 'tsx', resolveDir: process.cwd(), contents: `
+  await writeFile(path.join(root, 'index.html'), '<html><head><link rel="stylesheet" href="/shell.css"></head><body><div id="root"></div><script src="shell.js"></script></body></html>');
+  await rendererBuild({ stdin: { loader: 'tsx', resolveDir: process.cwd(), contents: `
     import React from 'react'; import {createRoot} from 'react-dom/client';
     import {PluginFrame} from './desktop/renderer/plugins/page';
     const model = { prepareSession: async () => {}, showCommands() {}, compose: async () => {}, applyUI() {} };
@@ -48,7 +50,7 @@ try {
       await registry.install(await readPlugin(source),{kind:'local'});
       registerLocalProtocol(${JSON.stringify(root)},{handle:async()=>new Response('')},registry); configureLocalSession();
       ipcMain.handle('open',()=>registry.open('example.network','main')); ipcMain.handle('close',(_,token)=>registry.close(token)); ipcMain.handle('call',(_, ...args)=>registry.call(...args));
-      const window=new BrowserWindow({show:false,webPreferences:{preload:${JSON.stringify(path.join(root, 'preload.cjs'))},sandbox:true,contextIsolation:true,nodeIntegration:false}});
+      const window=new BrowserWindow({show:true,webPreferences:{preload:${JSON.stringify(path.join(root, 'preload.cjs'))},sandbox:true,contextIsolation:true,nodeIntegration:false}});
       window.webContents.setWindowOpenHandler(()=>({action:'deny'}));
       await window.loadURL('beings://desktop/');
     });
@@ -57,9 +59,9 @@ try {
   const page = await app.firstWindow();
   const frame = page.frameLocator('.plugin-frame');
   await frame.locator('#article').waitFor();
+  await page.getByText('正在加载插件…', { exact: true }).waitFor({ state: 'hidden' });
   await frame.locator('#article').click();
-  await page.waitForTimeout(100);
-  assert.deepEqual(await app.evaluate(() => globalThis.opened), ['https://example.com/article']);
+  await expect.poll(() => app.evaluate(() => globalThis.opened)).toEqual(['https://example.com/article']);
   const plugin = await (await page.locator('.plugin-frame').elementHandle()).contentFrame();
   // Exercise both the real iframe sandbox and the protocol's CSP sandbox.
   const exportedFile = path.join(root, 'team-export.json');
@@ -105,7 +107,7 @@ try {
   assert.deepEqual(result.forwarded, {method:'POST',body:'{"fresh":true}',auth:'Bearer plugin-fixture',value:'live API response'});
   assert.equal(result.redirected, true);
   assert.equal(result.url, base + '/api');
-  assert.equal(result.sdk, '1.5.0'); assert.equal(result.node, 'undefined'); assert.equal(result.preload, 'undefined');
+  assert.equal(result.sdk, '1.9.0'); assert.equal(result.node, 'undefined'); assert.equal(result.preload, 'undefined');
   assert.deepEqual(await app.evaluate(() => globalThis.opened), ['https://example.com/article', 'https://example.com/sdk']);
   if (process.env.PLUGIN_NETWORK_PUBLIC_TEST === '1') {
     const publicResult = await plugin.evaluate(async () => {

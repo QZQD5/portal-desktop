@@ -1,3 +1,4 @@
+import { EmptyResults } from '../../shared/components/empty-results';
 import { Icon } from '../../shared/icons/icon';
 import { useEffect, useRef } from "react";
 import type { AppModel } from "../models/app";
@@ -36,10 +37,12 @@ export function ChatSearch({ model }: { model: AppModel }) {
   return (
     <Dialog
       id="chat-search-panel"
+      data-ui-dialog-motion="none"
       aria-label="查找对话"
       open={app.searchOpen}
       onClose={close}
       onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing || event.keyCode === 229) return;
         if (event.key === "Escape") {
           event.preventDefault();
           close();
@@ -71,8 +74,8 @@ export function ChatSearch({ model }: { model: AppModel }) {
           ref={input}
           type="search"
           maxLength={500}
-          placeholder="搜索所有场景的对话…"
-          aria-label="搜索所有场景的对话"
+          placeholder="搜索对话记录…"
+          aria-label="搜索对话记录"
           autoComplete="off"
           value={app.search}
           onChange={(event) => {
@@ -100,13 +103,18 @@ export function ChatSearch({ model }: { model: AppModel }) {
               title={entry.text}
               onClick={() => {
                 close();
+                const seq = /^history-(\d+)$/.exec(entry.id)?.[1];
+                if (seq && app.snapshot?.chatSessions?.some(scene => scene.scene_id === entry.sceneId)) {
+                  void app.run(() => app.changeChatSession('select', entry.sceneId!, Number(seq)));
+                  return;
+                }
                 app.navigate("chat");
                 app.post({ type: "beings:search-jump", id: entry.id });
               }}
             >
               <span className="search-result-icon" aria-hidden="true"><Icon name="chat-outline" /></span>
               <span className="search-result-copy">
-                <strong>{app.snapshot?.chatSessions?.find(scene=>scene.scene_id===entry.sceneId)?.scene_meta?.scene_label || entry.sceneLabel || entry.sceneId || '未标记场景'}</strong>
+                <strong>{app.snapshot?.chatSessions?.find(scene=>scene.scene_id===entry.sceneId)?.scene_meta?.scene_label || entry.sceneLabel || entry.sceneId || '历史对话'}</strong>
                 <span>{entry.role === 'user' ? '你' : 'Being'} · <MatchText text={entry.text} query={query}/></span>
                 {entry.at && <time>{Number.isNaN(Date.parse(entry.at)) ? '' : new Date(entry.at).toLocaleString('zh-CN',{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'})}</time>}
               </span>
@@ -114,10 +122,13 @@ export function ChatSearch({ model }: { model: AppModel }) {
           </div>
         ))}
       </div>
-      <p id="chat-search-status" role="status">
-        {!query ? '搜索所有场景中你与 Being 的对话内容' : app.searchError || (app.searchLoading ? `正在搜索全部历史… 已找到 ${matches.length} 条` : matches.length ? `${matches.length === 200 ? '最近 200' : matches.length} 条匹配消息 · 所有场景` : '没有匹配的对话内容')}
+      {query && !app.searchLoading && !app.searchError && !matches.length
+        ? <EmptyResults compact title="没有匹配的对话内容" description="试试消息正文中的其他关键词。"
+          action={{ label: '清除搜索', onClick: () => { app.search = ''; app.changed(); input.current?.focus(); } }} />
+        : <p id="chat-search-status" role="status">
+        {!query ? '搜索你与 Being 的对话内容' : app.searchError || (app.searchLoading ? `正在搜索全部历史… 已找到 ${matches.length} 条` : `${matches.length === 200 ? '最近 200' : matches.length} 条匹配消息`)}
         {app.searchError && <button className="text-button" onClick={()=>app.post({type:'beings:search-request',query:app.search})}>重试</button>}
-      </p>
+      </p>}
     </Dialog>
   );
 }

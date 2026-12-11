@@ -34,6 +34,7 @@ export interface SaveSettings {
   subagentEnabled?: boolean;
   subagentSetup?: SubagentSetup;
   subagentInherit?: boolean;
+  subagentDefaultThinking?: import('./subagent-model').DefaultThinking;
   connectionLink?: string;
   workspace: string;
   portalBinary: string;
@@ -49,34 +50,62 @@ export type PortalPhase = 'running' | 'stopped' | 'starting' | 'connected' | 're
 export interface PortalState { phase: PortalPhase; pid?: number; managed?: boolean; runtimePath?: string; conflict?: boolean; portalName?: string; beingEndpoint?: string; message: string; logs: string[] }
 export interface BackgroundState { supported: boolean; installed: boolean; enabled: boolean; running: boolean; existing: boolean; label?: string; pid?: number; message: string }
 export interface ChatScene { scene_id: string; scene_meta: { client: string; scene_label: string; portal_name?: string; portal_status?: PortalPhase } }
-export interface PreparedChatScene { scene: ChatScene; includePortalNotice: boolean }
+export interface PreparedChatScene { scene: ChatScene; includePortalNotice: boolean; message?: string }
 export interface RecentChatMessage { seq: number; role: 'user' | 'being' | 'assistant'; content: string; at: string; scene_id: string; scene_label: string }
-export type ChatSceneActivity = 'queued' | 'thinking' | 'replying' | 'working' | 'waiting' | 'reconnecting' | 'timeout' | 'done' | 'error' | 'send-failed' | 'task-failed' | 'stopped';
+export type ChatSceneActivity = 'queued' | 'thinking' | 'replying' | 'working' | 'waiting' | 'reconnecting' | 'timeout' | 'done' | 'error' | 'send-failed' | 'task-failed' | 'result-ready' | 'callback-failed' | 'stopped';
 export const CHAT_SCENE_ACTIVITY_LABELS: Record<ChatSceneActivity, string> = {
   queued: '排队中', thinking: '思考中', replying: '回复中', working: '执行中', waiting: '等待回复',
   reconnecting: '恢复连接中', timeout: '等待超时', done: '已回复', error: '执行异常', stopped: '已停止',
-  'send-failed': '消息未发送', 'task-failed': '后台任务失败',
+  'send-failed': '消息未发送', 'task-failed': '后台任务失败', 'result-ready': '子任务已有结果', 'callback-failed': '子任务回传未确认',
 };
+export function isChatSceneActivityMap(activity: unknown): activity is Record<string, ChatSceneActivity> {
+  if (!activity || typeof activity !== 'object' || Array.isArray(activity)) return false;
+  const entries = Object.entries(activity);
+  return entries.length <= 500 && entries.every(([id, status]) => id.length > 0 && id.length <= 256 &&
+    typeof status === 'string' && Object.hasOwn(CHAT_SCENE_ACTIVITY_LABELS, status));
+}
 export const CHAT_SCENE_ACTIVITY_ACTIONS: Partial<Record<ChatSceneActivity, string>> = {
-  'send-failed': '有附件消息未能发送。打开场景，在输入框上方查看原因，重试附件处理或删除排队消息。',
-  'task-failed': '后台任务未完成。打开场景的执行详情查看原因；需要继续时，请让 Being 修正后重试。',
-  error: '本轮执行遇到异常。打开场景查看错误详情；修正原因后再重试。',
-  timeout: '尚未收到回复。打开场景核对执行记录和连接状态，确认后再重试。',
+  'send-failed': '有附件消息未能发送。打开对话，在输入框上方查看原因，重试附件处理或删除排队消息。',
+  'task-failed': '后台任务未完成。打开对话的执行详情查看原因；需要继续时，请让 Being 修正后重试。',
+  error: '本轮执行遇到异常。打开对话查看错误详情；修正原因后再重试。',
+  timeout: '尚未收到回复。打开对话核对执行记录和连接状态，确认后再重试。',
 };
-export interface SceneTask { id: string; sceneId: string; status: "queued" | "running" | "done" | "failed" | "cancelled" | "interrupted" | "budget_exhausted" | "timeout"; createdAt: number; endedAt?: number; brief?: string; turns?: number; error?: string }
+export interface WorkProject {
+  executor?: string; nativeId?: string; id: string; name: string;
+  /** Empty for projects used to organize goals and tasks without a filesystem workspace. */
+  directory: string;
+  createdAt: number; goalId?: string; rules?: import('./work').WorkProjectRules;
+}
+export interface WorkImportSelection { projectIds: string[]; taskIds: string[] }
+export interface WorkImportCatalog extends WorkImportSelection { projects: WorkProject[]; tasks: SceneTask[]; agents: NonNullable<WorkSnapshot['agents']> }
+export interface WorkSnapshot extends SceneTaskSnapshot {
+  splits?: import('./work-split').WorkSplitView[]; projects: WorkProject[]; goals?: import('./work').WorkGoal[]; items?: import('./work').WorkItem[];
+  importedTaskIds?: string[];
+  removedItemRunIds?: string[]; hiddenProjectSessionIds?: string[]; results?: import('./work').WorkResultPage;
+  goalTaskDeliveries?: Record<string, import('./work').WorkTaskDelivery>;
+  recentArtifacts?: import('./work').WorkRecentArtifact[]; agents?: import('./work-executor').WorkAgentDescriptor[]; portalWorkflowCallbacks?: boolean;
+}
+export const CALLBACK_STATES = ['pending', 'sent', 'failed', 'suppressed', 'unconfirmed'] as const;
+export type TaskCallbackState = typeof CALLBACK_STATES[number];
+export interface SceneTask { callback?: TaskCallbackState; resultPreview?: string; executor?: string; nativeId?: string; nativeOpen?: { label: string; target?: 'work' | 'history' }; activeTurnId?: string; latestTurnId?: string; id: string; workdir?: string; projectId?: string; parentTaskId?: string; userMessage?: string; session?: string; sceneId: string; status: "queued" | "running" | "done" | "failed" | "cancelled" | "interrupted" | "unknown" | "budget_exhausted" | "timeout"; createdAt: number; endedAt?: number; brief?: string; turns?: number; error?: string }
 export interface SceneTaskSnapshot { endpoint: string; tasks: SceneTask[]; subagentReady?: boolean; subagentConfigured?: boolean; subagentEnabled?: boolean }
 export interface SubagentStep {
   at: number;
+  itemId?: string;
+  requestId?: string;
   kind: 'started' | 'thinking' | 'tool' | 'tool-result' | 'message' | 'turn-end' | 'finished';
+  phase?: 'commentary' | 'final_answer';
   callId?: string;
   name?: string;
   input?: string;
+  attachments?: import('./work-attachments').WorkAttachment[];
   output?: string;
   failed?: boolean;
 }
-export interface SubagentTaskDetail { taskId: string; steps: SubagentStep[] }
+export interface SubagentTaskDetail { records?: unknown[]; taskId: string; steps: SubagentStep[]; turns?: { task: SceneTask; steps: SubagentStep[] }[] }
 export interface SubagentConfig extends Omit<SubagentSetup, 'api_key'> {
   inherit_model: boolean;
+  default_thinking?: import('./subagent-model').DefaultThinking;
   validated_at?: number;
   api_key_configured: boolean;
 }
@@ -105,14 +134,20 @@ export interface DiagnosticReport { version: string; build: string; platform: st
 export interface BrowserBounds { x: number; y: number; width: number; height: number; visible: boolean }
 export type BrowserAction = 'back' | 'forward' | 'reload' | 'stop' | 'external' | 'close';
 export type ChatEditCommand = 'cut' | 'copy' | 'paste';
+export type FloatingComposerPlacement = { growUp: boolean; growLeft: boolean; glass: boolean };
 export interface DesktopAPI {
   voice?: import('./voice').VoiceAPI;
   home?: import('./home').HomeAPI;
   dshPlugins?: import("./dsh-plugins").DshPluginAPI;
   toolApprovalPending?(): Promise<import('./security').ToolApprovalView | null>;
   answerToolApproval?(id: string, allowed: boolean): Promise<void>;
+  prepareWorkSessionDirectory?(endpoint: string, sceneId: string, executor: string): Promise<string>;
+  onWorkChanged?(callback: (endpoint: string) => void): () => void;
+  onChatSessionsChanged?(callback: (endpoint: string, open: boolean) => void): () => void;
+  onWorkBlockersChanged?(callback: () => void): () => void;
+  setToolApprovalMode?(id: string, mode: import('./security').PermissionMode): Promise<void>;
   onToolApproval?(callback: (value: import('./security').ToolApprovalView | null) => void): () => void;
-  checkLocalFiles?(paths: string[]): Promise<boolean[]>;
+  checkLocalFiles?(paths: string[]): Promise<import('./local-file').LocalFileCheckResult[]>;
   revealLocalFile?(path: string): Promise<import('./local-file').LocalFileRevealResult | boolean>;
   previewLocalFile?(path: string): Promise<import('./local-file').LocalFilePreview>;
   releaseLocalFilePreview?(id: string): Promise<void>;
@@ -123,8 +158,8 @@ export interface DesktopAPI {
   unlinkApp?(id: string): Promise<void>;
   plugins?: import('./plugins').DesktopPluginAPI;
   platform: string;
-  changeChatSession(operation: 'create' | 'bind' | 'select' | 'rename' | 'delete', value: string, endpoint: string, sceneId?: string): Promise<Snapshot>;
-  prepareChatScene?(endpoint: string, sceneId: string, requestId: string): Promise<PreparedChatScene | null>;
+  changeChatSession(operation: 'select' | 'create' | 'delete', value: string, endpoint: string): Promise<Snapshot>;
+  prepareChatScene?(endpoint: string, sceneId: string, requestId: string, text?: string): Promise<PreparedChatScene | null>;
   clientStartup(enabled?: boolean): Promise<ClientStartup>;
   notifications(patch?: Partial<NotificationPreferences>): Promise<NotificationSettings>;
   testNotification(): Promise<void>;
@@ -132,6 +167,12 @@ export interface DesktopAPI {
   takeNotificationTarget(): Promise<NotificationTarget | null>;
   onNotificationOpen(callback: () => void): () => void;
   quit(): Promise<void>;
+  floatingComposer?(enabled: boolean): Promise<string | undefined>;
+  layoutFloatingComposer?(expanded: boolean, height: number): Promise<FloatingComposerPlacement | undefined>;
+  moveFloatingComposer?(dx: number, dy: number): Promise<void>;
+  showFloatingComposerChat?(): Promise<void>;
+  onFloatingComposerPlacement?(callback: (placement: FloatingComposerPlacement) => void): () => void;
+  onFloatingComposerClosed?(callback: () => void): () => void;
   browserState(): Promise<BrowserState>;
   openBrowser(url?: string): Promise<void>;
   copyText(text: string): Promise<void>;
@@ -148,6 +189,8 @@ export interface DesktopAPI {
   updateState(): Promise<UpdateState>;
   onUpdate(callback: (state: UpdateState) => void): () => void;
   appearance(theme?: 'light' | 'dark'): Promise<'light' | 'dark'>;
+  desktopTheme?(change?: import('./desktop-theme').ThemeChange): Promise<import('./desktop-theme').ThemeState>;
+  exportDesktopTheme?(variant: import('./desktop-theme').ThemeVariant, palette: import('./desktop-theme').DesktopTheme): Promise<boolean>;
   town(query: TownQuery): Promise<TownResult>;
   townLive(): Promise<TownLiveState>;
   reconnectTown(): Promise<void>;
@@ -175,7 +218,7 @@ export interface DesktopAPI {
   subagentConfig(): Promise<SubagentConfig>;
   subagentStatus?(): Promise<SubagentStatus>;
   connectionDefaults(input: Pick<SaveSettings, 'connectionLink'>): Promise<{ portalName: string; source?: string }>;
-  choose(kind: 'workspace'): Promise<string | null>;
+  choose(kind: 'workspace' | 'project'): Promise<string | null>;
   startPortal(): Promise<PortalState>;
   restartPortal(): Promise<PortalState>;
   forceStartPortal(): Promise<PortalState>;

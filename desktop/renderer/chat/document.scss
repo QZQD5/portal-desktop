@@ -14,6 +14,10 @@
 @use './styles/message-actions';
 @use './styles/attachment-menu';
 @use '../voice/control';
+@use './styles/floating-composer';
+@use './styles/connector-card';
+
+@use '../shared/styles/segmented-tabs';
 
 :root {
   --chat-task-check: url('./assets/task-check.svg');

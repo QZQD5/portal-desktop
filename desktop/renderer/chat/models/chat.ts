@@ -1,6 +1,7 @@
 import { UISnapshotStore } from '../../shared/intelligent-ui/snapshots';
 import { readIntelligentUIPreference, saveIntelligentUIPreference } from "../../shared/intelligent-ui/context";
 import { Store } from "../../shared/models/store";
+import { BeingModel } from "./being-model";
 import { messageScene, type HistoryScope, type MessageScene } from "./scenes";
 import { chatHistoryLimit } from '../../../shared/chat-history';
 import type { PreparedChatScene } from '../../../shared/types';
@@ -34,7 +35,10 @@ export interface Message extends MessageScene {
   replyId?: string;
   /** Original message IDs represented by a combined display bubble. */
   sourceMessageIds?: string[];
+  subagentReceipts?: import("../../../shared/types").SceneTask[];
   role: "user" | "being" | "system";
+  /** Transport-confirmed source. Older history can omit this. */
+  proactive?: boolean;
   text: string;
   streaming: boolean;
   /** Text emitted before the same reply resumes reasoning or tool work. */
@@ -47,6 +51,7 @@ export interface Message extends MessageScene {
   historyContentError?: boolean;
   persistedFrom?: "final" | "act_talk" | "partial";
   persistedStreamId?: string;
+  connectorRecords?: import('../../../shared/chat-connectors').ChatConnectorRecord[];
   /** Authoritative history content, applied after live rendering finishes. */
   persistedText?: string;
   label: string;
@@ -91,10 +96,21 @@ export interface ActivityEntry {
   outputTruncated?: boolean;
   totalOutputBytes?: number;
   artifactPath?: string;
+  workspaceFile?: import('../../../shared/connector-resources').ConnectorImportReceipt;
+  connectorAction?: import('../../../shared/chat-connectors').ChatConnectorAction;
+  connectorActions?: import('../../../shared/chat-connectors').ChatConnectorAction[];
+  workspaceError?: string;
   done?: boolean;
   error?: boolean;
   duration?: number;
   ts?: number;
+}
+export interface ReplyWaitDiagnostics {
+  httpStatus?: number;
+  boundary?: 'message-stop' | 'sse-eof' | 'stream-finished' | 'history-recovery';
+  lastEvent?: { type: string; at: number; source: 'sse' | 'replay' };
+  history?: { at: number; failed: boolean };
+  active?: { at: number; status?: number; state: 'idle' | 'running' | 'finished' | 'unavailable'; streamId?: string; sceneId?: string };
 }
 export interface Run extends MessageScene {
   kind: "run";
@@ -109,7 +125,10 @@ export interface Run extends MessageScene {
   hint: string;
   context?: string;
   arg: string;
+  /** Anchor activity above the first reply, or after the question before a reply arrives. */
+  progressMessageId?: string;
   waitingForReply?: boolean;
+  replyWait?: ReplyWaitDiagnostics;
   /** A final reply was observed, independently of the display label. */
   replyConfirmed?: boolean;
   status?: import("../../../shared/types").ChatSceneActivity;
@@ -151,6 +170,9 @@ export interface ConfigResult {
   config?: LlmConfig;
   rolled_back?: boolean;
   http_status?: number;
+  route?: string;
+  model?: string;
+  base_url?: string;
   candidates?: string[];
 }
 export interface Soul {
@@ -162,6 +184,8 @@ export interface Soul {
   [key: string]: unknown;
 }
 export class ChatState extends Store {
+  constructor(readonly beingModel = new BeingModel()) { super(); }
+
   historyLoading = true;
   historyRefreshing = false;
   historyLoadFailed = false;
@@ -171,6 +195,10 @@ export class ChatState extends Store {
     const selected = this.uiSnapshotStore.record(scene, text, active);
     if (selected !== undefined) this.intelligentUISnapshots[scene] = selected;
   }
+  workSplits?: { sceneId: string; progress: import('../../../shared/work-split').WorkSceneProgress | null; unavailable?: boolean };
+  visibleWorkCommand = '';
+  desktopThemeContext?: import('../../../shared/being-theme').BeingThemeProposal;
+  workPluginActive = false;
   intelligentUIEnabled = readIntelligentUIPreference();
   permissionMode?: import('../../../shared/security').PermissionMode;
   permissionMenuOpen = false;
@@ -199,11 +227,13 @@ export class ChatState extends Store {
   sceneNames: Record<string, string> = {};
   sceneMetadata: Record<string, import("../../../shared/types").ChatScene["scene_meta"]> = {};
   currentScene: MessageScene = { ...messageScene(Object.fromEntries(new URLSearchParams(location.search))), ...(new URLSearchParams(location.search).get("scene_strict") === "1" ? { strict: true } : {}) };
+  readonly mainSceneId = new URLSearchParams(location.search).get('main_scene_id');
   activeScene: MessageScene = this.currentScene;
   historyScope: HistoryScope = this.currentScene.sceneId && new URLSearchParams(location.search).get("scene_scope") !== "all" ? "current" : "all";
   private sbsVisibility = new Map<string, boolean>();
   private get sbsVisibilityKey() {
-    const endpoint = new URLSearchParams(location.search).get("history_scope") || location.origin;
+    const params = new URLSearchParams(location.search);
+    const endpoint = params.get("chat_cache_scope") || params.get("history_scope") || location.origin;
     return `beings:scene-sbs:${JSON.stringify([endpoint, this.currentScene.sceneId || ""])}`;
   }
   get showSbsMessages(): boolean {
@@ -252,12 +282,22 @@ export class ChatState extends Store {
   configStatusClass = "";
   configLoading = false;
 }
+export interface ChatSendOptions {
+  mode?: 'interrupt';
+  preserveComposer?: boolean;
+  onAdmission?: (accepted: boolean) => void;
+  intelligentUI?: boolean;
+  uiAction?: import('../../shared/intelligent-ui/surfaces').UIInteraction;
+  uiSnapshot?: string;
+  workDispatch?: { itemId: string; id: string };
+}
+
 export interface ChatRuntime {
   updateSceneTasks(tasks: import("../../../shared/types").SceneTask[], subagentReady?: boolean): void;
   start(): Promise<void>;
-  selectScene(scene: MessageScene): Promise<void>;
+  selectScene(scene: MessageScene, scope?: HistoryScope): Promise<void>;
   dispose(): void;
-  send(text: string, files?: Attachment[] | null, options?: { mode?: "interrupt"; intelligentUI?: boolean; uiAction?: import('../../shared/intelligent-ui/surfaces').UIInteraction }): Promise<void>;
+  send(text: string, files?: Attachment[] | null, options?: ChatSendOptions): Promise<void>;
   stopCurrentTurn(): Promise<void>;
   activeTypedWork?(): { stream_id: string; scene_id: string; status: string; order: number } | undefined;
   handleFiles(files: Iterable<File>): void;
@@ -269,6 +309,7 @@ export interface ChatRuntime {
   toggleSbs(): Promise<void>;
   loadSbsState(): Promise<boolean | undefined>;
   revealHistory(rows: import("../services/history-cache").HistoryMessage[]): void;
+  rememberConnectorRecord(seq: number, record: import('../../../shared/chat-connectors').ChatConnectorRecord): void;
   loadOlderHistory(before?: number): Promise<number>;
   loadHistoryTarget(seq: number, sceneId: string, refresh?: boolean): Promise<boolean>;
   refreshHistory(): Promise<void>;
@@ -278,7 +319,9 @@ export interface ChatRuntime {
 export interface RuntimeOptions {
   connection?: { api: string; token: string; relaySecret?: string; tokenInHeader?: boolean };
   onSceneActivity?(activity: Record<string, import("../../../shared/types").ChatSceneActivity>): void;
+  onHistoryRows?(rows: import('../services/history-cache').HistoryMessage[]): void;
   onSbs?(enabled: boolean): void;
   onConnection?(state: string): void;
+  onHomeConflict?(): void;
   beforeSend?(text: string, context?: { sceneId: string; requestId: string }): Promise<{ prepared?: PreparedChatScene; complete(ok: boolean): void } | undefined>;
 }

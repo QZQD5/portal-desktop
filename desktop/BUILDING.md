@@ -52,6 +52,16 @@ npm run build:portal
 
 `build:portal` 执行 `cargo build --release --locked -p heart-portal`，复制结果到 `resources/heart-portal`（Windows 为 `heart-portal.exe`）。
 
+### 本地切换 Home 环境
+
+`npm start` 默认使用生产 Home（`https://home.beings.town`）。需要联调 DEV 时，在仓库根目录创建 `.portal-home.local.json`，写入以下内容后重启客户端。
+
+```json
+{ "environment": "dev" }
+```
+
+这个文件已被 Git 忽略。删除文件、读取失败或 `environment` 不是 `dev` 时，客户端使用生产 Home。`npm run package` 和 `npm run make` 始终生成使用生产 Home 的安装包。
+
 ## 构建命令与产物
 
 ### 在 VS Code 运行和调试语音
@@ -171,6 +181,6 @@ npm run make
 
 静态类型检查：`npm run typecheck`。完整测试及覆盖边界见 [TESTING.md](TESTING.md)。`npm run test:all` 会构建 package，但本地不会顺带生成 make 分发包；发布前还需执行 `npm run make`。
 
-Push / PR 的 GitHub Actions 在 macOS arm64、macOS x64 和 Windows x64 运行测试并上传测试报告（保存 14 天）。只有版本 tag 触发分发包构建和 Release 发布；每个 Mac 架构的 DMG 和 ZIP 必须共同通过 `test:macos-package`。托管 runner 跳过真实登录服务测试；可通过手动 `native_background` job 使用专用已登录 Mac runner。Windows 原生后台任务、睡眠唤醒以及其他平台仍需实机验收。
+Push / PR 的 GitHub Actions 在 macOS arm64、macOS x64 和 Windows x64 运行测试并上传测试报告（保存 14 天）。正式 tag 和测试 tag 均可构建分发包，下载与发布流程见 [发布维护](UPDATING.md#发布维护)。每个 Mac 架构的 DMG 和 ZIP 必须共同通过 `test:macos-package`。托管 runner 跳过真实登录服务测试；可通过手动 `native_background` job 使用专用已登录 Mac runner。Windows 原生后台任务、睡眠唤醒以及其他平台仍需实机验收。
 
 每次交付记录客户端 commit、桌面版本、Portal commit、平台/架构和验证范围。更新桌面版本使用 `npm version <新版本> --no-git-tag-version` 同步 `package.json` / lockfile，然后重新构建；不要只改原网页的 `VERSION`。依赖风险应以交付时重新执行的 `npm audit` 为准，README 中的历史构建记录不代表永久无漏洞。

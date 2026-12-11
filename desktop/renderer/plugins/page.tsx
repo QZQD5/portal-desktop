@@ -1,10 +1,13 @@
+import { EmptyResults } from '../shared/components/empty-results';
 import { SmallMenuDetails } from '../shared/components/small-menu-details';
 import { WorkspaceDrawer, DrawerPresence } from "../shared/components/workspace-drawer";
 import iconStyles from './icon.module.scss';
 import { PluginIconEditor } from './icon';
-import { useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { DesktopPluginAPI, PluginSession } from '../../shared/plugins';
-import { PLUGIN_CAPABILITIES } from '../../shared/plugins';
+import type { PluginWorkLocation } from '../../../plugins/sdk';
+import { LocalFileAction } from '../shared/components/local-file-link';
+import { PLUGIN_CAPABILITIES, pluginWorkAccessHeader, type PluginWorkRequestGrant } from '../../shared/plugins';
 import { PanelResizeHandle, usePanelWidth } from "../shared/components/panel-resize";
 import { Dialog } from '../shared/components/dialog';
 import { useModel } from '../shared/hooks/use-model';
@@ -20,7 +23,7 @@ export function Plugins({ model, theme, contextKey }: PluginSurfaceProps) {
   return <section className="plugin-page view" aria-label={installed?.manifest.name || '客户端插件'}>
     {plugins.error && <p role="alert">{plugins.error}</p>}
     {selected && installed && plugins.api ?
-      <PluginFrame key={`${selected.id}:${selected.revision}:${contextKey}`} api={plugins.api} model={plugins} id={selected.id}
+      <PluginFrame key={`${selected.id}:${selected.revision}:${installed.sha256}:${contextKey}`} api={plugins.api} model={plugins} id={selected.id}
         view={selected.view} command={selected.command} theme={theme} title={installed.manifest.name} /> :
       <button className="secondary" onClick={() => plugins.manage()}>返回工具库 · 插件</button>}
   </section>;
@@ -36,17 +39,17 @@ export function PluginSidebar({ model, theme, contextKey }: PluginSurfaceProps) 
     <PanelResizeHandle panel={panel} label="调整插件侧栏宽度" width={width} onResize={setWidth} initial={340} />
     <header><strong>{installed.manifest.name}</strong>
       <button className="text-button" onClick={() => plugins.closeSidebar()}>关闭插件侧栏</button></header>
-    <PluginFrame key={`${selected.id}:${selected.revision}:${contextKey}`} api={plugins.api} model={plugins} id={selected.id}
+    <PluginFrame key={`${selected.id}:${selected.revision}:${installed.sha256}:${contextKey}`} api={plugins.api} model={plugins} id={selected.id}
       view={selected.view} slot={selected.slot} theme={theme} title={`${installed.manifest.name}侧栏`} />
   </WorkspaceDrawer>}</DrawerPresence>;
 }
 
-export function PluginCard({ model, plugin, embedded = false, beforeOpen }: { model: PluginsModel; embedded?: boolean; beforeOpen?: () => Promise<boolean>; plugin: import('../../shared/plugins').InstalledPlugin }) {
+export function PluginCard({ model, plugin, embedded = false, beforeOpen, update }: { update?: ReactNode; model: PluginsModel; embedded?: boolean; beforeOpen?: () => Promise<boolean>; plugin: import('../../shared/plugins').InstalledPlugin }) {
   const plugins = useModel(model);
   return <article className="plugin-card">
     {!embedded && <h3>{plugin.manifest.name} <span className="mini-tag">Plugin</span></h3>}
     <p>{plugin.manifest.description}</p>
-    <p className="card-meta">{plugin.manifest.author} · v{plugin.manifest.version} · {plugin.source.kind === 'grove' ? 'Grove' : '本地导入'} · {plugin.enabled ? '已启用' : '已停用'}</p>
+    <p className="card-meta">{plugin.manifest.author} · v{plugin.manifest.version} · {plugin.source.kind === 'grove' ? 'Grove' : plugin.source.kind === 'bundled' ? '客户端内置' : '本地导入'} · {plugin.enabled ? '已启用' : '已停用'}</p>
     <details className="plugin-permissions"><summary>插件权限</summary><p className="field-help">能力：{['页面、主题', ...plugin.manifest.capabilities.map(c => PLUGIN_CAPABILITIES[c])].join('；')}</p></details>
     <div className="plugin-actions">
       <div className="plugin-launch-actions">{plugin.manifest.contributes.views.map(view => <button key={view.id} disabled={!plugin.enabled || plugins.busy} className="secondary" onClick={async () => { if (!beforeOpen || await beforeOpen()) plugins.open(plugin.manifest.id, view.id); }}>{view.id === plugin.manifest.contributes.settingsView ? '插件设置' : view.title}</button>)}</div>
@@ -77,6 +80,7 @@ export function PluginCard({ model, plugin, embedded = false, beforeOpen }: { mo
       <div className="plugin-management">
         <span>插件管理</span>
         <div>
+          {update}
           <button className="secondary" disabled={plugins.busy} onClick={() => void plugins.act(() => plugins.api!.setEnabled(plugin.manifest.id, !plugin.enabled))}>{plugin.enabled ? '停用' : '启用'}</button>
           <button className="secondary danger-action" disabled={plugins.busy} onClick={() => void plugins.act(() => plugins.api!.remove(plugin.manifest.id))}>卸载</button>
         </div>
@@ -87,13 +91,53 @@ export function PluginCard({ model, plugin, embedded = false, beforeOpen }: { mo
 
 export function PluginCommands({ model }: { model: PluginsModel }) {
   const plugins = useModel(model), [query, setQuery] = useState('');
+  const [activeKey, setActiveKey] = useState<string>();
+  const list = useRef<HTMLDivElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
   const commands = plugins.library.plugins.filter(p => p.enabled).flatMap(p => (p.manifest.contributes.commands || []).map(command => ({ ...command, plugin: p.manifest })));
-  useEffect(() => { if (plugins.commandsOpen) setQuery(''); }, [plugins.commandsOpen]);
-  return <Dialog id="plugin-commands" open={plugins.commandsOpen} onClose={() => plugins.showCommands(false)} aria-label="插件命令" dismissOnBackdrop>
-    <h2>插件命令</h2><input autoFocus type="search" aria-label="搜索插件命令" placeholder="搜索插件命令…" value={query} onChange={e => setQuery(e.target.value)} />
-    <div className="plugin-command-list">{commands.filter(c => `${c.plugin.name} ${c.title}`.toLowerCase().includes(query.toLowerCase())).map(c =>
-      <button className="secondary" key={`${c.plugin.id}:${c.id}`} onClick={() => plugins.open(c.plugin.id, c.view, c.id)}>{c.plugin.name} · {c.title}</button>)}</div>
-    {!commands.length && <p>启用带有命令的插件后，命令会显示在这里。</p>}
+  const term = query.trim().toLocaleLowerCase();
+  const matches = commands
+    .filter(command => `${command.plugin.name} ${command.title}`.toLocaleLowerCase().includes(term))
+    .map(command => ({ ...command, key: `${command.plugin.id}:${command.id}` }));
+  const active = matches.findIndex(command => command.key === activeKey);
+  useEffect(() => {
+    if (!plugins.commandsOpen) {
+      setQuery('');
+      setActiveKey(undefined);
+    }
+  }, [plugins.commandsOpen]);
+  return <Dialog id="plugin-commands" data-ui-dialog-motion="none" open={plugins.commandsOpen} onClose={() => plugins.showCommands(false)} aria-label="插件命令">
+    <h2>插件命令</h2>
+    <input ref={searchInput} autoFocus type="search" role="combobox" aria-label="搜索插件命令" placeholder="搜索插件命令…"
+      aria-autocomplete="list" aria-expanded={plugins.commandsOpen && matches.length > 0} aria-controls="plugin-command-options"
+      aria-activedescendant={active >= 0 ? `plugin-command-option-${active}` : undefined} value={query}
+      onChange={event => { setQuery(event.target.value); setActiveKey(undefined); }}
+      onKeyDown={event => {
+        if (event.nativeEvent.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !matches.length) return;
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          if (event.repeat) return;
+          const command = matches[active < 0 ? 0 : active];
+          plugins.open(command.plugin.id, command.view, command.id);
+        } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          event.preventDefault();
+          const next = event.key === 'ArrowDown' ? Math.min(active + 1, matches.length - 1)
+            : active < 0 ? matches.length - 1 : Math.max(active - 1, 0);
+          setActiveKey(matches[next].key);
+          list.current?.children.item(next)?.scrollIntoView({ block: 'nearest' });
+        }
+      }} />
+    <div ref={list} id="plugin-command-options" className="plugin-command-list" role="listbox" aria-label="匹配的插件命令" hidden={!matches.length}>
+      {matches.map((command, index) => (
+        <button type="button" role="option" id={`plugin-command-option-${index}`} aria-selected={index === active} tabIndex={-1}
+          key={command.key} onClick={() => plugins.open(command.plugin.id, command.view, command.id)}>
+          <span>{command.title}</span><small>{command.plugin.name}</small>
+        </button>
+      ))}
+    </div>
+    {!commands.length ? <EmptyResults compact title="暂无插件命令" description="启用带有命令的插件后，命令会显示在这里。" />
+      : !matches.length && <EmptyResults compact title="没有匹配的命令" description="试试命令或插件名称。"
+        action={{ label: '清除搜索', onClick: () => { setQuery(''); setActiveKey(undefined); searchInput.current?.focus(); } }} />}
     <button className="secondary" onClick={() => plugins.showCommands(false)}>关闭</button>
   </Dialog>;
 }
@@ -110,7 +154,13 @@ export function PluginSlots({ model }: { model: PluginsModel }) {
   </div>;
 }
 
-export function PluginFrame({ api, model, id, view, command, slot, theme, title }: { api: Pick<DesktopPluginAPI, 'open' | 'close' | 'call' | 'onEvent'>; model: Pick<PluginsModel, 'prepareSession' | 'showCommands' | 'compose' | 'applyUI'>; id: string; view: string; command?: string; slot?: string; theme: 'light' | 'dark'; title: string }) {
+export function PluginFrame({ api, model, id, view, command, slot, theme, title, workLocation, onWorkFocus }: {
+  api: Pick<DesktopPluginAPI, 'open' | 'close' | 'call' | 'onEvent'>;
+  model: Pick<PluginsModel, 'prepareSession' | 'showCommands' | 'compose' | 'applyUI'> & Partial<Pick<PluginsModel, 'openWorkSource'>>;
+  id: string; view: string; command?: string; slot?: string; theme: 'light' | 'dark'; title: string;
+  workLocation?: PluginWorkLocation; onWorkFocus?: (location: PluginWorkLocation) => void;
+}) {
+  const previewFile = useContext(LocalFileAction);
   const frame = useRef<HTMLIFrameElement>(null);
   const [session, setSession] = useState<PluginSession>();
   const [error, setError] = useState('');
@@ -131,6 +181,7 @@ export function PluginFrame({ api, model, id, view, command, slot, theme, title 
   useEffect(() => {
     if (!session) return;
     let active = true, inflight = 0;
+    const controller = new AbortController();
     const timer = setTimeout(() => { setError('插件启动超时，可重试或停用插件。'); void api.close(session.token); }, 15000);
     const receive = async (event: MessageEvent) => {
       if (event.source !== frame.current?.contentWindow || event.origin !== 'null') return;
@@ -149,10 +200,39 @@ export function PluginFrame({ api, model, id, view, command, slot, theme, title 
       if (message.type !== 'grove:request' || !Number.isSafeInteger(message.id) || message.id < 1 || inflight >= 8) return;
       inflight++;
       try {
-        if (!['agent.snapshot', 'agent.mutate', 'storage.load', 'storage.save', 'storage.patch', 'town.query', 'being.context', 'being.history', 'being.compose', 'being.chat', 'ui.notice', 'ui.navigate', 'ui.openExternal', 'network.fetch', 'workspace.context', 'being.tasks.list', 'events.subscribe', 'events.unsubscribe'].includes(message.method)) throw new Error('插件操作未开放。');
+        const work = typeof message.method === 'string' && message.method.startsWith('work.');
+        if (!work && !['agent.snapshot', 'agent.mutate', 'storage.load', 'storage.save', 'storage.patch', 'town.query', 'being.context', 'being.history', 'being.compose', 'being.chat', 'ui.notice', 'ui.navigate', 'ui.openExternal', 'network.fetch', 'workspace.context', 'being.tasks.list', 'events.subscribe', 'events.unsubscribe'].includes(message.method)) throw new Error('插件操作未开放。');
         if (message.value !== undefined && (JSON.stringify(message.value)?.length ?? Infinity) > 1024 * 1024) throw new Error('插件数据超过 1 MB。');
         const value = await api.call(session.token, message.method, message.value);
         if (!active) return;
+        if (message.method === 'work.focus') {
+          onWorkFocus?.(value as PluginWorkLocation);
+          respond({ type: 'grove:response', channel: session.token, id: message.id });
+          return;
+        }
+        if (work) {
+          const { url, access, method, body } = value as PluginWorkRequestGrant;
+          const response = await fetch(url, { method, body, headers: { [pluginWorkAccessHeader]: access,
+            ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, signal: controller.signal });
+          const responseBody = await response.text();
+          const contentType = response.headers.get('Content-Type');
+          if (!active) return;
+          const opensFile = message.method === 'work.deliveries.preview';
+          const opensSource = message.method.endsWith('.openSource');
+          if (response.ok && (opensFile || opensSource)) {
+            const target = JSON.parse(responseBody);
+            if (opensFile) {
+              if (!previewFile) throw new Error('请在客户端主窗口预览交付文件。');
+              previewFile(target.path);
+            } else {
+              if (!model.openWorkSource) throw new Error('请在客户端主窗口查看来源对话。');
+              await model.openWorkSource(target.sceneId, target.seq);
+            }
+          }
+          respond({ type: 'grove:response', channel: session.token, id: message.id,
+            value: { status: response.status, contentType, body: response.ok && (opensFile || opensSource) ? 'null' : responseBody } });
+          return;
+        }
         const result = message.method === 'being.compose' ? await model.compose(value as { text: string; sceneId: string }) : value;
         respond({ type: 'grove:response', channel: session.token, id: message.id, value: message.method.startsWith('ui.') ? undefined : result });
         if (['ui.notice', 'ui.navigate'].includes(message.method)) setTimeout(() => { if (active) model.applyUI(message.method, value); }, 0);
@@ -161,9 +241,12 @@ export function PluginFrame({ api, model, id, view, command, slot, theme, title 
     };
     window.addEventListener('message', receive);
     const stop = api.onEvent?.(event => { if (active && event.token === session.token) send({ type: 'grove:event', channel: session.token, event: event.type, data: event.data }); });
-    return () => { active = false; clearTimeout(timer); stop?.(); window.removeEventListener('message', receive); };
-  }, [api, session, model]);
+    return () => { active = false; controller.abort(); clearTimeout(timer); stop?.(); window.removeEventListener('message', receive); };
+  }, [api, session, model, onWorkFocus, previewFile]);
   useEffect(() => { if (session) send({ type: 'grove:theme', channel: session.token, theme }); }, [session, theme]);
+  useEffect(() => {
+    if (session && ready && workLocation) send({ type: 'grove:work-location', channel: session.token, location: workLocation });
+  }, [session, ready, workLocation]);
   return <>
     {error ? <p role="alert">{error} <button className="secondary" onClick={() => setRevision(n => n + 1)}>重试</button></p> : <>
       {!ready && <p role="status">正在加载插件…</p>}

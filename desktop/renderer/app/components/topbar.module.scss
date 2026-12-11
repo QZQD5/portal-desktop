@@ -25,7 +25,8 @@
   pointer-events: none;
 }
 
-.bar button {
+.bar button,
+.bar select {
   -webkit-app-region: no-drag;
 }
 
@@ -36,11 +37,20 @@
   margin: 15px 0 0;
   overflow: hidden;
   color: var(--text);
-  font-size: 14px;
+  font-size: var(--font-ui);
   font-weight: 550;
   line-height: 30px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.sceneName select {
+  max-width: 100%;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
 }
 
 .bar > :global([class~='pair-name']) {
@@ -57,7 +67,7 @@
   width: 30px;
   height: 30px;
   padding: 0;
-  border-radius: 50%;
+  border-radius: var(--radius-sm);
   background: transparent;
   border: 0;
   box-shadow: none;
@@ -72,9 +82,12 @@
     stroke-width: 2;
   }
 
-  &[aria-expanded='true'],
   &:hover:not(:disabled) {
-    background: var(--selected);
+    background: var(--hover);
+    color: var(--text);
+  }
+  &[aria-expanded='true'] {
+    background: var(--navigation-selected);
     color: var(--text);
   }
   &:active:not(:disabled) {

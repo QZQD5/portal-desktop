@@ -3,16 +3,21 @@ import type { OsxSignOptions } from '@electron/packager';
 import { VitePlugin } from '@electron-forge/plugin-vite';
 import { MakerZIP } from '@electron-forge/maker-zip';
 import { MakerDMG } from '@electron-forge/maker-dmg';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { ignoreMacSigningFile } from './scripts/mac-signing';
+import { developmentElectron } from './scripts/development-electron';
 import signing from './desktop/macos-signing.json';
+import windowsInstaller from './desktop/windows-installer.json';
 import { macDmgIdentifier, verifyMacSignature } from './desktop/main/updates/mac-signature';
 import pkg from './package.json';
 
 const binary = path.resolve('resources', process.platform === 'win32' ? 'heart-portal.exe' : 'heart-portal');
-const extraResource = [binary, path.resolve('resources/portal-runtime'), path.resolve('resources/HEART-PORTAL-LICENSE'), path.resolve('resources/branding'), path.resolve('resources/runtime-bundle.json'), path.resolve('node_modules/npm'), path.resolve('resources/node-bin')];
+const macFloatingWindow = path.resolve('resources/macos-floating-window.node');
+const extraResource = [binary, path.resolve('resources/portal-runtime'), path.resolve('resources/HEART-PORTAL-LICENSE'), path.resolve('resources/branding'), path.resolve('resources/runtime-bundle.json'), path.resolve('node_modules/npm'), path.resolve('resources/node-bin'), path.resolve('plugins/work-example')];
+if (process.platform === 'darwin') extraResource.push(macFloatingWindow);
+if (process.platform === 'win32') extraResource.push(path.resolve('resources', windowsInstaller.fileOperationsHelper));
 const rendererName = 'main_window';
 const macLocalTest = process.env.PORTAL_DESKTOP_MAC_LOCAL_TEST === '1';
 const macIdentity = macLocalTest ? '-' : signing.identity;
@@ -39,7 +44,7 @@ const config: ForgeConfig = {
     // Electron publishes its release checksums in the locked npm package as well.
     download: { checksums: require('electron/checksums.json') },
     // Packager also derives macOS's display name from its executable name.
-    executableName: process.platform === 'darwin' ? 'Portal Desktop' : 'portal-desktop',
+    executableName: process.platform === 'darwin' ? pkg.productName : windowsInstaller.executableName,
     appBundleId: signing.clientIdentifier,
     protocols: [{ name: 'Being App', schemes: ['being-app'] }],
     ...(process.platform === 'darwin' ? {
@@ -52,6 +57,14 @@ const config: ForgeConfig = {
     extraResource,
   },
   hooks: {
+    generateAssets: async () => {
+      if (process.platform !== 'darwin') return;
+      const nodeHeaders = path.resolve(path.dirname(realpathSync(process.execPath)), '../include/node');
+      execFileSync('/usr/bin/xcrun', ['clang', '-arch', 'arm64', '-arch', 'x86_64',
+        '-mmacosx-version-min=12.0', '-I', nodeHeaders, '-fobjc-arc', '-framework', 'AppKit',
+        '-bundle', '-undefined', 'dynamic_lookup', 'desktop/main/app/macos-floating-window.m', '-o', macFloatingWindow,
+      ], { stdio: 'inherit' });
+    },
     preStart: async () => {
       execFileSync(process.execPath, ['scripts/check-desktop-dependencies.mjs'], { stdio: 'inherit' });
     },
@@ -89,9 +102,9 @@ const config: ForgeConfig = {
   },
   makers: [
     new MakerZIP({}, ['darwin', 'linux', 'win32']),
-    new MakerDMG({ title: 'Portal Desktop', icon: path.resolve('resources/branding/app.icns'), format: 'ULFO' }, ['darwin']),
+    new MakerDMG({ title: pkg.productName, icon: path.resolve('resources/branding/app.icns'), format: 'ULFO' }, ['darwin']),
   ],
-  plugins: [new VitePlugin({
+  plugins: [developmentElectron(pkg.productName, windowsInstaller.executableName, signing.clientIdentifier), new VitePlugin({
     build: [
       { entry: 'desktop/main/main.ts', config: 'vite.main.config.ts', target: 'main' },
       { entry: 'desktop/preload/preload.ts', config: 'vite.preload.config.ts', target: 'preload' },

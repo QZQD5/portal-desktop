@@ -10,7 +10,7 @@ vi.mock('electron', async () => {
   const app = Object.assign(new EventEmitter(), {
     setName: vi.fn(), setAppUserModelId: vi.fn(), setAboutPanelOptions: vi.fn(), setPath: vi.fn(), setAsDefaultProtocolClient: vi.fn(),
     getPath: (name: string) => { if (name === 'appData') throw new Error("Failed to get 'appData' path"); return fixture.directory; },
-    getAppPath: () => fixture.directory, getVersion: () => '0.1.6',
+    getAppPath: () => process.cwd(), getVersion: () => '0.1.6',
     requestSingleInstanceLock: () => true, quit: vi.fn(),
     whenReady: () => ({ then: (ready: () => Promise<void>) => (fixture.startup = Promise.resolve().then(ready)) }),
   });
@@ -27,15 +27,16 @@ vi.mock('../desktop/main/app/window', () => ({ createMainWindow: vi.fn() }));
 // Native taskbar workers are covered separately; this fixture has no real HWND.
 vi.mock('../desktop/main/app/taskbar-icons', () => ({ installWindowsTaskbarIcons: vi.fn() }));
 
-it.each(['normal', 'manual installer', 'downloaded update'] as const)('initializes one usable window and allows it to close during %s shutdown', async shutdown => {
+it.each(['normal', 'manual installer', 'test build update'] as const)('initializes one usable window and allows it to close during %s shutdown', async shutdown => {
   vi.resetModules();
   vi.clearAllMocks();
   fixture.windows = [];
   fixture.directory = await mkdtemp(path.join(os.tmpdir(), 'portal-window-startup-'));
   vi.stubEnv('PORTAL_DESKTOP_USER_DATA', fixture.directory);
+  vi.stubEnv('PORTAL_DESKTOP_TEST_SUFFIX', shutdown === 'test build update' ? '-test.2' : '');
   const { SettingsStore } = await import('../desktop/main/app/settings');
   const { BackgroundPortal } = await import('../desktop/main/portal/background');
-  const { app, protocol, dialog, ipcMain, shell } = await import('electron');
+  const { app, protocol, dialog, ipcMain, net, shell } = await import('electron');
   const { createMainWindow } = await import('../desktop/main/app/window');
   let releaseSettings!: () => void;
   const settingsGate = new Promise<void>(resolve => { releaseSettings = resolve; });
@@ -106,14 +107,13 @@ it.each(['normal', 'manual installer', 'downloaded update'] as const)('initializ
       const settingsStore = load.mock.contexts[0] as InstanceType<typeof SettingsStore>;
       settingsStore.connection = parseConnection('http://127.0.0.1:1/fixture/?token=fixture');
       const endpoint = settingsStore.connection.endpoint;
-      const change = (operation: string, value: string, sceneId?: string) => handlers.get('beings:chat-session')!(request as never, operation, value, endpoint, sceneId);
+      const change = (operation: 'create' | 'select' | 'delete', value: string) => handlers.get('beings:chat-session')!(request as never, operation, value, endpoint);
       const original = snapshot.chatScene.scene_id;
       const created = await change('create', 'Other');
       const other = created.chatScene.scene_id;
       await change('select', original);
-      await change('rename', 'Other renamed', other);
       await change('delete', other);
-      await expect(change('rename', '')).rejects.toThrow('场景名称');
+      await expect(change('create', '')).rejects.toThrow('对话名称');
       expect(voiceShutdown).not.toHaveBeenCalled();
       settingsStore.connection = null;
     }
@@ -145,17 +145,19 @@ it.each(['normal', 'manual installer', 'downloaded update'] as const)('initializ
         closingStates.push(vi.mocked(createMainWindow).mock.calls[0][0].isQuitting());
       }
     });
-    if (shutdown === 'downloaded update') {
+    if (shutdown === 'test build update') {
       const installer = await import('../desktop/main/updates/manual-installer');
-      const { UpdateChecker } = await import('../desktop/main/updates/checker');
       const handoff = Object.assign(vi.fn(async () => {}), { discard: vi.fn(async () => {}) });
-      vi.spyOn(installer, 'stageInstaller').mockResolvedValue(handoff);
-      vi.spyOn(UpdateChecker.prototype, 'check').mockImplementation(function (this: InstanceType<typeof UpdateChecker>) {
-        this.state = { ...this.state, phase: 'available', latestVersion: '0.1.9' };
-        return Promise.resolve(this.state);
-      });
+      const stage = vi.spyOn(installer, 'stageInstaller').mockResolvedValue(handoff);
+      vi.mocked(net.fetch).mockResolvedValueOnce(Response.json({
+        tag_name: 'v0.1.6', assets: [{ name: installer.assetName('0.1.6') }, { name: 'SHA256SUMS.txt' }],
+      }));
       fixture.packaged = true;
+      await expect(handlers.get('beings:check-updates')!(request as never)).resolves.toMatchObject({
+        phase: 'available', currentVersion: '0.1.6-test.2', latestVersion: '0.1.6',
+      });
       await handlers.get('beings:download-update')!(request as never);
+      expect(stage.mock.calls[0].slice(1, 3)).toEqual(['0.1.6', 'fixture/releases']);
       await handlers.get('beings:install-update')!(request as never);
       expect(handoff).toHaveBeenCalledOnce();
     } else if (shutdown === 'manual installer') {
@@ -166,7 +168,8 @@ it.each(['normal', 'manual installer', 'downloaded update'] as const)('initializ
     await vi.waitFor(() => expect(closingStates).toHaveLength(1));
     expect(closingStates).toEqual([true]);
     if (shutdown !== 'normal') {
-      expect(JSON.parse(await readFile(path.join(fixture.directory, 'client-install.json'), 'utf8'))).toMatchObject({ target: '0.1.9' });
+      const target = shutdown === 'test build update' ? '0.1.6' : '0.1.9';
+      expect(JSON.parse(await readFile(path.join(fixture.directory, 'client-install.json'), 'utf8'))).toMatchObject({ from: '0.1.6', target });
     }
   } finally {
     fixture.packaged = false;

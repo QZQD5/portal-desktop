@@ -1,18 +1,47 @@
 import { it, expect, vi } from 'vitest';
-import { mkdtemp, writeFile, rename, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile, rename, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { SceneTaskObserver, publicSceneTasks } from '../desktop/main/portal/subagent-tasks';
-import { splitSchedulingHint, withScheduling } from '../desktop/renderer/chat/models/scheduling';
+import { currentWorkContext, splitSchedulingHint, submittedPlanReceipts, withScheduling } from '../desktop/renderer/chat/models/scheduling';
 import { createSceneRuntime } from '../desktop/renderer/chat/services/scene-runtime';
 import { SceneQueueStore } from '../desktop/renderer/chat/services/scene-queue';
+import { workDraftLink } from '../desktop/renderer/shared/lib/navigation';
+import type { ChatItem } from '../desktop/renderer/chat/models/chat';
+import type { SceneTask } from '../desktop/shared/types';
+
+it('matches delayed Work execution by recorded request rather than timestamp or transport token', () => {
+  const origin = { kind: 'message', role: 'user', id: 'origin', sceneId: 'a', createdAt: 1,
+    text: workDraftLink('早先的任务', 'work_aaa11111-aaaa-4aaa-8aaa-aaaaaaaaaaaa', { kind: 'run', value: 'original-request' }) } as const;
+  const unrelated = { ...origin, id: 'unrelated', createdAt: 10, text: '换个话题' };
+  const history = [origin, unrelated] as ChatItem[];
+  const run: SceneTask = { id: 'sub_a', sceneId: 'a', createdAt: 30, status: 'running', session: 'work-245f816b-d981-449a-abcb-8262aec7fa06' };
+  expect(withScheduling(history, [run], { sceneId: 'a' })).toEqual(history);
+  const rows = withScheduling(history, [run], { sceneId: 'a' }, { records: [], targets: [{
+    id: 'work_aaa11111-aaaa-4aaa-8aaa-aaaaaaaaaaaa', title: '早先的任务', stage: 'in_progress', createdAt: 1,
+    launchReferences: [{ taskId: 'sub_a', requestId: 'original-request' }],
+  }] });
+  expect(rows[0]).toMatchObject({ id: 'origin', subagentReceipts: [run] });
+  expect(rows[1]).toBe(unrelated);
+});
 
 it('only exposes bounded, scene-scoped task status and generic auth errors', () => {
   const task = { task_id: 'task1', scene_id: 'a', status: 'failed', created_ms: 10, error: '401 secret-key', brief_head: 'private instructions' };
   expect(publicSceneTasks({ tasks: [task, {...task, scene_id:'other'}]}, new Set(['a']))).toEqual([
-    { id:'task1', sceneId:'a', status:'failed', createdAt:10, endedAt:undefined, brief:'private instructions', error:'模型鉴权失败，请检查“模型”设置中的接口凭据' },
+    { id:'task1', sceneId:'a', status:'failed', createdAt:10, endedAt:undefined, brief:'private instructions', error:'模型鉴权失败（HTTP 401），请检查“模型”设置中的接口凭据。' },
   ]);
   expect(publicSceneTasks({}, new Set(['a']))).toEqual([]);
+  const repeated = { ...task, error: 'inference stopped after detecting an exact token repetition (secret-key)' };
+  const [{ error }] = publicSceneTasks({ tasks: [repeated] }, new Set(['a']));
+  expect(error).toContain('模型服务检测到连续重复输出');
+  expect(error).not.toContain('secret-key');
+  const oversized = { ...task, error: '413 <html>Request Entity Too Large</html>' };
+  expect(publicSceneTasks({tasks:[oversized]}, new Set(['a']))[0].error).toContain('过大的请求（HTTP 413）');
+  const unsupportedImage = { ...task, error: '400 This model does not support image inputs' };
+  expect(publicSceneTasks({tasks:[unsupportedImage]}, new Set(['a']))[0].error).toContain('请切换支持图片的模型');
+  const provider = { ...task, error: '400 {"error":{"message":"unsupported response_format; api_key=secret-key"},"request":"private-prompt"}' };
+  expect(publicSceneTasks({tasks:[provider]}, new Set(['a']))[0].error).toBe('模型服务返回错误（HTTP 400）：unsupported response_format; api_key=[redacted]');
+  expect(publicSceneTasks({tasks:[{...task,error:'502 <html>Bad Gateway</html>'}]}, new Set(['a']))[0].error).toBe('模型服务返回错误（HTTP 502）：Bad Gateway');
 });
 it('retains unscoped task metadata while presenting it beside the current scene turn', () => {
   const task = { task_id: 'unscoped', status: 'running', created_ms: 10 };
@@ -35,6 +64,54 @@ it('keeps a run with its preceding scene message when its timer predates the ser
   expect(output.find(item=>item.id==='current-run').scheduling.tasks).toEqual([current]);
   expect(output.map(item=>item.id)).toEqual(input.map(item=>item.id));
 });
+it('uses the existing run for task details and only attaches receipts to history without a run', () => {
+  const ended = { task_id: 'sub_a', scene_id: 'a', status: 'done', callback: 'sent', created_ms: 15,
+    ended_ms: 35, result_head: 'Receipt 012345. api_key=private-token',
+    brief_head: '检查 private-token 的连接', user_message: '重试 api_key=private-token' };
+  const tasks = publicSceneTasks({ tasks: [ended, { ...ended, task_id: 'sub_b', scene_id: 'b' },
+    { ...ended, task_id: 'orphan', scene_id: null }] }, new Set(['a']), ['private-token']);
+  expect(tasks.map(t => t.id)).toEqual(['sub_a', 'orphan']);
+  expect(tasks[1].resultPreview).toBeUndefined();
+  expect(tasks[0]).toMatchObject({ resultPreview: 'Receipt 012345. api_key=[redacted]',
+    brief: '检查 [redacted] 的连接', userMessage: '重试 api_key=[redacted]' });
+  const history: any[] = [
+    { kind: 'message', role: 'user', sceneId: 'a', id: 'ask', createdAt: 10, text: '启动后台' },
+    { kind: 'message', role: 'being', sceneId: 'a', id: 'dispatch', createdAt: 20, text: '已派发 sub_a' },
+    { kind: 'message', role: 'user', sceneId: 'a', id: 'next', createdAt: 24, text: '另一件事' },
+  ];
+  const result: any[] = withScheduling(history, tasks);
+  expect(result.map(message => message.subagentReceipts?.map((task: any) => task.id))).toEqual([undefined, ['sub_a'], undefined]);
+  for (const status of ['queued', 'running'] as const) {
+    const liveTask = { ...tasks[0], status, endedAt: undefined, callback: 'pending' as const };
+    const restored: any[] = withScheduling(history, [liveTask]);
+    expect(restored[1].subagentReceipts).toEqual([liveTask]);
+    expect(restored[2].subagentReceipts).toBeUndefined();
+  }
+  expect(history[1].subagentReceipts).toBeUndefined();
+  const legacy = [{ ...tasks[1], id: 'sub_a' }];
+  const run = { kind: 'run' as const, id: 'thinking', sceneId: 'a', start: 12, entries: [], label: '思考中' };
+  for (const source of [[tasks[0]], legacy]) {
+    const timeline: any[] = withScheduling([history[0], run, ...history.slice(1)], source);
+    expect(timeline[1].scheduling.tasks).toEqual(source);
+    expect(timeline.some(item => item.subagentReceipts)).toBe(false);
+  }
+  const oldResult: any[] = withScheduling(history, legacy);
+  expect(oldResult[1].subagentReceipts).toEqual(legacy);
+  expect(withScheduling([history[0], history[2]], legacy)).toEqual([history[0], history[2]]);
+  const followup = { ...history[1], id: 'final', createdAt: 40, text: tasks[0].resultPreview };
+  expect(withScheduling([...history.slice(0, 2), followup], tasks)).toEqual([...history.slice(0, 2), followup]);
+  expect(withScheduling(history, [{ ...tasks[0], callback: 'suppressed' }])).toEqual(history);
+  expect(withScheduling(history, [{ ...tasks[0], session: 'work-245f816b-d981-449a-abcb-8262aec7fa06' }])).toEqual(history);
+});
+it('reads a ledger with 128 complete follow-up messages', async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(),'scene-task-history-'));
+  const observer = new SceneTaskObserver(()=>{},()=>new Set(['a']));
+  try {
+    const tasks = Array.from({length:128}, (_, i) => ({task_id:'sub_'+i,scene_id:'a',status:'done',created_ms:i,user_message:'文'.repeat(5270)}));
+    await writeFile(path.join(directory,'ledger.json'), JSON.stringify({tasks}));
+    expect(await observer.configure(directory)).toHaveLength(tasks.length);
+  } finally { observer.close(); await rm(directory,{recursive:true,force:true}); }
+});
 it('observes atomic ledger replacement without polling and stops on dispose', async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(),'scene-task-watch-'));
   const listener = vi.fn(); const observer = new SceneTaskObserver(listener,()=>new Set(['a']));
@@ -42,15 +119,36 @@ it('observes atomic ledger replacement without polling and stops on dispose', as
   try {
     await writeFile(path.join(directory,'ledger.json'),JSON.stringify({tasks:[task]}));
     expect((await observer.configure(directory))[0].status).toBe('running');
-    await writeFile(path.join(directory,'ledger.tmp'),JSON.stringify({tasks:[{...task,status:'done',ended_ms:20}]}));
-    await rename(path.join(directory,'ledger.tmp'),path.join(directory,'ledger.json'));
-    // OS file events can be coalesced/delayed on busy hosted macOS runners;
-    // this checks event-driven delivery, not a one-second latency budget.
-    await vi.waitFor(()=>expect(listener).toHaveBeenCalledWith([expect.objectContaining({status:'done'})]), { timeout: 3000 });
+    for (const status of ['done', 'running', 'cancelled']) {
+      listener.mockClear();
+      await writeFile(path.join(directory,'ledger.tmp'),JSON.stringify({tasks:[{...task,status}]}));
+      await rename(path.join(directory,'ledger.tmp'),path.join(directory,'ledger.json'));
+      await vi.waitFor(()=>expect(listener).toHaveBeenCalledWith([expect.objectContaining({status})]), { timeout: 3000 });
+      if (status === 'running') {
+        listener.mockClear();
+        await writeFile(path.join(directory,'task-task1.jsonl'),JSON.stringify({kind:'message',output:'仍在执行'}) + '\n');
+        await vi.waitFor(()=>expect(listener).toHaveBeenCalledWith([expect.objectContaining({status})]), { timeout: 3000 });
+      }
+    }
     observer.close(); listener.mockClear();
     await writeFile(path.join(directory,'ledger.json'),'{}');
     await new Promise(resolve=>setTimeout(resolve,150)); expect(listener).not.toHaveBeenCalled();
   } finally { observer.close(); await rm(directory,{recursive:true,force:true}); }
+});
+it('publishes the first task when the Portal creates its state directory after subscription', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(),'scene-task-startup-'));
+  const directory = path.join(root,'state');
+  const listener = vi.fn();
+  const observer = new SceneTaskObserver(listener,()=>new Set(['a']));
+  try {
+    expect(await observer.configure(directory)).toEqual([]);
+    await mkdir(directory);
+    await writeFile(path.join(directory,'ledger.tmp'),JSON.stringify({tasks:[
+      {task_id:'sub_first',scene_id:'a',status:'running',created_ms:10},
+    ]}));
+    await rename(path.join(directory,'ledger.tmp'),path.join(directory,'ledger.json'));
+    await vi.waitFor(()=>expect(listener).toHaveBeenCalledWith([expect.objectContaining({id:'sub_first',status:'running'})]), {timeout:3000});
+  } finally { observer.close(); await rm(root,{recursive:true,force:true}); }
 });
 it('keeps wire metadata intact but splits the terminal Desktop hint for display',()=>{
   const hint='当前输入属于 scene_id="b"。本客户端其他场景尚在处理或等待回复：\n[{"scene_id":"a"}]';
@@ -77,6 +175,26 @@ it('background work stays active after a partial reply without changing another 
   runtime.updateSceneTasks([{id:'t',sceneId:'a',createdAt,status:'failed'}]);
   expect(activity.mock.lastCall?.[0].a).toBe('task-failed');
   runtime.dispose();
+});
+
+it.each(['queued', 'running', 'done', 'failed'] as const)('keeps a completed chat reply idle while its Work task is %s', async status => {
+  const state:any = {currentScene:{sceneId:'a'},items:[],draft:'',sceneTasks:[],changed:vi.fn()};
+  const activity = vi.fn();
+  let repliedAt = 0;
+  const runtime = createSceneRuntime(state, {onSceneActivity:activity}, (_state:any, options:any) => ({
+    sceneActivity:()=> 'done', replyCompletedAt:()=>repliedAt,
+    isBusy:()=>false, waitForPendingFiles:async()=>{}, send:(text:string)=>options.prepareMessage(text), dispose:()=>{},
+  }));
+  try {
+    await runtime.send('请做一个活动照片墙，开始了先告诉我。');
+    const createdAt = Date.now();
+    repliedAt = createdAt+5;
+    const task = {id:'sub_gallery',sceneId:'a',session:'work-6e1769d9-3a48-4b98-8c5d-87bc3e3fd279',
+      status,createdAt,endedAt:status === 'done' || status === 'failed' ? createdAt+10 : undefined};
+    runtime.updateSceneTasks([task]);
+    expect(activity.mock.lastCall?.[0].a).toBe('done');
+    expect(state.sceneTasks).toEqual([task]);
+  } finally {runtime.dispose();}
 });
 
 it('attaches interleaved scene tasks and hints to their own turn without mutating runtime state', () => {
@@ -159,6 +277,10 @@ it('waits for every delegated result even when tasks finish out of creation orde
       {id:'fast',sceneId:'a',createdAt:at+1,status:'done',endedAt:at+20},
     ]);
     expect(activity.mock.lastCall?.[0].a).toBe('waiting');
+    for (const [callback, expected] of [['failed','callback-failed'], ['unconfirmed','callback-failed'], ['sent','result-ready'], ['pending','waiting']]) {
+      runtime.updateSceneTasks(state.sceneTasks.map((task: any) => ({ ...task, callback })));
+      expect(activity.mock.lastCall?.[0].a).toBe(expected);
+    }
     await runtime.selectScene({sceneId:'b'}); await runtime.send('B 新任务');
     expect(messages[1]).toBe('B 新任务');
     expect(state.sceneTasks.map((task:any) => task.id)).toEqual(['slow', 'fast']);
@@ -366,4 +488,60 @@ it.each(['queued','thinking','replying','working','waiting','reconnecting'])('pr
     expect(activity.mock.lastCall?.[0].a).toBe(status);
     expect(state.sceneTasks).toHaveLength(2);
   } finally {runtime.dispose();}
+});
+
+it('restores a submitted plan after a clarification without consuming a draft or a different scene', () => {
+  const proposal = { kind:'message', role:'being', id:'plan', sceneId:'river', text:'```work-plan\n{}\n```',
+    timestamp:'', label:'', streaming:false, consecutive:false } as const;
+  const confirm = { ...proposal, id:'confirmation', role:'user', text:'/work 我已确认以下目标方案，请按此创建：河岸手册\n【纳入的步骤】\n制作日程\n【执行方式】\n开工' } as const;
+  const messages = [proposal, {...proposal,id:'other-plan',sceneId:'exhibition'}, {...confirm,id:'question',text:'几点开始？'},
+    {...confirm,id:'queued',queued:true}];
+  expect(submittedPlanReceipts(messages).size).toBe(0);
+  expect([...submittedPlanReceipts([...messages,confirm]).keys()]).toEqual(['plan']);
+});
+
+it('follows a newly named Work task even when its dispatch receipt has no link', () => {
+  const request = { kind: 'message', role: 'user', sceneId: 'main', id: 'request', createdAt: 100,
+    timestamp: '', label: '', streaming: false, consecutive: false,
+    text: '给原目标补一项「首页案例入口改稿」。' } as const;
+  const target = { id: 'work_revision', title: '首页案例入口改稿', createdAt: 110, stage: 'in_progress' } as const;
+  const progress = { records: [], targets: [target] };
+  expect(currentWorkContext(progress, [request], 'main')?.id).toBe(target.id);
+  expect(currentWorkContext(progress, [request], 'another')).toBeUndefined();
+  expect(currentWorkContext(progress, [{ ...request, createdAt: 115 }], 'main')).toBeUndefined();
+  expect(currentWorkContext(progress, [request, { ...request, id: 'later', createdAt: 105, text: '别的事情' }], 'main')).toBeUndefined();
+  expect(currentWorkContext({ records: [], targets: [target, { ...target, id: 'work_other' }] }, [request], 'main')).toBeUndefined();
+});
+
+it('follows the new branches of a named goal before and after the dispatch receipt', () => {
+  const request = { kind: 'message', role: 'user', sceneId: 'main', id: 'revision', createdAt: 100,
+    timestamp: '', label: '', streaming: false, consecutive: false, text: '给「官网交付」补一轮改稿' } as const;
+  const goal = { id: 'goal_d5', title: '官网交付', createdAt: 10, stage: 'in_progress' } as const;
+  const first = { id: 'work_a', goalId: goal.id, title: '导览卡', createdAt: 110, stage: 'in_progress' } as const;
+  const second = { ...first, id: 'work_b', goalId: '', goalIds: [goal.id], title: '案例卡', createdAt: 112 };
+  const progress = { records: [], targets: [goal, first, second, { ...first, id: 'work_old', createdAt: 20 },
+    { ...first, id: 'work_unrelated', goalId: 'goal_other' }, { ...first, id: 'work_elsewhere', sourceSceneId: 'other' }] };
+  const expected = { id: goal.id, messageId: request.id, stepIds: [first.id, second.id] };
+  expect(currentWorkContext(progress, [request], 'main')).toMatchObject(expected);
+  expect(currentWorkContext(progress, [request, { ...request, id: 'reply', role: 'being', text: '两项已派发。' }], 'main')).toMatchObject(expected);
+  expect(currentWorkContext(progress, [{ ...request, createdAt: 120 }], 'main')).toBeUndefined();
+});
+
+it.each([false, true])('tracks a directly created goal when its reply links just one of its tasks (direct task association: %s)', direct => {
+  const source = { sceneId: 'main', seq: 3 };
+  const goal = { id: 'goal_a', title: '旧书交换会', stage: 'in_progress', createdAt: 101, chatSource: source } as const;
+  const task = { ...goal, ...(direct ? { goalIds: [goal.id, 'goal_other'] } : { goalId: goal.id }), id: 'work_6e1769d9-3a48-4b98-8c5d-87bc3e3fd279', title: '签到', createdAt: 102 };
+  const request = { kind: 'message', role: 'user', sceneId: source.sceneId, id: 'direct', createdAt: 100, historySeq: source.seq,
+    timestamp: '', label: '', streaming: false, consecutive: false, text: '按这三项建吧。' } as const;
+  const reply = { ...request, role: 'being', id: 'receipt', createdAt: 104, historySeq: 4, text: '请确认[签到](beings://work/' + task.id + ')的地点。' } as const;
+  const progress = { records: [], targets: [goal, task, { ...task, id: 'work_guide', title: '现场指南' }] };
+  const messages = [request, reply];
+  expect(currentWorkContext(progress, messages, 'main')?.id).toBe(goal.id);
+  expect(currentWorkContext(progress, [{...request,historySeq:undefined}, reply], 'main')?.id).toBe(goal.id);
+  expect(currentWorkContext(progress, [{...request,historySeq:8}, reply], 'main')?.id).toBe(task.id);
+  expect(currentWorkContext(progress, [{...request,text:'继续 [@签到](beings://work/'+task.id+'#continue)'},reply], 'main')?.id).toBe(task.id);
+  for (const targets of [
+    [task,{...goal,createdAt:80}], [task,{...goal,chatSource:{sceneId:'other',seq:3}}],
+    [task,{...goal,chatSource:{sceneId:'main',seq:2}}], [...progress.targets,{...goal,id:'goal_b'}],
+  ]) expect(currentWorkContext({records:[],targets}, messages, 'main')?.id).toBe(task.id);
 });

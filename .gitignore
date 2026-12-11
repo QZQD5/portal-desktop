@@ -10,6 +10,7 @@ resources/heart-portal*
 *.log
 test-results/
 .env*
+/.portal-home.local.json
 plugins/*/dist/
 output
 resources/runtime-bundle.json
@@ -23,5 +24,7 @@ audio-agent-gateway/config/.env.local
 audio-agent-gateway/scripts/dist/
 
 audio-agent-gateway/.idea/
+resources/macos-floating-window.node
+resources/windows-file-ops.exe
 
 resources/portal-runtime/

@@ -13,6 +13,27 @@ let seq = 1;
 const history = [];
 const append = (role, content, scene_id = 'desktop-fixture') => history.push({ seq: seq++, role, content, scene_id, at: new Date().toISOString() });
 for (let i = 1; i <= 12; i++) { append('user', `历史问题 ${i}`); append('being', Array.from({ length: 6 }, (_, j) => `第 ${i} 轮回复，第 ${j + 1} 段。`).join('\n\n')); }
+const d5PlanId = 'goal_12345678-abcd-4321-9876-123456789abc';
+history[15].proactive = true;
+history[15].content = '计划如下，确认后我来安排。\n\n```work-plan\n' + JSON.stringify({
+  kind:'goal',title:'河岸手册初稿',summary:'交付两页离线手册',steps:[],
+  questions:[
+    {question:'这条推送应该在哪个范围显示？',options:['全部对话','仅当前场景']},
+    {question:'手册需要包含哪些内容？',options:['首页和议程']},
+    {question:'手册应如何交付？',options:['离线文件']},
+  ],
+}) + '\n```\n\n首页和议程页可以并行制作。';
+history[16].content = '/work 我已确认以下目标方案，请按此创建：河岸开放日手册\n交付两页离线手册\n【纳入的步骤】\n制作首页\n【原草案名称】\n河岸手册初稿\n【执行方式】\n创建后开工';
+history[18].content = `/work 请为 [@D5 官网](beings://work/${d5PlanId}#plan) 安排任务`;
+history[19].content = '先确认交付范围。\n\n```work-plan\n' + JSON.stringify({
+  kind: 'goal', title: '搭建 D5 渲染器官网', summary: '交付可直接在浏览器预览的官网原型。', criteria: ['可离线打开'],
+  questions: [
+    {question:'官网需要包含哪些页面或板块？',detail:'页面范围决定网站的导航结构和这次交付的内容。',options:['单页落地页','多页面站点','先完成首页与产品介绍']},
+    {question:'首要展示什么内容？',options:['产品功能','渲染案例']},
+    {question:'网站如何交付？',options:['可离线浏览的文件','线上预览地址']},
+  ],
+  steps: [{title:'制作官网',instruction:'交付静态首页',executor:'',after:0},{title:'检查布局',instruction:'核对移动端布局',executor:'internal',after:1}],
+}) + '\n```\n\n确定后我来安排执行。';
 history[0].at = '2024-01-02T03:04:05.000Z';
 history[21].content = '已生成 **小镇介绍页**。\n\n下面是文件信息： ' + JSON.stringify({type:'being.files',version:1,files:[{
   path:'artifacts/20261104-delivery-v5/index.html',name:'文件交付链路测试',
@@ -157,6 +178,202 @@ try {
   await mkdir('test-results', {recursive:true});
   await deliveredFile.screenshot({animations:'disabled',path:'test-results/chat-being-files.png'});
 
+  const plan = frame.getByRole('region',{name:'Being 工作计划'});
+  const submittedPlan = frame.getByRole('region',{name:'已提交的方案'});
+  await submittedPlan.getByRole('heading',{name:'河岸开放日手册'}).waitFor();
+  assert.equal(await submittedPlan.getByRole('button',{name:/创建/}).count(),0);
+  await frame.getByText('先确认交付范围。',{exact:true}).waitFor();
+  await frame.getByText('确定后我来安排执行。',{exact:true}).waitFor();
+  await plan.scrollIntoViewIfNeeded();
+  const bubbleGaps=card=>card.evaluate(el=>{
+    const bounds=el.getBoundingClientRect();
+    return [bounds.top-el.previousElementSibling.getBoundingClientRect().bottom,el.nextElementSibling.getBoundingClientRect().top-bounds.bottom];
+  });
+  const gaps=await bubbleGaps(plan);
+  assert(gaps.every(gap=>gap>=14),JSON.stringify(gaps));
+  await submittedPlan.locator('..').screenshot({path:'test-results/chat-submitted-plan-spacing.png'});
+  assert.deepEqual(await bubbleGaps(submittedPlan),gaps);
+  const sectionButton=plan.getByRole('button',{name:/^初始任务/});
+  const scopeButton=plan.getByRole('button',{name:/^范围选择/});
+  const detailsMode=plan.getByRole('button',{name:'编辑目标',exact:true});
+  const briefMode=plan.getByRole('button',{name:'返回简要',exact:true});
+  assert.equal(await detailsMode.getAttribute('aria-expanded'),'false');
+  assert(await sectionButton.isHidden());
+  assert.equal(await plan.getByRole('textbox').count(),0);
+  await plan.getByText('交付可直接在浏览器预览的官网原型。',{exact:true}).waitFor();
+  assert.deepEqual(await plan.getByRole('list',{name:'初始任务预览'}).getByRole('listitem').allTextContents(),['1制作官网','2检查布局']);
+  await plan.screenshot({path:'test-results/work-plan-goal-brief.png'});
+  await page.setViewportSize({width:390,height:720});
+  assert.deepEqual(await bubbleGaps(submittedPlan),await bubbleGaps(plan));
+  await submittedPlan.locator('..').screenshot({path:'test-results/chat-submitted-plan-spacing-narrow.png'});
+  assert(await plan.evaluate(el=>el.scrollWidth===el.clientWidth));
+  await plan.screenshot({path:'test-results/work-plan-goal-brief-narrow.png'});
+  const push = frame.locator('.message-push-bubble').filter({has:submittedPlan});
+  await push.getByText('主动推送',{exact:true}).waitFor();
+  await submittedPlan.getByRole('button',{name:'编辑原草案'}).click();
+  const reopenedPlan = frame.locator('.message-push-bubble').getByRole('region',{name:'Being 工作计划'});
+  const reopenedScope = reopenedPlan.getByRole('button',{name:/^范围选择/});
+  for (const width of [1100, 300]) {
+    await page.setViewportSize({width,height:850});
+    const {card, message, overflow} = await reopenedPlan.evaluate(el=>({
+      card:el.getBoundingClientRect().width,
+      message:el.closest('.message-bubble-body').getBoundingClientRect().width,
+      overflow:el.scrollWidth-el.clientWidth,
+    }));
+    assert(card >= message - 40 && overflow <= 1, JSON.stringify({width, card, message, overflow}));
+    assert(await reopenedScope.locator('strong').evaluate(el=>{
+      const text = document.createRange();
+      text.selectNodeContents(el);
+      return text.getClientRects().length === 1;
+    }), `范围选择应保持单行（${width}px）`);
+    await reopenedPlan.screenshot({path:`test-results/work-plan-proactive-${width}.png`,animations:'disabled'});
+  }
+  await reopenedPlan.getByRole('button',{name:'全部对话',exact:true}).click();
+  await reopenedPlan.getByRole('button',{name:'下一题 · Q2'}).click();
+  const agendaAnswer = reopenedPlan.getByRole('button',{name:'首页和议程',exact:true});
+  await agendaAnswer.click();
+  assert.equal(await agendaAnswer.getAttribute('aria-pressed'),'true');
+  await reopenedPlan.getByRole('button',{name:'Q1',exact:true}).click();
+  assert.equal(await reopenedPlan.getByRole('button',{name:'全部对话',exact:true}).getAttribute('aria-pressed'),'true');
+  await reopenedPlan.getByRole('button',{name:'返回提交记录'}).click();
+  await submittedPlan.getByRole('heading',{name:'河岸开放日手册'}).waitFor();
+  await page.setViewportSize({width:1100,height:1200});
+  await detailsMode.press('Enter');
+  assert.equal(await briefMode.getAttribute('aria-expanded'),'true');
+  assert(await briefMode.evaluate(button=>document.activeElement===button));
+  assert.equal(await plan.getByLabel('目标名称',{exact:true}).inputValue(),'搭建 D5 渲染器官网');
+  assert.equal(await plan.getByLabel('预期结果').inputValue(),'交付可直接在浏览器预览的官网原型。');
+  assert(await sectionButton.isVisible());
+  const originalFooter=await plan.getByRole('button',{name:'创建目标',exact:true}).elementHandle();
+  await plan.screenshot({path:'test-results/work-plan-inline-d5.png',animations:'disabled'});
+  await page.setViewportSize({width:1100,height:850});
+  assert(await plan.getByRole('button',{name:'下一题 · Q2'}).isDisabled());
+  await plan.getByRole('button',{name:/单页落地页/}).click();
+  await plan.getByRole('button',{name:'下一题 · Q2'}).click();
+  await plan.getByLabel('自定义答案').fill('优先展示建筑案例');
+  await plan.getByRole('button',{name:'下一题 · Q3'}).click();
+  await plan.getByRole('button',{name:'Q1',exact:true}).click();
+  assert.equal(await plan.getByRole('button',{name:/单页落地页/}).getAttribute('aria-pressed'),'true');
+  await page.setViewportSize({width:390,height:720});
+  assert(await plan.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  assert((await plan.boundingBox()).width>=320);
+  await plan.screenshot({path:'test-results/work-plan-questions-narrow.png'});
+  await page.setViewportSize({width:1100,height:850});
+  await sectionButton.click();
+  assert(await plan.getByRole('button',{name:/2. 检查布局/}).isVisible());
+  assert(await plan.getByRole('button',{name:'Q1',exact:true}).isVisible());
+  await scopeButton.click();
+  const savedAnswer=plan.getByRole('button',{name:/Q2.*优先展示建筑案例/});
+  await savedAnswer.click();
+  assert.equal(await plan.getByLabel('自定义答案').inputValue(),'优先展示建筑案例');
+  await scopeButton.click();
+  assert(await savedAnswer.isVisible());
+  assert(await plan.getByRole('button',{name:'创建目标',exact:true}).evaluate((el,footer)=>el===footer,originalFooter));
+  await plan.locator('..').screenshot({animations:'disabled',path:'test-results/work-plan-conversation.png'});
+  await plan.getByLabel('预期结果').fill('交付可离线浏览的 D5 官网。');
+  await briefMode.click();
+  await plan.getByText('交付可离线浏览的 D5 官网。',{exact:true}).waitFor();
+  assert.equal(await plan.getByRole('textbox').count(),0);
+  await detailsMode.click();
+  assert(await savedAnswer.isVisible());
+  await plan.getByRole('button',{name:/2. 检查布局/}).click();
+  const stepForm=plan.getByRole('form',{name:'编辑初始任务'});
+  assert.equal(await frame.locator('dialog[open]').count(),0);
+  assert(await stepForm.evaluate(form=>form.closest('li')?.textContent.includes('检查布局')));
+  await stepForm.getByLabel('执行器',{exact:true}).selectOption('codex');
+  await stepForm.getByLabel('交付要求',{exact:true}).fill('检查手机和桌面布局并附截图');
+  await briefMode.click();
+  assert(await plan.getByRole('button',{name:'创建目标',exact:true}).isDisabled());
+  await detailsMode.click();
+  assert.equal(await stepForm.getByLabel('交付要求',{exact:true}).inputValue(),'检查手机和桌面布局并附截图');
+  await plan.getByRole('region',{name:'初始任务'}).screenshot({path:'test-results/work-plan-inline-edit.png'});
+  await stepForm.getByRole('button',{name:'保存',exact:true}).click();
+  await plan.getByRole('button',{name:/添加任务/}).click();
+  await stepForm.getByLabel('任务名称').fill('临时步骤');
+  assert.equal(await stepForm.getByRole('button',{name:'保存'}).isEnabled(),false);
+  await stepForm.getByRole('button',{name:'取消'}).click();
+  assert.equal(await plan.getByRole('button',{name:/临时步骤/}).count(),0);
+  await plan.getByRole('button',{name:/添加任务/}).click();
+  await stepForm.getByLabel('任务名称').fill('发布预览');
+  await stepForm.getByLabel('交付要求').fill('提供预览地址');
+  assert.equal(await stepForm.getByLabel('前置任务').inputValue(),'0');
+  await stepForm.getByLabel('前置任务').selectOption('2');
+  await stepForm.getByRole('button',{name:'保存'}).click();
+  await plan.locator('summary').filter({hasText:'验收标准'}).click();
+  await plan.getByRole('button',{name:/可离线打开/}).click();
+  const criterionForm=plan.getByRole('form',{name:'编辑验收标准'});
+  await criterionForm.getByLabel('通过条件').fill('断网打开首页后可跳转至案例');
+  await criterionForm.getByLabel('验证方式').selectOption('human');
+  await criterionForm.getByLabel('必选标准').uncheck();
+  await criterionForm.screenshot({path:'test-results/work-plan-criterion.png'});
+  await criterionForm.getByRole('button',{name:'保存'}).click();
+  await plan.locator('summary').filter({hasText:'验收标准'}).click();
+  await page.setViewportSize({width:390,height:670});
+  const narrowPlan=await plan.boundingBox();
+  assert(narrowPlan.width<=390);
+  assert(await plan.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  await plan.screenshot({path:'test-results/work-plan-inline-narrow.png'});
+  await plan.locator('summary').filter({hasText:'验收标准'}).click();
+  await plan.getByRole('button',{name:/添加验收标准/}).click();
+  await criterionForm.getByLabel('标准标题').fill('临时标准');
+  await criterionForm.getByRole('button',{name:'保存',exact:true}).click();
+  await plan.getByRole('button',{name:/临时标准/}).click();
+  await criterionForm.getByRole('button',{name:'删除此项'}).click();
+  assert.equal(await plan.getByRole('button',{name:/临时标准/}).count(),0);
+  await page.setViewportSize({width:1100,height:850});
+  assert(await plan.getByRole('button',{name:'创建并开工',exact:true}).isVisible());
+  await briefMode.click();
+  assert(await plan.getByRole('button',{name:'创建目标',exact:true}).isVisible());
+  assert(await plan.getByRole('list',{name:'初始任务预览'}).getByText('发布预览',{exact:false}).isVisible());
+  await detailsMode.click();
+  assert(await plan.getByRole('button',{name:'创建并开工',exact:true}).isVisible());
+  await briefMode.click();
+  await plan.getByRole('button',{name:'放入草稿',exact:true}).click();
+  await plan.getByRole('status').waitFor();
+  const preparedPlan = await frame.locator('#input').innerText();
+  assert.match(preparedPlan,/搭建 D5 渲染器官网/);
+  assert.equal(await frame.locator('#input').getByText('@D5 官网',{exact:true}).count(),1);
+  assert.match(preparedPlan,/交付可离线浏览的 D5 官网/);
+  assert.match(preparedPlan,/发布预览｜由 Being 选择｜等待任务 2/);
+  assert.match(preparedPlan,/可选，人工确认/);
+  assert.match(preparedPlan,/断网打开首页后可跳转至案例/);
+  assert.match(preparedPlan,/已选：单页落地页/);
+  assert.match(preparedPlan,/自定义：优先展示建筑案例/);
+  assert.match(preparedPlan,/已跳过/);
+  assert.match(preparedPlan,/Codex｜等待任务 1/);
+  assert.match(preparedPlan,/检查手机和桌面布局并附截图/);
+  assert.match(preparedPlan,/先建成待办，等我确认后再开工/);
+  // A goal can delegate task discovery, while explicit exclusions and real dependencies remain binding.
+  await detailsMode.click();
+  await plan.getByLabel('纳入任务 1 制作官网',{exact:true}).uncheck();
+  assert(await plan.getByRole('button',{name:'创建目标',exact:true}).isDisabled());
+  await plan.getByLabel('纳入任务 2 检查布局',{exact:true}).uncheck();
+  await plan.getByLabel('纳入任务 3 发布预览',{exact:true}).uncheck();
+  assert(await plan.getByRole('button',{name:'创建目标',exact:true}).isEnabled());
+  await frame.locator('#input').press('ControlOrMeta+a');
+  await frame.locator('#input').press('Backspace');
+  await plan.getByRole('button',{name:'放入草稿',exact:true}).click();
+  const deferredTasks = await frame.locator('#input').innerText();
+  assert.match(deferredTasks,/【纳入的任务】\s+由 Being 根据目标与已有任务动态拓展/);
+  assert.match(deferredTasks,/【未纳入的任务】\s+制作官网/);
+  assert.match(deferredTasks,/保留明确排除项和执行约束/);
+  for (const title of ['发布预览','检查布局','制作官网']) {
+    await plan.getByRole('button',{name:new RegExp(title)}).click();
+    await stepForm.getByRole('button',{name:'删除此项'}).click();
+  }
+  await briefMode.click();
+  assert(await plan.getByRole('button',{name:'创建目标',exact:true}).isEnabled());
+  await frame.locator('#input').press('ControlOrMeta+a');
+  await frame.locator('#input').press('Backspace');
+  await plan.getByRole('button',{name:'放入草稿',exact:true}).click();
+  const goalOnly = await frame.locator('#input').innerText();
+  assert.match(goalOnly,/我已确认/);
+  assert.match(goalOnly,/初始任务不代表固定流程/);
+  assert.match(goalOnly,/断网打开首页后可跳转至案例/);
+  assert.doesNotMatch(goalOnly,/【未纳入的任务】|完善目标计划|发布预览/);
+  await plan.screenshot({path:'test-results/work-plan-dynamic-goal.png'});
+  await frame.locator('#input').press('ControlOrMeta+a');
+  await frame.locator('#input').press('Backspace');
   await child().evaluate(() => {
     document.querySelector('#input').addEventListener('keydown', event => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') event.stopPropagation();
@@ -299,7 +516,8 @@ try {
   assert.ok(replyResult);
   await post({type:'beings:search-jump',id:replyResult.id});
   await frame.locator('.message.index-target').waitFor();
-  for (const modifier of ['Control', 'Meta']) {
+  const isMac = await page.evaluate(() => /Mac/i.test(navigator.platform));
+  for (const modifier of isMac ? ['Control', 'Meta'] : ['Control']) {
     await page.evaluate(() => { window.received = []; });
     await frame.locator('#input').press(`${modifier}+Shift+P`);
     await page.waitForFunction(() => window.received.some(item => item.type === 'beings:plugin-commands'));
@@ -317,18 +535,18 @@ try {
   assert.equal(await frame.locator('code.lang-javascript').first().textContent(), 'const safe = "<script>never()</script>";');
   const historyMarkdown = frame.locator('.markdown-code-block').first();
   const otherMarkdown = frame.locator('.markdown-code-block').nth(1);
-  assert.equal(await historyMarkdown.getByRole('button', { name: '预览', exact: true }).getAttribute('aria-pressed'), 'true');
+  assert.equal(await historyMarkdown.getByRole('tab', { name: '预览', exact: true }).getAttribute('aria-selected'), 'true');
   assert.equal(await historyMarkdown.getByRole('heading', { name: '客户端 Markdown 验证', exact: true }).count(), 1);
   assert.equal(await historyMarkdown.locator('table').count(), 1);
   assert.equal(await historyMarkdown.locator('.markdown-preview strong').first().textContent(), '完整显示');
   assert.equal(await historyMarkdown.locator('.markdown-preview script, .markdown-preview img').count(), 0);
-  await historyMarkdown.getByRole('button', { name: '源码', exact: true }).click();
+  await historyMarkdown.getByRole('tab', { name: '源码', exact: true }).click();
   assert.equal(await historyMarkdown.locator('code.lang-markdown').textContent(), markdownSource, 'History retains the entire fenced Markdown source');
   assert.equal(await frame.locator('code.lang-markdown script, code.lang-markdown a, code.lang-markdown table').count(), 0);
-  assert.equal(await otherMarkdown.getByRole('button', { name: '预览', exact: true }).getAttribute('aria-pressed'), 'true', 'Each Markdown block keeps its own mode');
+  assert.equal(await otherMarkdown.getByRole('tab', { name: '预览', exact: true }).getAttribute('aria-selected'), 'true', 'Each Markdown block keeps its own mode');
   await mkdir('test-results', { recursive: true });
   await historyMarkdown.screenshot({ path: 'test-results/chat-markdown-source-light.png' });
-  await historyMarkdown.getByRole('button', { name: '预览', exact: true }).focus();
+  await historyMarkdown.getByRole('tab', { name: '预览', exact: true }).focus();
   await page.keyboard.press('Enter');
   assert.equal(await historyMarkdown.getByRole('heading', { name: '客户端 Markdown 验证', exact: true }).count(), 1);
   await historyMarkdown.screenshot({ path: 'test-results/chat-markdown-preview-light.png' });
@@ -366,7 +584,7 @@ try {
   await frame.locator('#settings-panel').screenshot({ path: 'test-results/chat-self-hosted-dark.png', animations: 'disabled' });
   await post({ type: 'beings:appearance', theme: 'light' });
   await frame.getByRole('searchbox', { name: '搜索模型' }).fill('missing-provider');
-  await frame.getByText('没有匹配的模型，试试其他名称。').waitFor();
+  await frame.getByText('没有匹配的模型').waitFor();
   await frame.getByRole('searchbox', { name: '搜索模型' }).fill('deepseek');
   assert.equal(await frame.locator('.llm-item').count(), 1);
   await frame.getByRole('searchbox', { name: '搜索模型' }).fill('');
@@ -415,7 +633,20 @@ try {
   assert.match(await frame.locator('#soul-stats').innerText(), /7/);
   await frame.getByRole('button', { name: '关闭 Being 信息' }).click();
   await post({ type: 'beings:chat-action', action: 'privacy' }); await frame.locator('#privacy-panel.active').waitFor(); await frame.getByRole('button', { name: '关闭隐私说明' }).click();
+  await frame.locator('#input:focus').waitFor();
   assert.equal(await frame.locator('#input').evaluate(el => el instanceof HTMLTextAreaElement ? el.value : el.textContent), '保留草稿');
+  await frame.locator('#file-input').setInputFiles(['first.txt', 'second.txt', 'third.txt'].map(name => ({
+    name, mimeType: 'text/plain', buffer: Buffer.from(name),
+  })));
+  const removeThirdFile = frame.getByRole('button', { name: '移除 third.txt', exact: true });
+  await removeThirdFile.waitFor();
+  await frame.getByRole('button', { name: '移除 second.txt', exact: true }).press('Enter');
+  await removeThirdFile.and(frame.locator(':focus')).waitFor();
+  await page.keyboard.press('Enter');
+  await frame.getByRole('button', { name: '移除 first.txt', exact: true }).and(frame.locator(':focus')).waitFor();
+  await page.keyboard.press('Enter');
+  await frame.locator('#input:focus').waitFor();
+  assert.equal(await frame.locator('#pending-files .pending-file').count(), 0);
   await child().evaluate(() => {
     const readAsDataURL = FileReader.prototype.readAsDataURL;
     FileReader.prototype.readAsDataURL = function (file) {
@@ -474,6 +705,7 @@ try {
   await pasteDraft('hold'); await frame.locator('#send-btn').click(); await frame.locator('#send-btn.stop').waitFor();
   await frame.locator('.thinking-dots').waitFor();
   assert.equal(await frame.locator('.run-activity').count(), 0);
+  assert.equal(await frame.locator('.quiet-activity').textContent(), 'Desktop', 'Quiet progress shows the scene beside the thinking indicator');
   await frame.locator('.thinking-bubble').screenshot({path:'test-results/thinking-dots.png'});
   const lightBubble = await frame.locator('.thinking-bubble').evaluate(el => getComputedStyle(el).backgroundColor);
   await post({type:'beings:appearance',theme:'dark'});
@@ -487,6 +719,7 @@ try {
 
   await post({type:'beings:reasoning-display',show:true});
   const thinkingSummary = frame.locator('.run-activity.running > summary');
+  assert.equal(await thinkingSummary.locator('.message-scene').textContent(), 'Desktop');
   const thinkingSpinner = thinkingSummary.locator('.run-icon');
   const restingBackground = await thinkingSummary.evaluate(el => getComputedStyle(el).backgroundColor);
   await thinkingSpinner.hover();
@@ -500,8 +733,23 @@ try {
 
   // Release the first token only after inspecting the waiting state. Sending it
   // with `thinking` made the screenshot race an intentionally removed indicator.
-  event(heldResponse, 'content_block_delta', {delta:{text:'开始回复。'}});
+  event(heldResponse, 'content_block_delta', {delta:{text:'正在核对本轮请求。'}});
+  await frame.getByText('正在核对本轮请求。',{exact:true}).waitFor();
   await frame.locator('.thinking-bubble').waitFor({state:'detached'});
+  event(heldResponse, 'tool_use', {id:'after-commentary',name:'read_file',input:{path:'/tmp/current-turn.txt'}});
+  await frame.locator('.run-activity[data-status="working"]').waitFor();
+  const activityBeforeCommentary = () => frame.locator('#messages').evaluate(el => {
+    const commentary = [...el.querySelectorAll('.message.being')].find(message=>message.textContent.includes('正在核对本轮请求。'));
+    const activity = el.querySelector('.quiet-activity, .run-activity[data-status="working"]');
+    return !!commentary && !!activity && !!(activity.compareDocumentPosition(commentary) & Node.DOCUMENT_POSITION_FOLLOWING);
+  });
+  assert.equal(await activityBeforeCommentary(),true,'the live tool stays above the first commentary');
+  await post({type:'beings:reasoning-display',show:false});
+  await frame.locator('.quiet-activity[data-status="working"]').waitFor();
+  assert.equal(await activityBeforeCommentary(),true,'quiet progress uses the same position');
+  event(heldResponse, 'tool_result', {toolCallId:'after-commentary',content:'current turn checked'});
+  await frame.locator('.quiet-activity[data-status="thinking"]').waitFor();
+  await post({type:'beings:reasoning-display',show:true});
 
   assert.equal(await frame.locator('.run-stop').count(), 0, 'Stop belongs in the composer');
   await pasteDraft('   ');
@@ -540,6 +788,27 @@ try {
   assert.equal(await frame.locator('.run-activity.running').count(), 0);
   assert.equal(await frame.locator('.run-activity').last().getAttribute('data-outcome'), 'error');
   await pasteDraft('');
+  const workRequestCount = requests.length;
+  // Capture the first committed Work draft, before the bridge's next-frame focus.
+  await input.evaluate(el => {
+    const observer = new MutationObserver(() => {
+      if (!el.querySelector('[data-command="work"]')) return;
+      const { doc, selection } = el.editor.state;
+      window.workDraftCaretAtEnd = selection.eq(selection.constructor.atEnd(doc));
+      observer.disconnect();
+    });
+    observer.observe(el, { childList: true, subtree: true });
+  });
+  await post({ type: 'beings:scene-draft', id: 'work-draft', sceneId: 'desktop-fixture',
+    reference: false, text: '/work 帮我创建一个任务：', expiresAt: Date.now() + 10000 });
+  await frame.locator('#input [data-command="work"]').waitFor();
+  await frame.locator('#input').getByText('帮我创建一个任务：', { exact: false }).waitFor();
+  assert.equal(await child().evaluate(() => window.workDraftCaretAtEnd), true, 'The new Work draft is ready for the first keystroke');
+  await child().waitForFunction(() => document.activeElement?.id === 'input');
+  await page.keyboard.insertText('生成一份可筛选的议程 HTML');
+  await frame.locator('#input').getByText('帮我创建一个任务：生成一份可筛选的议程 HTML', { exact: false }).waitFor();
+  assert.equal(requests.length, workRequestCount);
+  await pasteDraft('');
   const draft = { type: 'beings:scene-draft', id: 'draft1', text: '一起看：以下是引用内容：fixture', expiresAt: Date.now() + 10000 };
   await post(draft); await child().waitForFunction(() => (document.querySelector('#input').value ?? document.querySelector('#input').textContent).includes('fixture'));
   await post({ ...draft, id: 'draft2', text: '不得覆盖已有草稿' });
@@ -571,16 +840,16 @@ try {
   assert.equal(await streamedMarkdown.locator('h1').textContent(), markdownPrefix.slice(2), 'An unfinished Markdown fence is previewed during streaming');
   await post({ type: 'beings:history-scope', scope: 'all', revision: 'fixture' });
   await page.waitForFunction(() => window.received.some(item => item.type === 'beings:history-scope-state' && item.scope === 'all'));
-  await streamedMarkdown.getByRole('button', { name: '源码', exact: true }).click();
+  await streamedMarkdown.getByRole('tab', { name: '源码', exact: true }).click();
   assert.equal(await streamedMarkdown.locator('code.lang-md').textContent(), markdownPrefix);
   const markdownSplit = markdownSource.indexOf('## 验收标准');
   event(markdownResponse, 'content_block_delta', { delta: { text: markdownSource.slice(markdownPrefix.length, markdownSplit) } });
   await child().waitForFunction(() => document.querySelector('code.lang-md')?.textContent.includes('console.log(message)'));
-  assert.equal(await streamedMarkdown.getByRole('button', { name: '源码', exact: true }).getAttribute('aria-pressed'), 'true', 'Streaming updates preserve the selected mode');
+  assert.equal(await streamedMarkdown.getByRole('tab', { name: '源码', exact: true }).getAttribute('aria-selected'), 'true', 'Streaming updates preserve the selected mode');
   await post({ type: 'beings:history-scope', scope: 'current', revision: 'fixture' });
   await child().waitForFunction(() => !document.querySelector('.message-scene'));
-  assert.equal(await streamedMarkdown.getByRole('button', { name: '源码', exact: true }).getAttribute('aria-pressed'), 'true', 'Returning to the current scene preserves the active stream and Markdown mode');
-  await streamedMarkdown.getByRole('button', { name: '预览', exact: true }).click();
+  assert.equal(await streamedMarkdown.getByRole('tab', { name: '源码', exact: true }).getAttribute('aria-selected'), 'true', 'Returning to the current scene preserves the active stream and Markdown mode');
+  await streamedMarkdown.getByRole('tab', { name: '预览', exact: true }).click();
   assert.equal(await streamedMarkdown.locator('table').count(), 1);
   event(markdownResponse, 'content_block_delta', { delta: { text: markdownSource.slice(markdownSplit) + '\n````' } });
   append('being', markdownFence('md'));
@@ -592,16 +861,15 @@ try {
   // live row in the narrow timeline.
   await page.setViewportSize({ width: 420, height: 1400 });
   const finalLine = streamedMarkdown.locator('.markdown-preview').getByText('末尾校验：全文结束。', { exact: true });
-  await finalLine.waitFor();
-  assert.equal(await finalLine.count(), 1);
+  await finalLine.waitFor(); // Strict locator verifies a single visible match in the same render.
   await streamedMarkdown.screenshot({ path: 'test-results/chat-markdown-preview-dark-mobile.png' });
-  await streamedMarkdown.getByRole('button', { name: '源码', exact: true }).click();
+  await streamedMarkdown.getByRole('tab', { name: '源码', exact: true }).click();
   assert.equal(await streamedMarkdown.locator('code.lang-md').textContent(), markdownSource, 'Finishing the fence retains all source text');
   await streamedMarkdown.screenshot({ path: 'test-results/chat-markdown-source-dark-mobile.png' });
   await page.setViewportSize({ width: 420, height: 740 });
   await page.reload();
   await streamedMarkdown.locator('.markdown-preview h1').waitFor();
-  await streamedMarkdown.getByRole('button', { name: '源码', exact: true }).click();
+  await streamedMarkdown.getByRole('tab', { name: '源码', exact: true }).click();
   assert.equal(await streamedMarkdown.locator('code.lang-md').textContent(), markdownSource, 'History reload preserves the streamed Markdown');
 
   const lead = '请检查下面的长 JSON ';
@@ -644,23 +912,27 @@ try {
   await post({type:'beings:reasoning-display',show:true});
   await input.fill('activity summary layout');
   await frame.locator('#send-btn').click();
-  const activitySummary = frame.locator('.run-activity[data-outcome="done"] > summary').filter({hasText:'1 次结果未确认'});
-  assert.match(await activitySummary.innerText(), /用时 .+秒\s+1 次工具调用失败\s+1 次结果未确认/);
-  assert.equal(await activitySummary.evaluate(el => {
-    const items = Array.from(el.querySelectorAll('.run-elapsed, .run-failures, :scope > span:not([class])'));
-    const centers = items.map(item => {
-      const rect = item.getBoundingClientRect();
-      return rect.top + rect.height / 2;
-    });
-    return items.length === 3 && Math.max(...centers) - Math.min(...centers) <= 1 &&
-      el.scrollWidth <= el.clientWidth + 1 &&
-      items.every(item => getComputedStyle(item).whiteSpace === 'nowrap' && item.scrollWidth <= item.clientWidth + 1);
-  }), true, 'Elapsed time, failed calls and unconfirmed calls fit on one line');
+  const failedTurn = frame.locator('.message.user').filter({hasText:'activity summary layout'});
+  const failedRun = failedTurn.locator('xpath=following-sibling::div[@class="chat-run"][1]').locator('.run-activity[data-outcome="done"]');
+  const activitySummary = failedRun.locator(':scope > summary');
+  assert.match(await activitySummary.innerText(), /^用时 .+秒$/);
+
+  await activitySummary.click();
+  await failedRun.getByText('调用失败', {exact:true}).waitFor();
+  await failedRun.locator('.run-metrics').getByText('1 次失败', {exact:true}).waitFor();
+  assert.equal(await failedRun.getByText('结果未确认').count(), 0);
+  const toolEntries = failedRun.locator('.run-entry[data-tool]');
+  assert.equal(await toolEntries.count(), 3);
+  assert.equal(await toolEntries.last().locator('small, .run-tool-mark').count(), 0);
+  for (const [theme, amber] of [['light', 'rgb(143, 97, 15)'], ['dark', 'rgb(233, 182, 107)']]) {
+    await post({type:'beings:appearance',theme});
+    await child().waitForFunction(value => document.documentElement.dataset.theme === value, theme);
+    const colors = await failedRun.locator('.run-entry-icon.error, .run-failures').evaluateAll(elements =>
+      elements.map(element => getComputedStyle(element).color));
+    assert.deepEqual(colors, [amber, amber, amber], `Tool call failure uses amber throughout the ${theme} details`);
+  }
 
   await post({type:'beings:reasoning-display',show:false});
-  await activitySummary.waitFor({state:'detached'});
-  const failedRun = frame.locator('.run-activity[data-outcome="done"]').filter({hasText:'1 次工具调用失败'});
-  await failedRun.locator(':scope > summary').click();
   await failedRun.locator('.run-entry-title').getByText('read_file', {exact:true}).waitFor();
   await failedRun.locator('.run-tool-details pre').getByText('fixture permission denied', {exact:true}).waitFor();
   assert.equal(await failedRun.locator('.run-entry').count(), 1);
@@ -674,7 +946,9 @@ try {
     navigator.clipboard.writeText = async text => { window.copiedConversation = text; };
   });
   const selectedMessage = frame.locator('.message.user').filter({hasText:'activity summary layout'});
-  await selectedMessage.locator('.message-bubble-body').hover();
+  // Jumping back to a turn pauses live-tail scrolling before we interact with its menu.
+  await frame.getByRole('button', {name:/^跳转到提问 \d+：activity summary layout$/}).click();
+  await selectedMessage.locator('.message-action-space').hover();
   await selectedMessage.getByRole('button', {name:'更多消息操作', exact:true}).click();
   await frame.getByRole('menuitem', {name:'复制对话流 JSON', exact:true}).press('Enter');
   const exported = await child().evaluate(() => JSON.parse(window.copiedConversation));
@@ -684,6 +958,15 @@ try {
   const trace = exported.timeline.find(item => item.kind === 'run').entries;
   assert(trace.some(entry => entry.type === 'think' && entry.text.includes('检查 React 状态与协议')));
   assert(trace.some(entry => entry.error && entry.toolCallId === 'failed-tool' && entry.resultDetail === 'fixture permission denied'));
+  assert(trace.some(entry => entry.toolCallId === 'pending-tool' && !entry.done && !entry.error));
+
+  await input.fill('保留主对话草稿');
+  const goalDraft = '帮我把需求整理成一个目标，并拆成任务。';
+  await post({ type: 'beings:scene-draft', id: 'work-goal-draft', revision: 'fixture', sceneId: 'desktop-fixture',
+    text: '/work ' + goalDraft, reference: false, append: true, expiresAt: Date.now() + 2500 });
+  await page.waitForFunction(() => window.received.some(item => item.type === 'beings:scene-draft-result' && item.id === 'work-goal-draft' && item.ok));
+  assert.equal(await input.evaluate(el=>el.editor.getMarkdown()), '/work 保留主对话草稿\n\n' + goalDraft);
+  assert(!requests.some(request => request.message.includes(goalDraft)));
 
   // The standalone browser build exposes its own React settings controls.
   await page.goto(origin + '/loom.html');

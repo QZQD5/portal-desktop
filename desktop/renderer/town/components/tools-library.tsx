@@ -1,9 +1,13 @@
+import { EmptyResults } from '../../shared/components/empty-results';
 import { useEffect, useState } from 'react';
 import { TownModel, str } from '../models/town';
 import { CatalogDetail, LocalKitDetail, Pagination } from './catalog';
+import { PLUGIN_CAPABILITIES, officialWorkPluginPath, pluginUpgradeAvailable } from '../../../shared/plugins';
+import type { ToolEntry } from '../models/tool-library';
+import type { PluginsModel } from '../../plugins/model';
 import { PluginCard } from '../../plugins/page';
 import { dshRuntime } from '../../plugins/dsh/runtime';
-import { navigateTabs } from '../../shared/lib/tab-navigation';
+import { SegmentedTabs } from '../../shared/components/segmented-tabs';
 
 export { toolEntries } from '../models/tool-library';
 import { toolPage } from '../models/pagination';
@@ -19,12 +23,13 @@ function PluginLibrary({ town }: { town: TownModel }) {
     return () => { dshRuntime.managerNavigate = undefined; dshRuntime.closeManager(); };
   }, [town]);
   return <div className="plugin-library">
-    <div className="plugin-library-tabs" role="tablist" aria-label="插件类型" onKeyDown={navigateTabs}>
-      {([['town', '官方插件'], ['dsh', '第三方插件']] as const).map(([id, label]) => <button key={id} id={`plugin-type-${id}`} role="tab" aria-selected={kind === id} aria-controls={`plugin-library-${id}`} tabIndex={kind === id ? 0 : -1} onClick={() => { town.pluginKind = id; setKind(id); }}>{label}</button>)}
-    </div>
+    <SegmentedTabs className="plugin-library-tabs" label="插件类型" value={kind}
+      options={([['town', '官方插件'], ['dsh', '第三方插件']] as const)
+        .map(([value, label]) => ({ value, label, id: `plugin-type-${value}`, controls: `plugin-library-${value}` }))}
+      onChange={value => { town.pluginKind = value; setKind(value); }} />
     <div id="plugin-library-dsh" role="tabpanel" aria-labelledby="plugin-type-dsh" hidden={kind !== 'dsh'}>{kind === 'dsh' && <div className="dsh-library-host" ref={dshRuntime.setManagerHost} />}</div>
     <div id="plugin-library-town" role="tabpanel" aria-labelledby="plugin-type-town" hidden={kind !== 'town'}>
-      <div className="town-plugin-toolbar"><p>管理 Town 插件与本地扩展</p><input type="search" aria-label="搜索 Town 插件" placeholder="搜索 Town 插件…" value={town.search} onChange={event => town.setSearch(event.target.value)} /><label className="tools-local-filter"><input type="checkbox" checked={town.localOnly} onChange={event => town.setLocalOnly(event.target.checked)} />仅本机存在</label>{town.plugins?.api && <button className="primary" disabled={town.plugins.busy} onClick={() => void town.plugins!.act(() => town.plugins!.api!.importLocal())}>导入插件目录</button>}{town.plugins && <button className="secondary" onClick={() => town.plugins!.showCommands(true)}>快捷操作</button>}</div>
+      <div className="town-plugin-toolbar"><p>管理 Town 插件与本地扩展</p><input type="search" aria-label="搜索 Town 插件" placeholder="搜索 Town 插件…" value={town.search} onChange={event => town.setSearch(event.target.value)} /><label className="tools-local-filter"><input type="checkbox" checked={town.localOnly} onChange={event => town.setLocalOnly(event.target.checked)} />仅本机存在</label>{town.plugins?.api && <button className="primary" disabled={town.plugins.busy} onClick={() => void town.plugins!.act(async () => { if (await town.plugins!.api!.importLocal()) town.selectTool(); })}>导入插件目录</button>}{town.plugins && <button className="secondary" onClick={() => town.plugins!.showCommands(true)}>快捷操作</button>}</div>
       <ToolCatalog town={town} /><div className="plugin-library-pagination"><Pagination town={town} /></div>
     </div>
   </div>;
@@ -32,10 +37,13 @@ function PluginLibrary({ town }: { town: TownModel }) {
 
 function ToolCatalog({ town }: { town: TownModel }) {
   const { items: visible } = toolPage(town);
-  const filtered = town.search || town.groveStatus || town.localOnly || ['app', 'kit'].includes(town.groveKind);
+  const search = town.search.trim();
+  const plugin = town.groveKind === 'plugin';
+  const stage = !plugin && !town.localOnly && Boolean(town.groveStatus);
+  const filtered = stage || town.localOnly || (!plugin && Boolean(town.groveKind));
   const selected = town.toolSelection;
   const entry = visible.find(item => item.key === selected) || (town.localKit ? visible.find(item => item.kit?.name === town.localKit?.name) : undefined) || visible[0];
-  const remoteId = entry?.remote && !entry.kit && !entry.plugin ? str(entry.remote.id) : undefined;
+  const remoteId = entry?.remote && !entry.kit && !entry.plugin && !entry.official ? str(entry.remote.id) : undefined;
   // List refreshes may restore a cached detail without changing the visible key.
   // Reconcile resource identity too, including requests cancelled by a refresh.
   const needsSelection = selected !== (entry?.key || '') ||
@@ -56,17 +64,27 @@ function ToolCatalog({ town }: { town: TownModel }) {
       <div className="catalog-list">
         {visible.map(item => <button className={`catalog-item${item.key === entry?.key ? ' selected' : ''}`} key={item.key} onClick={() => { if (item.key !== entry?.key) town.selectTool(item); }}>
           <strong className="catalog-title">{item.name}</strong><p>{item.description}</p>
-          <span className="grove-tag-row"><span className="mini-tag">{{ app: 'App', kit: 'Kit', plugin: 'Plugin' }[item.kind]}</span>{item.local && <span className="mini-tag">✓ 本机存在</span>}{item.plugin && <span className="mini-tag">{item.plugin.enabled ? '已启用' : '已停用'}</span>}</span>
+          <span className="grove-tag-row"><span className="mini-tag">{{ app: 'App', kit: 'Kit', plugin: 'Plugin' }[item.kind]}</span>{item.local && <span className="mini-tag">✓ 本机存在</span>}{item.plugin && <span className="mini-tag">{item.plugin.enabled ? '已启用' : '已停用'}</span>}{item.official && item.plugin && pluginUpgradeAvailable(item.official.version, item.plugin.manifest.version) && <span className="mini-tag">可更新</span>}</span>
         </button>)}
         {!visible.length && (town.loading && !town.localOnly
           ? <p className="empty-inline" role="status">正在读取 Grove…</p>
-          : <div className="feed-empty">
-            <strong>{filtered ? '没有符合筛选条件的工具。' : '工具库暂无内容'}</strong>
-            <p>{filtered ? '试试其他关键词或筛选条件。' : '刷新后再查看 Grove 工具。'}</p>
-          </div>)}
+          : !town.error || town.localOnly ? <EmptyResults
+            title={search || filtered ? (plugin ? '没有匹配的插件' : '没有匹配的工具') : plugin ? '暂无官方插件' : '工具库暂无内容'}
+            description={search || filtered ? '试试其他关键词或筛选条件。' : '有可用内容时，会显示在这里。'}
+            icon={search || filtered ? undefined : 'rail-kits'}
+            action={search || filtered ? {
+              label: filtered ? (search ? '清除搜索与筛选' : '清除筛选') : '清除搜索',
+              onClick: () => {
+                if (!plugin) { town.groveKind = ''; town.groveStatus = ''; }
+                town.setSearch('');
+                if (town.localOnly) town.setLocalOnly(false);
+                else if (stage) void town.load();
+              },
+            } : undefined}
+          /> : null)}
       </div>
       <div className="catalog-detail">
-        {entry?.plugin && town.plugins ? <PluginCard model={town.plugins} plugin={entry.plugin} /> : entry?.kit ? <LocalKitDetail town={town} kit={entry.kit} /> : entry?.remote ? <CatalogDetail key={remoteId} town={town} expectedId={remoteId} /> : entry?.app ? <><h2>{entry.name}</h2><p>{entry.description}</p><code className="local-path">{entry.app.path}</code></> : <p className="detail-placeholder">选择工具，查看详情与可用操作。</p>}
+        {entry?.official && town.plugins ? <OfficialPluginDetail entry={entry} plugins={town.plugins} /> : entry?.plugin && town.plugins ? <PluginCard model={town.plugins} plugin={entry.plugin} /> : entry?.kit ? <LocalKitDetail town={town} kit={entry.kit} /> : entry?.remote ? <CatalogDetail key={remoteId} town={town} expectedId={remoteId} /> : entry?.app ? <><h2>{entry.name}</h2><p>{entry.description}</p><code className="local-path">{entry.app.path}</code></> : <p className="detail-placeholder">选择工具，查看详情与可用操作。</p>}
         {entry?.kind === 'app' && town.api.associateApp && <div className="kit-actions">
           <button className="secondary" onClick={() => void town.run(async () => { await town.api.associateApp!({ id: entry.app?.id || str(entry.remote?.id), name: entry.name }); await town.refreshLocalApps(); })}>{entry.app ? '重新关联本机 App' : '关联本机 App'}</button>
           {entry.app && <button className="secondary" onClick={() => void town.run(async () => { await town.api.unlinkApp!(entry.app!.id); await town.refreshLocalApps(); })}>取消本机关联</button>}
@@ -75,4 +93,22 @@ function ToolCatalog({ town }: { town: TownModel }) {
       </div>
     </div>
   </>;
+}
+
+function OfficialPluginDetail({ entry, plugins }: { entry: ToolEntry; plugins: PluginsModel }) {
+  const release = entry.official!;
+  const current = entry.plugin;
+  const update = !current || pluginUpgradeAvailable(release.version, current.manifest.version);
+  const action = plugins.api && update && <button className="primary" disabled={plugins.busy} onClick={() => void plugins.act(async () => {
+    const response = await fetch(`beings://desktop${officialWorkPluginPath}`, { method: 'POST' });
+    if (!response.ok) throw new Error((await response.json()).error || `插件安装请求失败（${response.status}）`);
+  })}>{current ? `更新至 v${release.version}` : '安装 Plugin'}</button>;
+  if (current) return <PluginCard model={plugins} plugin={current} update={action} />;
+  return <article className="plugin-card">
+    <h3>{release.name} <span className="mini-tag">Plugin</span></h3>
+    <p>{release.description}</p>
+    <p className="card-meta">{release.author} · v{release.version} · 客户端内置</p>
+    <details className="plugin-permissions"><summary>插件权限</summary><p className="field-help">{release.capabilities.map(capability => PLUGIN_CAPABILITIES[capability]).join('；')}</p></details>
+    <div className="plugin-actions">{action}</div>
+  </article>;
 }

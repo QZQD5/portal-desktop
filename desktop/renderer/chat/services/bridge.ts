@@ -1,19 +1,32 @@
+import { receiveShortcutBindings } from '../../shared/shortcuts';
 import type { ChatRuntime, ChatState, ChatPanel } from "../models/chat";
 import type { HistoryScope } from "../models/scenes";
-import type { ChatEditCommand, ChatScene, PreparedChatScene } from "../../../shared/types";
+import type { ChatEditCommand, ChatScene, PreparedChatScene, FloatingComposerPlacement } from "../../../shared/types";
 import { validChatHistoryLimit } from '../../../shared/chat-history';
+import { connectorContextChanged } from '../../../shared/connector-resources';
+import type { HistoryMessage } from './history-cache';
 import { createHistory } from './gateway-history';
 import { localActivityHistory } from './activity-history';
+import { SceneHistoryStatuses } from './scene-history-status';
 import { applyPluginAppearance } from '../../shared/plugin-appearance';
 import { isVoiceState } from '../../../shared/voice';
 import { CLIPBOARD_TEXT_MAX_LENGTH } from '../../../shared/clipboard';
+import { normalizeDesktopTheme } from '../../../shared/desktop-theme';
+import { applyDesktopTheme } from '../../shared/desktop-theme';
+import { workDraftReference } from '../../shared/lib/navigation';
+import { beingThemeDraftPrompt } from '../../../shared/being-theme';
+import { appendComposerDraft } from '../models/composer-commands';
+import type { ChatConnectorBatchItem, ChatConnectorBatchResult, ChatConnectorIconEntry, ChatConnectorAction, ChatConnectorCardState, ChatConnectorOperation } from '../../../shared/chat-connectors';
 
 /** Source-checked desktop transport. It never reads or mutates rendered UI. */
 export function createChatBridge(state: ChatState) {
   const revision = new URLSearchParams(location.search).get("revision");
   const embedded = parent !== window;
   const historyEndpoint = new URLSearchParams(location.search).get('history_scope') || location.origin;
+  const historyScope = new URLSearchParams(location.search).get('chat_cache_scope') || historyEndpoint;
   let activityCache: ReturnType<typeof createHistory> | undefined;
+  let sceneStatusScan: AbortController | undefined;
+  let sceneHistoryStatuses: SceneHistoryStatuses | undefined;
   // The isolated frame can have either the packaged shell or the Vite shell as its parent.
   // Only bounded, non-secret UI observations cross this channel.
   const targetOrigin = location.protocol === "beings:" ? "*" : location.origin;
@@ -27,6 +40,68 @@ export function createChatBridge(state: ChatState) {
   const waiting = new Map<string, (prepared?: PreparedChatScene | null) => void>();
   const edits = new Map<string, (ok: boolean) => void>();
   const subagentEnables = new Map<string, (ok: boolean) => void>();
+  const connectorRequests = new Map<string, (reply?: { card?: ChatConnectorCardState | null; batch?: ChatConnectorBatchResult }) => void>();
+  const connectorEvents = new EventTarget();
+  let iconCatalog: Promise<ChatConnectorIconEntry[]> | undefined;
+  let finishIconCatalog: ((icons: ChatConnectorIconEntry[]) => void) | undefined;
+  function connectorIcons() {
+    if (!embedded || location.protocol !== 'beings:' || disposed) return Promise.resolve([]);
+    return iconCatalog ??= new Promise<ChatConnectorIconEntry[]>(resolve => {
+      const timer = setTimeout(() => finishIconCatalog?.([]), 30_000);
+      finishIconCatalog = icons => {
+        clearTimeout(timer);
+        finishIconCatalog = undefined;
+        resolve(icons);
+      };
+      send({ type: 'beings:chat-connector-icons' });
+    });
+  }
+  const subscribeConnectorCards = (listener: () => void) => {
+    connectorEvents.addEventListener('refresh', listener);
+    return () => connectorEvents.removeEventListener('refresh', listener);
+  };
+  function requestConnector(request: Record<string, unknown>) {
+    if (!embedded || location.protocol !== 'beings:' || disposed) return Promise.resolve(undefined);
+    const id = crypto.randomUUID();
+    return new Promise<{ card?: ChatConnectorCardState | null; batch?: ChatConnectorBatchResult } | undefined>(resolve => {
+      const finish = (reply?: { card?: ChatConnectorCardState | null; batch?: ChatConnectorBatchResult }) => {
+        clearTimeout(timer);
+        connectorRequests.delete(id);
+        resolve(reply);
+      };
+      const timer = setTimeout(finish, 90_000);
+      connectorRequests.set(id, finish);
+      send({ ...request, type: 'beings:chat-connector', id, sceneId: state.currentScene.sceneId ?? '' });
+    });
+  }
+  async function connectorCard(action: ChatConnectorAction, operation: ChatConnectorOperation) {
+    if (!embedded || location.protocol !== 'beings:' || disposed) return null;
+    return (await requestConnector({ action, operation }))?.card;
+  }
+  async function enableConnectorBatch(items: ChatConnectorBatchItem[]) {
+    return (await requestConnector({ operation: 'enable-batch', items }))?.batch;
+  }
+  const questionReplies = new Map<string, (error?: string) => void>();
+  function answerQuestion(itemId: string, questionId: string, action: string, answer?: string) {
+    return new Promise<void>((resolve, reject) => {
+      const id = crypto.randomUUID();
+      const finish = (error?: string) => { clearTimeout(timer); questionReplies.delete(id); if (error) reject(new Error(error)); else resolve(); };
+      const timer = setTimeout(() => finish('未收到保存回执，请重新查看问题。'), 10000);
+      questionReplies.set(id, finish);
+      send({ type: 'beings:work-question', id, itemId, questionId, sceneId: state.currentScene.sceneId, action, answer });
+    });
+  }
+  let workTitles: Promise<Record<string, string>> | undefined;
+  let finishWorkTitles: ((titles: Record<string, string>) => void) | undefined;
+  function loadWorkTitles(refresh = false) {
+    if (!embedded || location.protocol !== 'beings:' || disposed) return Promise.resolve({});
+    if (refresh && !finishWorkTitles) workTitles = undefined;
+    return workTitles ??= new Promise(resolve => {
+      const timer = setTimeout(() => { finishWorkTitles?.({}); workTitles = undefined; }, 3000);
+      finishWorkTitles = titles => { clearTimeout(timer); finishWorkTitles = undefined; resolve(titles); };
+      send({ type: 'beings:work-titles-request' });
+    });
+  }
   function edit(command: ChatEditCommand): Promise<boolean> {
     if (!embedded || location.protocol !== "beings:") return Promise.resolve(document.execCommand(command));
     if (disposed) return Promise.resolve(false);
@@ -89,7 +164,7 @@ export function createChatBridge(state: ChatState) {
       };
       const timer = setTimeout(() => finish(context ? null : undefined), context ? 8000 : 250);
       waiting.set(id, finish);
-      send({ type: "beings:scene-capture", id, hasSceneDraft, ...context });
+      send({ type: "beings:scene-capture", id, hasSceneDraft, ...context, ...(context && { text }) });
     });
     if (prepared === null) throw new Error("未能确认当前场景，请重试。");
     return {
@@ -104,6 +179,8 @@ export function createChatBridge(state: ChatState) {
   function start(
     runtime: ChatRuntime,
     ui: {
+      floatingComposer?(name: string | null): void;
+      floatingComposerPlacement?(placement: FloatingComposerPlacement): void;
       panel(value: ChatPanel, returnToSettings?: boolean): void;
       theme(value: "light" | "dark"): void;
       reading(value: number): void;
@@ -115,7 +192,9 @@ export function createChatBridge(state: ChatState) {
       focus(): void;
       scope(value: HistoryScope): void;
     },
+    historyReady?: () => Promise<void>,
   ) {
+    let selectingScene: Promise<void> | undefined;
     const refreshSbs = async () => {
       const request = ++sbsRequest;
       let enabled: boolean | undefined;
@@ -156,14 +235,58 @@ export function createChatBridge(state: ChatState) {
         return;
       }
       switch (data.type) {
+        case 'beings:chat-connector-icons':
+          if (data.revision === revision) finishIconCatalog?.(data.icons);
+          return;
+        case 'beings:chat-connector-result':
+          if (data.revision === revision && typeof data.id === 'string') connectorRequests.get(data.id)?.(data.failed ? undefined : data);
+          return;
+        case 'beings:chat-connector-refresh':
+          if (data.revision === revision) connectorEvents.dispatchEvent(new Event('refresh'));
+          return;
+        case 'beings:floating-composer-open':
+          if (data.revision === revision && typeof data.name === 'string' && /^portal-composer-[a-f0-9-]{36}$/.test(data.name)) ui.floatingComposer?.(data.name);
+          return;
+        case 'beings:floating-composer-placement':
+          if (data.revision === revision && data.placement) ui.floatingComposerPlacement?.(data.placement);
+          return;
+        case 'beings:floating-composer-close':
+          ui.floatingComposer?.(null);
+          return;
+        case 'beings:define-theme':
+          if (data.revision !== revision) return;
+          if (!state.draft.split('\n').some(line => line.startsWith(beingThemeDraftPrompt))) {
+            state.draft += (state.draft ? '\n\n' : '') + beingThemeDraftPrompt;
+            state.changed();
+          }
+          requestAnimationFrame(() => ui.focus());
+          return;
+        case 'beings:focus-chat-composer':
+          if (data.revision === revision && document.activeElement === document.body) ui.focus();
+          return;
+        case connectorContextChanged:
+          if (data.revision === revision) window.dispatchEvent(new Event(connectorContextChanged));
+          return;
         case 'beings:local-history-request':
           if (data.revision !== revision || data.endpoint !== historyEndpoint || typeof data.id !== 'string' || data.id.length > 64) return;
-          activityCache ||= createHistory(historyEndpoint);
+          activityCache ||= createHistory(historyEndpoint, historyScope);
           void localActivityHistory(activityCache, state).then(
             rows => { if (!disposed) send({ type: 'beings:local-history-result', id: data.id, endpoint: historyEndpoint, rows, ok: true }); },
             () => { if (!disposed) send({ type: 'beings:local-history-result', id: data.id, endpoint: historyEndpoint, ok: false }); },
           );
           return;
+        case 'beings:scene-history-status-request': {
+          if (data.revision !== revision || sceneStatusScan || !Array.isArray(data.sceneIds) || !data.sceneIds.length ||
+              data.sceneIds.length > 500 || !data.sceneIds.every((id: unknown) => typeof id === 'string' && id.length > 0 && id.length <= 256)) return;
+          const { signal } = sceneStatusScan = new AbortController();
+          const cache = activityCache ||= createHistory(historyEndpoint, historyScope);
+          const statuses = sceneHistoryStatuses = new SceneHistoryStatuses(new Set<string>(data.sceneIds), activity => {
+            if (!signal.aborted) send({ type: 'beings:scene-history-status', activity });
+          });
+          void Promise.all([selectingScene, historyReady?.()]).then(() =>
+            statuses.recover(cache, (path, init) => runtime.request(path, init), signal)).catch(() => {});
+          return;
+        }
         case 'beings:history-limit':
           if (data.revision !== revision || !validChatHistoryLimit(data.limit)) return;
           state.historyLimit = data.limit;
@@ -180,7 +303,8 @@ export function createChatBridge(state: ChatState) {
           if (data.revision !== revision || data.endpoint !== new URLSearchParams(location.search).get('history_scope') || !Array.isArray(data.tasks) || data.tasks.length > 200) return;
           if (!data.tasks.every((t: any) => t && typeof t.id === 'string' && typeof t.sceneId === 'string' && Number.isFinite(t.createdAt) &&
             (!('brief' in t) || typeof t.brief === 'string') && (!('turns' in t) || Number.isSafeInteger(t.turns)) &&
-            ['queued','running','done','failed','cancelled','interrupted','budget_exhausted','timeout'].includes(t.status))) return;
+            (!('session' in t) || typeof t.session === 'string') &&
+            ['queued','running','done','failed','cancelled','interrupted','budget_exhausted','timeout','unknown'].includes(t.status))) return;
           if (typeof data.subagentConfigured === 'boolean') state.subagentConfigured = data.subagentConfigured;
           if (typeof data.subagentEnabled === 'boolean') state.subagentEnabled = data.subagentEnabled;
           runtime.updateSceneTasks(data.tasks, data.subagentReady === true);
@@ -214,9 +338,10 @@ export function createChatBridge(state: ChatState) {
           draftPrefix = "";
           const request = ++selectionRequest;
           const current = () => !disposed && request === selectionRequest && state.currentScene.sceneId === sceneId;
-          void runtime.selectScene({ sceneId, sceneLabel: data.scene.scene_meta.scene_label, strict: true }).then(async () => {
+          selectingScene = runtime.selectScene({ sceneId, sceneLabel: data.scene.scene_meta.scene_label, strict: true },
+            data.scope === "all" ? "all" : "current");
+          void selectingScene.then(async () => {
             if (!current()) return;
-            ui.scope(data.scope === "all" ? "all" : "current");
             send({ type: "beings:history-scope-state", scope: state.historyScope });
             send({ type: 'beings:session-selected', sceneId: state.currentScene.sceneId });
             send({ type: 'beings:scene-sbs-state', sceneId: state.currentScene.sceneId, show: state.showSbsMessages });
@@ -262,8 +387,18 @@ export function createChatBridge(state: ChatState) {
           if (data.theme === 'light' || data.theme === 'dark') ui.theme(data.theme);
           return;
         }
+        case "beings:shortcut-bindings":
+          receiveShortcutBindings(data.bindings);
+          return;
         case "beings:appearance":
           if (data.toastHost === true) { state.toastHosted = true; state.changed(); }
+          if ('palette' in data) {
+            const palette = normalizeDesktopTheme(data.palette);
+            applyDesktopTheme(palette);
+            state.desktopThemeContext = palette && (data.theme === 'light' || data.theme === 'dark')
+              ? { variant: data.theme, surface: palette.surface, foreground: palette.foreground ?? palette.ink, accent: palette.accent }
+              : undefined;
+          }
           if (data.theme === "light" || data.theme === "dark")
             ui.theme(data.theme);
           return;
@@ -302,6 +437,26 @@ export function createChatBridge(state: ChatState) {
           requestAnimationFrame(() => ui.focus());
           return;
         }
+        case 'beings:work-question-result':
+          if (data.revision === revision) questionReplies.get(data.id)?.(data.error);
+          return;
+        case 'beings:work-splits':
+          if (data.revision !== revision || typeof data.sceneId !== 'string' || (data.progress !== null && (!Array.isArray(data.progress?.records) || !Array.isArray(data.progress?.targets)))) return;
+          state.workSplits = { sceneId: data.sceneId,
+            progress: data.progress || (state.workSplits?.sceneId === data.sceneId ? state.workSplits?.progress ?? null : null),
+            unavailable: data.progress === null };
+          state.changed();
+          return;
+        case 'beings:work-provider':
+          if (data.revision === revision && typeof data.active === 'boolean') state.workPluginActive = data.active;
+          return;
+        case 'beings:work-view': {
+          if (data.revision !== revision || typeof data.href !== 'string') return;
+          const ref = workDraftReference(data.href);
+          state.visibleWorkCommand = ref?.kind === 'project' ? `@work project ${ref.id}`
+            : ref?.kind === 'read' ? `@work ${ref.id.startsWith('goal_') ? 'goal ' : ''}${ref.id}` : '';
+          return;
+        }
         case "beings:scene-draft": {
           if (
             typeof data.id !== "string" ||
@@ -311,16 +466,28 @@ export function createChatBridge(state: ChatState) {
             Date.now() > data.expiresAt
           )
             return;
-          const ok = !state.draft.trim() && !state.files.length && (data.sceneId === undefined || data.sceneId === state.currentScene.sceneId);
-          if (ok) {
-            state.draft = data.text;
-            draftPrefix = data.text.split("以下是引用内容：")[0];
-            state.changed();
-            ui.focus();
-          }
-          send({ type: "beings:scene-draft-result", id: data.id, ok });
+          const insert = () => {
+            if (disposed || Date.now() > data.expiresAt) return;
+            const append = data.reference === false && data.append === true;
+            const previous = append ? state.draft.trimEnd() : '';
+            const ok = (append || (!state.draft.trim() && !state.files.length)) && (data.sceneId === undefined || data.sceneId === state.currentScene.sceneId);
+            if (ok) {
+              state.draft = appendComposerDraft(previous, data.text);
+              if (!previous) draftPrefix = data.reference === false ? "" : data.text.split("以下是引用内容：")[0];
+              state.changed();
+              if (data.reference === false) requestAnimationFrame(() => ui.focus());
+              else ui.focus();
+            }
+            send({ type: "beings:scene-draft-result", id: data.id, ok, ...(ok && previous && { appended: true }) });
+          };
+          if (data.reference === false && data.sceneId !== state.currentScene.sceneId && selectingScene)
+            void selectingScene.then(insert, () => send({ type: "beings:scene-draft-result", id: data.id, ok: false }));
+          else insert();
           return;
         }
+        case 'beings:work-titles-result':
+          if (data.revision === revision && data.titles && typeof data.titles === 'object') finishWorkTitles?.(data.titles);
+          return;
         case "beings:town-reply": {
           if (
             typeof data.id !== "string" ||
@@ -365,14 +532,23 @@ export function createChatBridge(state: ChatState) {
   }
   return {
     send,
+    observeHistory: (rows: HistoryMessage[]) => sceneHistoryStatuses?.observe(rows),
     edit,
     copyText,
+    loadWorkTitles,
+    answerQuestion,
     enableSubagent,
+    connectorCard,
+    enableConnectorBatch,
+    connectorIcons,
+    subscribeConnectorCards,
     onSbs,
     beforeSend,
     start,
     dispose() {
       disposed = true;
+      finishWorkTitles?.({});
+      sceneStatusScan?.abort();
       activityCache?.close();
       unsubscribeActivity();
       removeListener();
@@ -380,8 +556,11 @@ export function createChatBridge(state: ChatState) {
       waiting.clear();
       edits.forEach(finish => finish(false));
       edits.clear();
+      questionReplies.forEach(finish => finish('对话已关闭。'));
       subagentEnables.forEach(finish => finish(false));
       subagentEnables.clear();
+      finishIconCatalog?.([]);
+      connectorRequests.forEach(finish => finish());
     },
   };
 }

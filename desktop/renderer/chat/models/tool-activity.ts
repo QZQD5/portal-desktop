@@ -1,3 +1,5 @@
+import { connectorImport, isConnectorImportId } from '../../../shared/connector-resources';
+import { CHAT_HOME_PLACE, DEV_TOOL_CONFIRMATION_MS, chatConnectorAction, connectorToolResults } from '../../../shared/chat-connectors';
 import type { ActivityEntry } from './chat';
 import { localFileReference } from '../../../shared/local-file';
 
@@ -8,6 +10,50 @@ const finite = (value: unknown): number | undefined => typeof value === 'number'
 const nonnegative = (value: unknown) => { const n = finite(value); return n !== undefined && n >= 0 ? n : undefined; };
 const callId = (data: Payload) => [data.tool_call_id, data.tool_use_id, data.call_id, data.toolCallId, data.id]
   .find((id): id is string => typeof id === 'string' && id.length > 0);
+const homeActSuccess = /^\[being-home(?:-dev)?\] \[act ✓ 1step completed\]\s+/;
+const homeResult = /^\[(being-home(?:-dev)?)\]\s+(?:\[act [^\]\r\n]+\]\s+)?(?:act \d+步:\s*[\w.]+\s*→\s*)?(?=\{)/;
+
+const actSuccessPlace = (text: string) => /^\[(being-home(?:-dev)?)\] \[act ✓ [1-9]\d*\s*step completed\](?:\s|$)/.exec(text)?.[1];
+
+function devFeishuLookups(commands: string[], started: number) {
+  const candidates = new Map<string, Extract<ReturnType<typeof chatConnectorAction>, { kind: 'dev_feishu_tool_lookup' }>>();
+  const ambiguous = new Set<string>();
+  for (const line of commands) {
+    const [name] = line.split(/\s/, 1);
+    const targetKey = name === 'kit_prepare_tool_enablement' ? 'export'
+      : name === 'kit_list_installed' ? 'tool' : name === 'kit_search_tools' ? 'query' : undefined;
+    if (!targetKey) continue;
+    const params = new Map<string, string>();
+    const argumentsText = line.slice(name.length).trim();
+    let end = 0;
+    for (const match of argumentsText.matchAll(/(?:^|\s+)([a-z_]+)=(?:"([\w.:-]+)"|'([\w.:-]+)'|([\w.:-]+))(?=\s|$)/g)) {
+      if (match.index !== end || params.has(match[1])) break;
+      params.set(match[1], match[2] ?? match[3] ?? match[4]);
+      end += match[0].length;
+    }
+    if (end !== argumentsText.length || (params.has('place') && params.get('place') !== CHAT_HOME_PLACE) ||
+        (name === 'kit_search_tools' && params.get('effect') !== 'write') ||
+        (name === 'kit_prepare_tool_enablement' && !(params.get('component_id') && params.get('connection_id')))) continue;
+    const action = chatConnectorAction({
+      kind: 'dev_feishu_tool_lookup', installation_id: params.get('installation_id'),
+      export: params.get(targetKey)?.replace(/^feishu\./, ''),
+      component_id: params.get('component_id'), connection_id: params.get('connection_id'),
+      request_id: crypto.randomUUID(), expires_at: new Date(started + DEV_TOOL_CONFIRMATION_MS).toISOString(),
+    });
+    if (action?.kind !== 'dev_feishu_tool_lookup') continue;
+    const key = action.installation_id + '/' + action.export;
+    const previous = candidates.get(key);
+    if (previous?.component_id && action.component_id &&
+        (previous.component_id !== action.component_id || previous.connection_id !== action.connection_id)) ambiguous.add(key);
+    if (!previous || action.component_id) candidates.set(key, action);
+  }
+  return [...candidates].filter(([key]) => !ambiguous.has(key)).map(([, action]) => action);
+}
+
+function jsonObject(text: string): Payload {
+  if (!text.trimStart().startsWith('{')) return {};
+  try { return object(JSON.parse(text)); } catch { return {}; }
+}
 
 function bounded(text: string): string {
   if (text.length <= DETAIL_LIMIT) return text;
@@ -42,11 +88,26 @@ export function completeToolActivity(entries: ActivityEntry[], data: Payload): A
   if (id && entry.toolCallId && entry.toolCallId !== id) return;
   if (id) entry.toolCallId = id;
   const result = object(data.result);
-  const detail = contentText(data.content) || contentText(result.content) ||
+  const displaySummary = contentText(data.summary) || contentText(result.summary);
+  const fullDetail = contentText(data.content) || contentText(result.content) ||
     (typeof data.result === 'string' ? data.result : '') ||
-    [data.stdout ?? result.stdout, data.stderr ?? result.stderr].filter(value => typeof value === 'string' && value).join('\n') ||
-    contentText(data.summary);
+    [data.stdout ?? result.stdout, data.stderr ?? result.stderr].filter(value => typeof value === 'string' && value).join('\n');
+  let detail = fullDetail || displaySummary;
   const metadata = { ...result, ...data };
+  const structured = object(data.structuredContent || result.structuredContent);
+  const name = entry.name?.split('.').at(-1);
+  const actInput = name === 'act' ? jsonObject(entry.inputDetail || '').body : undefined;
+  const actCommand = typeof actInput === 'string' ? actInput.trim() : '';
+  const statusCommand = actCommand.match(/^connector_workspace_import_status\s+import_id="([a-zA-Z0-9_-]+)"$/);
+  const statusCall = name === 'connector_workspace_import_status' || statusCommand !== null;
+  const homeAct = !!actCommand && homeActSuccess.test(detail);
+  const raw = detail.replace(homeResult, '');
+  const output = jsonObject(raw);
+  const workspaceError = metadata.workspace_error ?? structured.workspace_error ?? output.workspace_error;
+  const workspaceCode = typeof workspaceError === 'string' ? workspaceError : object(workspaceError).error_code || object(workspaceError).code;
+  if (workspaceError) entry.workspaceError = typeof workspaceCode === 'string' && /^[a-zA-Z0-9_.-]{1,160}$/.test(workspaceCode) ? workspaceCode : '转存登记未完成，请查看工具返回详情';
+  const downloadReference = name === 'workspace_file_download_reference' || /^workspace_file_download_reference(?:\s|$)/.test(actCommand);
+  if (downloadReference) detail = '短期下载引用不显示在工具记录中。';
   entry.done = true;
   entry.exitCode = finite(metadata.exit_code);
   // Explicit flags win; stderr alone is not failure (e.g. PowerShell progress).
@@ -55,7 +116,65 @@ export function completeToolActivity(entries: ActivityEntry[], data: Payload): A
   entry.resultDetail = bounded(detail);
   entry.nextAction = entry.error ? typeof metadata.next_action === 'string' ? bounded(metadata.next_action)
     : '查看错误详情，修正命令、输入文件或授权问题后再试。' : undefined;
-  const summary = (contentText(data.summary) || detail).trim().replace(/\s+/g, ' ');
+  const errorCode = metadata.error_code || object(metadata.error).code || structured.error_code || object(structured.error).code || output.error_code || object(output.error).code;
+  if (errorCode === 'weixin_cursor_reset_required') {
+    entry.error = true; entry.nextAction = '微信连接已更新。请重新发现工具，清除旧游标，首次不带 cursor 读取，再原样使用新的 nextCursor。不要自动重发消息。';
+  }
+  if ([errorCode, metadata.error, structured.error, output.error].includes('weixin_auto_receive_enabled')) {
+    entry.error = true; entry.nextAction = '消息由自动收发服务管理。请停止手动读取，避免争用消息游标。';
+  }
+  if (errorCode === 'connection_reauth_required') {
+    entry.error = true; entry.nextAction = '微信授权已失效，请到应用设置重新连接所选账户，再刷新工具。不要自动重发消息。';
+  }
+  const commands = actCommand.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const connectorNames = name === 'act' ? commands.map(line => line.split(/\s/, 1)[0]) : name ? [name] : [];
+  if (errorCode === 'feishu_app_scope_required' || [metadata.error, structured.error, output.error].includes('feishu_app_scope_required')) {
+    entry.error = true;
+    entry.nextAction = '请应用负责人在飞书开放平台开通并发布所需权限。';
+  } else if (connectorNames.length) {
+    // Heart's structured events carry complete receipts independently of the display summary.
+    const receipts = Array.isArray(data.structured) ? data.structured : undefined;
+    const resultPlace = /^\[(being-home(?:-dev)?)\]/.exec(fullDetail)?.[1];
+    const sources = fullDetail && (name !== 'act' || resultPlace === CHAT_HOME_PLACE)
+      ? [fullDetail.replace(homeResult, '')] : [];
+    const origins = [resultPlace, structured.place];
+    const foreignPlace = origins.some(origin => typeof origin === 'string' && origin !== CHAT_HOME_PLACE);
+    const successfulAct = actSuccessPlace(fullDetail) === CHAT_HOME_PLACE;
+    const boundResult = name !== 'act' || receipts !== undefined || sources.length > 0 || structured.place === CHAT_HOME_PLACE;
+    if (!foreignPlace && boundResult) {
+      const payloads = [structured, ...sources.map(jsonObject), result, data];
+      const failed = !!entry.error || name === 'act' && receipts === undefined && !successfulAct && structured.place !== CHAT_HOME_PLACE;
+      const actions = receipts === undefined
+        ? connectorToolResults(connectorNames, payloads, sources, failed)
+        : connectorToolResults(connectorNames, receipts, [], failed);
+      const resultHasError = payloads.some(payload =>
+        payload.error_code || payload.error || payload.is_error === true || payload.isError === true || payload.ok === false || payload.success === false);
+      if (!failed && !errorCode && !resultHasError && name === 'act' && successfulAct && CHAT_HOME_PLACE === 'being-home-dev') {
+        const candidates = devFeishuLookups(commands, Math.min(entry.ts ?? Date.now(), Date.now()));
+        const receiptCount = actions.filter(action => action.kind === 'connector_tool_enablement_ref' ||
+          action.kind === 'connector_tool_enablement').length;
+        if (receiptCount < candidates.length && !actions.some(action => action.kind === 'reauthorize')) actions.push(...candidates);
+      }
+      entry.connectorAction = actions[0];
+      if (actions.length > 1) entry.connectorActions = actions;
+    }
+    if (entry.connectorAction?.kind === 'reauthorize' || entry.connectorActions?.some(action => action.kind === 'reauthorize')) {
+      entry.error = true;
+      entry.nextAction = '当前飞书账号缺少用户授权。请重新授权后回到聊天，核对原操作结果后再试。';
+    }
+  }
+  if (!entry.error) {
+    const workspaceFile = connectorImport(metadata.workspace_file ?? structured.workspace_file ?? output.workspace_file);
+    if (statusCall) {
+      const status = workspaceFile ?? connectorImport(structured) ?? connectorImport(metadata) ?? connectorImport(output);
+      const requestedId = statusCommand?.[1] ?? jsonObject(entry.inputDetail || '').import_id;
+      if (status && status.import_id === requestedId) entry.workspaceFile = status;
+      // Older Heart streams send only a truncated act summary. The successful
+      // status call still identifies its task. Home confirms ownership and state.
+      else if (!status && homeAct && isConnectorImportId(requestedId)) entry.workspaceFile = { import_id: requestedId };
+    } else entry.workspaceFile = workspaceFile;
+  }
+  const summary = (downloadReference ? detail : displaySummary || detail).trim().replace(/\s+/g, ' ');
   entry.result = summary.length > 120 ? summary.slice(0, 119) + '…' : summary || (entry.error ? '工具执行失败，服务端未返回详情' : '');
   entry.durationMs = nonnegative(metadata.duration_ms);
   entry.totalOutputBytes = nonnegative(metadata.total_output_bytes);

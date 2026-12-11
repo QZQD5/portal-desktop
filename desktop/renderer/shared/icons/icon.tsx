@@ -2,6 +2,7 @@ import type { ComponentProps } from 'react';
 
 const glyphs = {
   // Official Lucide geometry used by Being Home, https://lucide.dev/license.
+  'lucide-paperclip': { viewBox: '0 0 24 24', content: <path d="m21.4 11.6-8.9 8.9a6 6 0 0 1-8.5-8.5l9.6-9.6a4 4 0 0 1 5.7 5.7l-9.6 9.6a2 2 0 0 1-2.8-2.8l8.9-8.9" /> },
   'lucide-message-circle': { viewBox: '0 0 24 24', content: <path d="M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719" /> },
   'lucide-sun': { viewBox: '0 0 24 24', content: (<>
     <circle cx="12" cy="12" r="4" />
@@ -15,6 +16,7 @@ const glyphs = {
     <rect width="7" height="7" x="14" y="14" rx="1" />
     <rect width="7" height="7" x="3" y="14" rx="1" />
   </>) },
+  'lucide-kanban': { viewBox: '0 0 24 24', content: <><path d="M5 3v14" /><path d="M12 3v8" /><path d="M19 3v18" /></> },
   'lucide-list': { viewBox: '0 0 24 24', content: (<>
     <path d="M3 5h.01" />
     <path d="M3 12h.01" />
@@ -113,6 +115,7 @@ const glyphs = {
   'chat-download': { viewBox: '0 0 24 24', content: <><path d="M12 15V3" /><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><path d="m7 10 5 5 5-5" /></> },
   'chat-external-link': { viewBox: '0 0 24 24', content: <><path d="M15 3h6v6" /><path d="M10 14 21 3" /><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></> },
   'chat-clock': { viewBox: '0 0 24 24', content: <><circle cx="12" cy="12" r="10" /><path d="M12 6v6l4 2" /></> },
+  'lucide-message-circle-question-mark': { viewBox: '0 0 24 24', content: <><path d="M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719" /><path d="M9 9.5a3 2.5 0 016 0c0 2-2 2-3 3.5" /><path d="M12 17h.01" /></> },
   'chat-info': { viewBox: '0 0 24 24', content: <><circle cx="12" cy="12" r="10" /><path d="M12 16v-4M12 8h.01" /></> },
   'chat-wrench': { viewBox: '0 0 24 24', content: <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.106-3.105c.32-.322.863-.22.983.218a6 6 0 0 1-8.259 7.057l-7.91 7.91a1 1 0 0 1-2.999-3l7.91-7.91a6 6 0 0 1 7.057-8.259c.438.12.54.662.219.984z" /> },
   'trash': { viewBox: '0 0 24 24', content: (<><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7" /></>) },
@@ -121,6 +124,10 @@ const glyphs = {
   'edit': { viewBox: '0 0 24 24', content: (<><path d="m15 4 5 5M4 20l5-1L20 8a2 2 0 0 0-5-5L4 14l-1 7Z" /></>) },
   'chevron-down-20': { viewBox: '0 0 20 20', content: (<><path d="m5 7 5 5 5-5" /></>) },
   'search-20': { viewBox: '0 0 20 20', content: (<><circle cx="8.5" cy="8.5" r="5.5" /><path d="m13 13 4 4" /></>) },
+  'keyboard-20': { viewBox: '0 0 20 20', content: (<>
+    <rect x="2" y="4.5" width="16" height="11" rx="2" />
+    <path d="M5.5 8h.01m3 0h.01m3 0h.01m3 0h.01m-9 3.5h.01m3 0h6" />
+  </>) },
   'split-panel': { viewBox: '0 0 24 24', content: (<><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M9 4v16" /></>) },
   'chat-history': { viewBox: '0 0 24 24', content: (<><path d="M20 11.5a8 8 0 0 1-8 8H4l1.7-3.4A8 8 0 1 1 20 11.5Z"/><path d="M8 9h8M8 13h5"/></>) },
   'search-wide': { viewBox: '0 0 24 24', content: (<><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/></>) },
@@ -181,7 +188,7 @@ const glyphs = {
   'menu-help': { viewBox: '0 0 24 24', content: (<><path d="M9 8a3 3 0 0 1 6 0c0 2-3 2-3 5m0 3h.01M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0Z" /></>) },
   'menu-update': { viewBox: '0 0 24 24', content: (<><path d="M19 7a8 8 0 1 0 1 8M19 3v5h-5" /></>) },
   'menu-logs': { viewBox: '0 0 24 24', content: (<><path d="M6 3h9l4 4v14H6V3Zm9 0v5h4M9 12h7m-7 4h5" /></>) },
-  'menu-exit': { viewBox: '0 0 24 24', content: (<><path d="M10 4H4v16h6m4-12 4 4-4 4m-6-4h12" /></>) },
+  'menu-sign-out': { viewBox: '0 0 24 24', content: (<><circle cx="9" cy="7" r="3.5" /><path d="M3 20v-1a6 6 0 0 1 9-5m2 3h7m-3-3 3 3-3 3" /></>) },
   'settings-being': { viewBox: '0 0 24 24', content: (<><path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM4 21a8 8 0 0 1 16 0" /></>) },
   'settings-portal': { viewBox: '0 0 24 24', content: (<><path d="M5 4h14a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Zm3 16h8m-4-4v4" /></>) },
   'settings-town': { viewBox: '0 0 24 24', content: (<><path d="m3 10 9-7 9 7M5 9v12h14V9m-9 12v-7h4v7" /></>) },
@@ -196,6 +203,7 @@ const glyphs = {
   'download-wide': { viewBox: '0 0 24 24', content: (<><path d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4" /></>) },
   'refresh-library': { viewBox: '0 0 24 24', content: (<><path d="M20 10a8 8 0 1 0-2 8M20 4v6h-6" /></>) },
   'file': { viewBox: '0 0 24 24', content: (<><path d="M14 3H5v18h14V8l-5-5Zm0 0v6h5M8 13h8m-8 4h5" /></>) },
+  'file-web': { viewBox: '0 0 24 24', content: (<><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M3 9h18M7 6.75h.01M10 6.75h.01M7 13h9m-9 3h5"/></>) },
   'file-slides': { viewBox: '0 0 24 24', content: (<><path d="M14 3H5v18h14V8l-5-5Zm0 0v6h5"/><rect x="8" y="12" width="8" height="5" rx=".5"/><path d="M12 17v2m-2 0h4"/></>) },
   'file-sheet': { viewBox: '0 0 24 24', content: (<><path d="M14 3H5v18h14V8l-5-5Zm0 0v6h5"/><path d="M8 12h8v6H8zM8 15h8m-4-3v6"/></>) },
   'composer-file': { viewBox: '0 0 24 24', content: (<path d="m8 13 7-7a3 3 0 0 1 4 4l-9 9a5 5 0 0 1-7-7l10-10M6 15l9-9"/>) },
@@ -333,6 +341,10 @@ const glyphs = {
   'rail-seeds': { viewBox: '0 0 24 24', content: (<path className="rail-icon-line" pathLength="100" d="M12 21V11m0 5C6 16 3.5 13 3.5 7.5 9 7.5 12 10.5 12 16Zm0-4c0-5.5 2.5-8.5 8.5-8.5 0 5.5-3 8.5-8.5 8.5Z" />) },
   'rail-embers': { viewBox: '0 0 24 24', content: (<path className="rail-icon-line" pathLength="100" d="M5 4h3a1 1 0 0 1 1 1v15H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Zm4 0h4a1 1 0 0 1 1 1v15H9m8-15 3-.5 2.5 15-4 .5L16 6a1 1 0 0 1 1-1Z" />) },
   'rail-scrolls': { viewBox: '0 0 24 24', content: (<path className="rail-icon-line" pathLength="100" d="M8 7H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h12a3 3 0 0 0 3-3V5a2 2 0 0 0-2-2h-8a2 2 0 0 0-2 2v13a3 3 0 0 1-3 3m7-13h5m-5 4h3" />) },
+  'lucide-zap': { viewBox: '0 0 24 24', content: <path d="m13 2-9 12h7l-1 8 10-12h-7z" /> },
+  'lucide-house': { viewBox: '0 0 24 24', content: <><path d="M3 10 12 3l9 7v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M9 21v-7h6v7"/></> },
+  'rail-work': { viewBox: '0 0 24 24', content: (<path className="rail-icon-line" d="M8 5V3h8v2M6 5h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Zm2 6 2 2 4-4m-6 8h8" />) },
+  'rail-goal': { viewBox: '0 0 24 24', content: (<g className="rail-icon-line"><circle cx="12" cy="12" r="9" /><circle cx="12" cy="12" r="5" /><circle cx="12" cy="12" r="1" /></g>) },
   'rail-kits': { viewBox: '0 0 24 24', content: (<path className="rail-icon-line" pathLength="100" d="M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2M5 7h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Zm-2 6h18m-9-2v4" />) },
   'rail-announcements': { viewBox: '0 0 24 24', content: (<path className="rail-icon-line" pathLength="100" d="M6 3h12a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3Zm2 5h8m-8 4h8m-8 4h5" />) },
   'rail-contacts': { viewBox: '0 0 24 24', content: (<path className="rail-icon-line" pathLength="100" d="M7 3h11a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3ZM2 7h3m-3 5h3m-3 5h3m5-8a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0m-2 8a4.5 4.5 0 0 1 9 0" />) },

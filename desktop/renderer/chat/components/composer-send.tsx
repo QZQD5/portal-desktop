@@ -1,16 +1,19 @@
+import { shortcutAria, shortcutLabel } from '../../shared/shortcuts';
 import { AnimatePresence } from 'motion/react';
 import { DropdownMenuMotion } from '../../shared/components/animate-ui/dropdown-menu-motion';
 import { useEffect, useId, useRef, useState } from 'react';
 import { ChatActionTooltip } from '../../shared/components/chat-action-tooltip';
 import { Icon } from '../../shared/icons/icon';
 
-export function ComposerSend({ label, action, stopping, disabled, alternate, mobileWeb, onSubmit }: {
+export function ComposerSend({ label, action, stopping, disabled, alternate, keys, mobileWeb, arrowIcon, onSubmit }: {
   label: string;
   action: 'send' | 'stop' | 'steer' | 'queue';
   stopping: boolean;
   disabled: boolean;
   mobileWeb: boolean;
-  alternate?: { label: string; shortcut: string; key: string; run(): void };
+  arrowIcon?: boolean;
+  keys: readonly string[];
+  alternate?: { label: string; keys: readonly string[]; run(): void };
   onSubmit(): void;
 }) {
   const [openedBy, setOpenedBy] = useState<'mouse' | 'keyboard' | 'touch'>();
@@ -21,7 +24,7 @@ export function ComposerSend({ label, action, stopping, disabled, alternate, mob
   const popupId = useId();
   const hasChoices = !!alternate && !disabled;
   const visible = hasChoices && !!openedBy;
-  const submitIcon = mobileWeb ? 'chat-arrow-up' : 'chat-send';
+  const submitIcon = mobileWeb || arrowIcon ? 'chat-arrow-up' : 'chat-send';
   if (!hasChoices && openedBy) setOpenedBy(undefined);
   useEffect(() => {
     if (hasChoices && matchMedia('(hover: hover)').matches && trigger.current?.matches(':hover')) {
@@ -30,24 +33,25 @@ export function ComposerSend({ label, action, stopping, disabled, alternate, mob
   }, [hasChoices]);
   useEffect(() => {
     if (!visible) return;
+    const owner = surface.current?.ownerDocument ?? document;
     const closeOutside = (event: PointerEvent) => {
-      if (event.target instanceof Node && !surface.current?.contains(event.target)) setOpenedBy(undefined);
+      if (event.target && !surface.current?.contains(event.target as Node)) setOpenedBy(undefined);
     };
     const dismiss = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.isComposing) return;
       event.preventDefault();
       event.stopPropagation();
-      if (event.target !== trigger.current && event.target instanceof Node && surface.current?.contains(event.target)) {
+      if (event.target !== trigger.current && event.target && surface.current?.contains(event.target as Node)) {
         trigger.current?.focus({ preventScroll: true });
       }
       setOpenedBy(undefined);
     };
-    document.addEventListener('pointerdown', closeOutside);
-    document.addEventListener('keydown', dismiss, true);
+    owner.addEventListener('pointerdown', closeOutside);
+    owner.addEventListener('keydown', dismiss, true);
     return () => {
       clearTimeout(closeTimer.current);
-      document.removeEventListener('pointerdown', closeOutside);
-      document.removeEventListener('keydown', dismiss, true);
+      owner.removeEventListener('pointerdown', closeOutside);
+      owner.removeEventListener('keydown', dismiss, true);
     };
   }, [visible]);
 
@@ -67,7 +71,7 @@ export function ComposerSend({ label, action, stopping, disabled, alternate, mob
     }}
     onFocus={() => clearTimeout(closeTimer.current)}
     onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setOpenedBy(undefined); }}>
-    <ChatActionTooltip content={label} shortcut={!disabled && action !== 'stop' ? '↵' : undefined} disabled={hasChoices || stopping}>
+    <ChatActionTooltip content={label} shortcut={!disabled && action !== 'stop' && keys[0] ? shortcutLabel(keys[0]) : undefined} disabled={hasChoices || stopping}>
       <button ref={trigger} className={`btn-icon${action === 'stop' ? ' stop' : ''}`} id="send-btn" type="button"
         data-action={action}
         aria-label={label} aria-busy={stopping} disabled={disabled}
@@ -99,11 +103,11 @@ export function ComposerSend({ label, action, stopping, disabled, alternate, mob
     </ChatActionTooltip>
     <AnimatePresence>{visible && alternate && <DropdownMenuMotion className="composer-queue-tip" id={popupId} role="group" aria-label="发送选项">
       <div className="composer-queue-tip-surface">
-        <button type="button" aria-label={label} aria-keyshortcuts="Enter"
-          onClick={() => act(onSubmit)}>{label}<kbd aria-hidden="true">↵</kbd></button>
-        <button type="button" aria-label={alternate.label} aria-keyshortcuts={alternate.key}
+        <button type="button" aria-label={label} aria-keyshortcuts={shortcutAria(keys)}
+          onClick={() => act(onSubmit)}>{label}{keys[0] && <kbd aria-hidden="true">{shortcutLabel(keys[0])}</kbd>}</button>
+        <button type="button" aria-label={alternate.label} aria-keyshortcuts={shortcutAria(alternate.keys)}
           onClick={() => act(alternate.run)}>
-          {alternate.label}<kbd aria-hidden="true">{alternate.shortcut}</kbd>
+          {alternate.label}{alternate.keys[0] && <kbd aria-hidden="true">{shortcutLabel(alternate.keys[0])}</kbd>}
         </button>
       </div>
     </DropdownMenuMotion>}</AnimatePresence>

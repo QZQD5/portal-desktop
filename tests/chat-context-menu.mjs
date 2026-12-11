@@ -32,13 +32,14 @@ await bundle('shell.js', `
   import { Dialog } from './desktop/renderer/shared/components/dialog';
   import { TownFeed } from './desktop/renderer/town/components/feed';
   const model = new AppModel(window.beings);
+  model.chatSource = 'beings://chat/?revision=fixture&scene_id=desktop-fixture&theme=light';
   window.fixtureModel = model;
   function Shell() {
     const frame = useRef(null);
     const [place, setPlace] = useState('');
     useChatBridge(model, frame);
     model.town.view = place;
-    return <><iframe ref={frame} id="chat" src="beings://chat/?revision=fixture&scene_id=desktop-fixture&theme=light" />
+    return <><iframe ref={frame} id="chat" src={model.chatSource} />
       <div style={{ position: 'fixed', top: 0, left: 0 }}>
         <button onClick={() => setPlace('bonfire')}>打开篝火</button><button onClick={() => setPlace('firesides')}>打开围炉</button>
       </div>
@@ -103,6 +104,7 @@ try {
   app = await launchDesktop({ executablePath: require('electron'), args: [path.join(dir, 'main.cjs')], env, timeout: 20000 });
   const page = await app.firstWindow();
   page.setDefaultTimeout(5000);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
   const errors = []; page.on('pageerror', error => errors.push(error.message));
   const frame = page.frameLocator('#chat'), input = frame.locator('#input');
   await input.waitFor();
@@ -163,6 +165,7 @@ try {
   await page.keyboard.press('ArrowDown');
   assert.equal(await menu.getByRole('menuitem', { name: /^粘贴/ }).evaluate(el => el === document.activeElement && el.matches(':focus-visible')), true);
   await page.keyboard.press('Escape');
+  await menu.waitFor({ state: 'hidden' });
   await open(); await page.keyboard.press('ArrowUp');
   assert.equal(await menu.getByRole('menuitem', { name: /^全选/ }).evaluate(el => el === document.activeElement), true);
   await choose('全选');

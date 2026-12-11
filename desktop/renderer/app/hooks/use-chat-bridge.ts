@@ -1,11 +1,19 @@
 import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
 import { useVoice } from '../../voice/use-voice';
 import { VOICE_ACTIONS, type VoiceAction } from '../../../shared/voice';
+import { runGlobalShortcut } from '../services/global-shortcuts';
+import { getShortcutBindings, subscribeShortcutBindings } from '../../shared/shortcuts';
 import type { AppModel } from "../models/app";
 import { validPlaceTarget } from "../../shared/lib/navigation";
-import { CHAT_SCENE_ACTIVITY_LABELS, type ChatSceneActivity } from "../../../shared/types";
+import { isChatSceneActivityMap } from "../../../shared/types";
 import { dshRuntime } from '../../plugins/dsh/runtime';
 import { CLIPBOARD_TEXT_MAX_LENGTH } from '../../../shared/clipboard';
+import type { WorkSceneProgress } from '../../../shared/work-split';
+import type { WorkGoal, WorkItem } from '../../../shared/work';
+import { readBeingThemeProposal } from '../../../shared/being-theme';
+import { activeDesktopTheme } from '../../../shared/desktop-theme';
+import { chatConnectorAction, chatConnectorOperation } from '../../../shared/chat-connectors';
+import { chatConnectorIcons, enableChatConnectorBatch, runChatConnectorAction } from '../services/chat-connectors';
 
 /** This is the only shell bridge into the separate, sandboxed Loom document. */
 export function useChatBridge(
@@ -15,22 +23,27 @@ export function useChatBridge(
   const dictationRevision = useRef<string | null>(null);
   const endpoint = app.snapshot?.settings.endpoint;
   const sceneId = app.snapshot?.chatScene?.scene_id;
-  const voice = useVoice(app.api.voice, `${endpoint}:${sceneId}`, Boolean(endpoint && sceneId), sceneId,
+  const voiceAPI = app.homeOnly ? undefined : app.api.voice;
+  const voice = useVoice(voiceAPI, `${endpoint}:${sceneId}`, Boolean(voiceAPI && endpoint && sceneId), sceneId,
     (text, recordedSceneId) => {
       const revision = dictationRevision.current;
       dictationRevision.current = null;
-      if (revision !== null) app.post({ type: 'beings:dictation-result', revision, text, sceneId: recordedSceneId });
+      if (revision !== null && !app.homeOnly) app.post({ type: 'beings:dictation-result', revision, text, sceneId: recordedSceneId });
     });
   const voiceRef = useRef(voice);
   voiceRef.current = voice;
   useEffect(() => {
+    if (app.homeOnly) return;
     app.post({ type: 'beings:voice-state', state: voice.state,
       revision: new URL(frame.current?.src || 'https://invalid').searchParams.get('revision') });
   }, [app, frame, voice.state, app.chatSource]);
-  useEffect(() => app.api.voice?.onEvent(event => {
-    if (event.type === 'transcript.final') app.post({ type: 'beings:chat-refresh', id: crypto.randomUUID(),
+  useEffect(() => voiceAPI?.onEvent(event => {
+    if (!app.homeOnly && event.type === 'transcript.final') app.post({ type: 'beings:chat-refresh', id: crypto.randomUUID(),
       revision: new URL(frame.current?.src || 'https://invalid').searchParams.get('revision') });
-  }), [app, frame, app.api.voice]);
+  }), [app, frame, voiceAPI]);
+  const visibleQuestions = useRef(new Set<string>());
+  const visibleWorkSources = useRef(new Map<string, NonNullable<WorkItem['chatSource']>>());
+  const refreshWorkProgress = useRef<() => void>(undefined);
   // Follow the model so disconnect/reload resets clear the pet's work status too.
   useEffect(() => { dshRuntime.updateActivity(app.chatSceneActivity); }, [app.chatSceneActivity]);
   useEffect(() => {
@@ -80,6 +93,7 @@ export function useChatBridge(
       revision: new URL(frame.current?.src || 'https://invalid').searchParams.get('revision') });
   }, [app, frame, app.snapshot?.settings.permissionMode, app.permissionSettingsOpen, app.chatSource]);
   useEffect(() => {
+    if (app.homeOnly) return;
     let disposed = false;
     const forward = (snapshot: import('../../../shared/types').SceneTaskSnapshot) => {
       if (!disposed && snapshot.endpoint === app.snapshot?.settings.endpoint) app.post({ type: 'beings:scene-tasks', ...snapshot,
@@ -93,12 +107,79 @@ export function useChatBridge(
     return () => { disposed = true; stop?.(); target?.removeEventListener('load', refresh); };
   }, [app, frame, app.snapshot?.settings.endpoint, app.snapshot?.settings.portalConfigPath, app.snapshot?.portal.phase, app.snapshot?.portal.pid, app.chatSource, app.snapshot?.chatSessions?.map(scene => scene.scene_id).join('|')]);
   useEffect(() => {
+    const sceneId = app.snapshot?.chatScene?.scene_id, endpoint = app.work.endpoint;
+    if (app.homeOnly || !app.chatSource || app.chatLoading || !sceneId || !endpoint) return;
+    const revision = new URL(app.chatSource).searchParams.get('revision');
+    let sequence = 0;
+    const refresh = async () => {
+      const request = ++sequence;
+      try {
+        const progress = await app.work.workRequest<WorkSceneProgress>('progress', 'GET', undefined, 'work', sceneId);
+        if (request === sequence) {
+          visibleQuestions.current = new Set(progress.targets.flatMap(task => task.questions?.map(q => task.id + '/' + q.id) || []));
+          visibleWorkSources.current = new Map(progress.targets.flatMap(task => task.chatSource ? [[task.id, task.chatSource] as const] : []));
+          app.post({ type: 'beings:work-splits', revision, sceneId, progress });
+        }
+      } catch {
+        if (request === sequence) {
+          visibleQuestions.current.clear();
+          app.post({ type: 'beings:work-splits', revision, sceneId, progress: null });
+        }
+      }
+    };
+    refreshWorkProgress.current = () => { void refresh(); };
+    void refresh();
+    const stop = app.api.onWorkChanged?.(changed => { if (changed === endpoint) void refresh(); });
+    const target = frame.current;
+    target?.addEventListener('load', refresh);
+    window.addEventListener('focus', refresh);
+    return () => {
+      sequence++; visibleQuestions.current.clear(); visibleWorkSources.current.clear(); stop?.();
+      target?.removeEventListener('load', refresh);
+      refreshWorkProgress.current = undefined;
+      window.removeEventListener('focus', refresh);
+    };
+  }, [app, frame, app.chatSource, app.chatLoading, app.work.endpoint, app.snapshot?.chatScene?.scene_id]);
+  useEffect(() => {
+    const close = () => {
+      app.floatingComposerOpen = false;
+      app.post({ type: 'beings:floating-composer-close' });
+      app.changed();
+    };
+    const stopClosed = app.api.onFloatingComposerClosed?.(close);
+    const stopPlacement = app.api.onFloatingComposerPlacement?.(placement => {
+      if (!app.floatingComposerOpen || !app.chatSource) return;
+      const revision = new URL(app.chatSource).searchParams.get('revision');
+      app.post({ type: 'beings:floating-composer-placement', placement, revision });
+    });
+    return () => { stopClosed?.(); stopPlacement?.(); };
+  }, [app]);
+  useEffect(() => () => { if (app.floatingComposerOpen) void app.setFloatingComposer(false); }, [app, app.chatSource]);
+  useEffect(() => subscribeShortcutBindings(() => {
+    app.post({ type: 'beings:shortcut-bindings', bindings: getShortcutBindings() });
+  }), [app]);
+  const settingsVisible = app.clientSettingsOpen || !!app.settingsRoute;
+  useEffect(() => {
+    const refresh = () => app.post({ type: 'beings:chat-connector-refresh',
+      revision: new URL(app.chatSource || 'https://invalid').searchParams.get('revision') });
+    let homeContext: string | undefined;
+    const stop = app.api.home?.subscribe(state => {
+      if (!settingsVisible && homeContext !== state.contextVersion) refresh();
+      homeContext = state.contextVersion;
+    });
+    if (!settingsVisible) {
+      refresh();
+      window.addEventListener('focus', refresh);
+    }
+    return () => { stop?.(); window.removeEventListener('focus', refresh); };
+  }, [app, settingsVisible, app.chatSource]);
+  useEffect(() => {
     let enablingSubagent = false;
     let connectionNotice = '';
     const receive = (event: MessageEvent) => {
       const target = frame.current;
       if (
-        !target?.getAttribute("src") ||
+        !target?.getAttribute("src") || target.src !== app.chatSource ||
         event.origin !== "beings://chat" ||
         event.source !== target.contentWindow
       )
@@ -107,6 +188,120 @@ export function useChatBridge(
       if (!message || typeof message !== "object") return;
       if (message.revision !== new URL(target.src).searchParams.get("revision"))
         return;
+      if (message.type === 'beings:apply-theme-proposal') {
+        const proposal = readBeingThemeProposal(message.proposal);
+        if (!proposal) return;
+        const { variant, surface, foreground, accent } = proposal;
+        const current = activeDesktopTheme(app.themePreferences, variant);
+        void app.changeDesktopTheme({
+          variant, theme: { ...current, surface, foreground, ink: foreground, accent }, activate: true,
+        }).then(applied => { if (applied) app.toast('主题已应用。'); });
+        return;
+      }
+      if (message.type === 'beings:chat-connector-icons') {
+        const source = target.src;
+        const session = app.homeState?.sessionVersion;
+        const account = app.homeState?.accountId;
+        void chatConnectorIcons(app).catch(() => []).then(icons => {
+          if (frame.current === target && target.src === source && app.chatSource === source &&
+              app.homeState?.sessionVersion === session && app.homeState?.accountId === account) {
+            app.post({ type: 'beings:chat-connector-icons', revision: message.revision, icons });
+          }
+        });
+        return;
+      }
+      if (message.type === 'beings:chat-connector' && typeof message.id === 'string' && message.id.length <= 64) {
+        const operation = message.operation;
+        const source = target.src;
+        const sceneId = app.snapshot?.chatScene?.scene_id ?? '';
+        const homeSession = app.homeState?.sessionVersion;
+        const current = () => frame.current === target && target.src === source && app.chatSource === source &&
+          app.homeState?.sessionVersion === homeSession &&
+          (app.snapshot?.chatScene?.scene_id ?? '') === sceneId && sceneId === message.sceneId;
+        if (!current()) return;
+        if (operation === 'enable-batch') {
+          if (!Array.isArray(message.items) || !message.items.length || message.items.length > 500) return;
+          const items = (message.items as { action?: unknown; binding?: unknown }[]).flatMap(item => {
+            const action = chatConnectorAction(item?.action);
+            const binding = chatConnectorAction(item?.binding);
+            if (!action || chatConnectorOperation(action) !== 'enable' || binding?.kind !== 'connector_tool_enablement') return [];
+            return [{ action, binding }];
+          });
+          if (items.length !== message.items.length) return;
+          void enableChatConnectorBatch(app, items, current).then(
+            batch => { if (current()) app.post({ type: 'beings:chat-connector-result', id: message.id, revision: message.revision, batch }); },
+            () => { if (current()) app.post({ type: 'beings:chat-connector-result', id: message.id, revision: message.revision, failed: true }); },
+          );
+          return;
+        }
+        const action = chatConnectorAction(message.action);
+        if (!action || operation === 'enable' || (operation !== 'read' && operation !== chatConnectorOperation(action))) return;
+        void runChatConnectorAction(app, action, operation, current).then(
+          card => { if (current()) app.post({ type: 'beings:chat-connector-result', id: message.id, revision: message.revision, card }); },
+          () => { if (current()) app.post({ type: 'beings:chat-connector-result', id: message.id, revision: message.revision, failed: true }); },
+        );
+        return;
+      }
+      if (message.type === 'beings:floating-composer-failed' && app.floatingComposerOpen) {
+        void app.setFloatingComposer(false);
+        app.toast('无法打开桌面悬浮输入。');
+        return;
+      }
+      if (message.type === 'beings:floating-composer-focus' && app.floatingComposerOpen) {
+        void app.run(async () => { await app.api.floatingComposer?.(true); });
+        return;
+      }
+      if (message.type === 'beings:floating-composer-move' && app.floatingComposerOpen) {
+        void app.api.moveFloatingComposer?.(message.dx, message.dy).catch(() => {});
+        return;
+      }
+      if (message.type === 'beings:floating-composer-layout' && app.floatingComposerOpen &&
+        typeof message.expanded === 'boolean' && Number.isSafeInteger(message.height)) {
+        const source = target.src;
+        void app.api.layoutFloatingComposer?.(message.expanded, message.height).then(placement => {
+          if (placement && app.floatingComposerOpen && frame.current === target && target.src === source) {
+            app.post({ type: 'beings:floating-composer-placement', placement, revision: message.revision });
+          }
+        }).catch(() => {});
+        return;
+      }
+      if (message.type === 'beings:chat-autofocus-request') {
+        // On reload, the native request can exist before React restores its modal.
+        void Promise.resolve(app.api.toolApprovalPending?.()).then(pending => {
+          if (!pending && app.view === 'chat' && !document.querySelector('dialog:modal') &&
+            (document.activeElement === document.body || document.activeElement === target)) {
+            app.post({ type: 'beings:focus-chat-composer', revision: message.revision });
+          }
+        }, () => {});
+        return;
+      }
+      if (message.type === 'beings:work-progress-refresh' && message.sceneId === app.snapshot?.chatScene?.scene_id) {
+        refreshWorkProgress.current?.();
+        return;
+      }
+      if (message.type === 'beings:work-source' && typeof message.itemId === 'string') {
+        const source = visibleWorkSources.current.get(message.itemId);
+        if (source) void app.run(() => app.changeChatSession('select', source.sceneId, source.seq));
+        return;
+      }
+      if (message.type === 'beings:work-question' && message.sceneId === app.snapshot?.chatScene?.scene_id) {
+        const finish = (error?: string) => app.post({ type: 'beings:work-question-result', id: message.id, revision: message.revision, error });
+        if (!visibleQuestions.current.has(message.itemId + '/' + message.questionId)) { finish('问题已变化，请重新查看。'); return; }
+        void app.work.workRequest(`items/${message.itemId}/questions`, 'POST', { id: message.questionId, action: message.action, answer: message.answer })
+          .then(() => finish(), failure => finish((failure as Error).message));
+        return;
+      }
+      if (message.type === 'beings:work-titles-request' && app.work.endpoint) {
+        const source = target.src;
+        void Promise.all([app.work.workRequest<WorkItem[]>('items'), app.work.workRequest<WorkGoal[]>('goals')]).then(([items, goals]) => {
+          if (frame.current === target && target.src === source) app.post({
+            type: 'beings:work-titles-result', revision: message.revision,
+            titles: Object.fromEntries([...items, ...goals].map(({ id, title }) => [id, title])),
+          });
+        }).catch(() => {});
+        return;
+      }
+      if (message.type === 'beings:home-chat-conflict') { app.refreshHome(); return; }
       if (
         message.type === "beings:connection" &&
         [
@@ -130,11 +325,11 @@ export function useChatBridge(
         return;
       }
       if (message.type === 'beings:voice-state-request') {
-        app.post({ type: 'beings:voice-state', state: voiceRef.current.state, revision: message.revision });
+        if (!app.homeOnly) app.post({ type: 'beings:voice-state', state: voiceRef.current.state, revision: message.revision });
         return;
       }
       if (message.type === 'beings:voice-action') {
-        if (VOICE_ACTIONS.includes(message.action) && !document.querySelector('dialog[open]')) {
+        if (!app.homeOnly && VOICE_ACTIONS.includes(message.action) && !document.querySelector('dialog[open]')) {
           if (message.action === 'dictate') dictationRevision.current = message.revision;
           if (message.action === 'stop') dictationRevision.current = null;
           voiceRef.current.command(message.action as VoiceAction);
@@ -143,6 +338,7 @@ export function useChatBridge(
       }
       if (message.type === 'beings:appearance-request') {
         app.postAppearance();
+        app.post({ type: 'beings:shortcut-bindings', bindings: getShortcutBindings() });
         return;
       }
       if (app.localHistory.receive(message)) return;
@@ -157,6 +353,8 @@ export function useChatBridge(
       if (app.town.receiveContactDraft(message)) return;
       if (app.plugins.receiveDraft(message)) return;
       if (message.type === 'beings:scene-tasks-request') {
+        const sceneIds = app.chatSceneStatuses.unobservedSceneIds(app.snapshot?.chatSessions ?? []);
+        if (sceneIds.length) app.post({ type: 'beings:scene-history-status-request', sceneIds, revision: message.revision });
         void app.api.sceneTasks?.().then(snapshot => {
           if (snapshot.endpoint === app.snapshot?.settings.endpoint && frame.current === target && new URL(target.src).searchParams.get('revision') === message.revision)
             app.post({ type: 'beings:scene-tasks', ...snapshot, revision: message.revision });
@@ -165,7 +363,10 @@ export function useChatBridge(
       }
       if (message.type === 'beings:subagent-tasks-open') {
         if (Array.isArray(message.taskIds) && message.taskIds.length > 0 && message.taskIds.length <= 200 &&
-          message.taskIds.every((id: unknown) => typeof id === 'string' && id.length <= 256)) app.openSubagentTasks(message.taskIds, typeof message.selectedId === 'string' && message.taskIds.includes(message.selectedId) ? message.selectedId : undefined);
+          message.taskIds.every((id: unknown) => typeof id === 'string' && id.length <= 256)) {
+          if (typeof message.selectedId === 'string' && message.taskIds.includes(message.selectedId)) app.openWork(message.selectedId, true);
+          else app.openSubagentTasks(message.taskIds);
+        }
         return;
       }
       if (message.type === 'beings:subagent-enable' && typeof message.id === 'string' && message.id.length <= 64) {
@@ -182,19 +383,12 @@ export function useChatBridge(
         })().catch(() => reply(false)).finally(() => { enablingSubagent = false; });
         return;
       }
-      if (message.type === "beings:session-create") {
-        if (app.chatHistoryScope !== "all" || !app.snapshot?.settings.hasToken || document.querySelector("dialog[open]")) return;
-        app.chatSessionCreateRequest++;
-        app.changed();
+      if (message.type === "beings:scene-activity") {
+        if (isChatSceneActivityMap(message.activity)) app.setChatSceneActivity(message.activity);
         return;
       }
-      if (message.type === "beings:scene-activity") {
-        const activity = message.activity;
-        if (!activity || typeof activity !== "object" || Array.isArray(activity)) return;
-        const entries = Object.entries(activity);
-        if (entries.length > 500 || !entries.every(([id, status]) => id.length > 0 && id.length <= 256 &&
-          typeof status === "string" && Object.hasOwn(CHAT_SCENE_ACTIVITY_LABELS, status))) return;
-        app.setChatSceneActivity(Object.fromEntries(entries) as Record<string, ChatSceneActivity>);
+      if (message.type === "beings:scene-history-status") {
+        if (isChatSceneActivityMap(message.activity)) app.restoreChatSceneActivity(message.activity);
         return;
       }
       if (message.type === 'beings:chat-copy' && typeof message.id === 'string' && message.id.length <= 64 &&
@@ -247,12 +441,8 @@ export function useChatBridge(
         app.changed();
         return;
       }
-      if (
-        message.type === "beings:open-settings" &&
-        app.startup === 'ready' &&
-        !document.querySelector("dialog[open]")
-      ) {
-        void app.openClientSettings();
+      if (message.type === "beings:open-settings") {
+        runGlobalShortcut(app, 'settings');
         return;
       }
       if (message.type === "beings:model-settings") {
@@ -261,6 +451,7 @@ export function useChatBridge(
       }
       if (message.type === 'beings:ui-examples-open') {
         app.openUIExamples();
+        if (message.fromFloatingComposer === true && app.floatingComposerOpen) void app.run(async () => app.api.showFloatingComposerChat?.());
         return;
       }
       if (message.type === "beings:subagent-settings") {
@@ -283,12 +474,16 @@ export function useChatBridge(
           bottom: bounds.top + Math.max(0, Math.min(bounds.height, rect.bottom)) });
         return;
       }
+      if (message.type === "beings:home-chat") {
+        runGlobalShortcut(app, 'chat');
+        return;
+      }
       if (message.type === "beings:chat-search") {
-        app.openSearch();
+        runGlobalShortcut(app, 'search');
         return;
       }
       if (message.type === "beings:plugin-commands") {
-        app.plugins.showCommands(true);
+        runGlobalShortcut(app, 'commands');
         return;
       }
       if (message.type === "beings:return-settings" && app.settingsRoute === "model") {
@@ -300,7 +495,9 @@ export function useChatBridge(
         return;
       }
       if (message.type === "beings:open-place" && validPlaceTarget(message)) {
-        app.navigate(message.view, message.id);
+        if (message.view === 'work') app.openWork(message.id, true, message.resultId);
+        else app.navigate(message.view, message.id);
+        if ("fromFloatingComposer" in message && message.fromFloatingComposer === true && app.floatingComposerOpen) void app.run(async () => app.api.showFloatingComposerChat?.());
         return;
       }
       if (message.type === "beings:search-index") {
@@ -329,7 +526,7 @@ export function useChatBridge(
       if (message.type === 'beings:scene-capture' && typeof message.sceneId === 'string' && typeof message.requestId === 'string' &&
           app.snapshot?.settings.endpoint && app.api.prepareChatScene) {
         const { endpoint } = app.snapshot.settings;
-        void app.api.prepareChatScene(endpoint, message.sceneId, message.requestId).catch(() => null).then(prepared => {
+        void app.api.prepareChatScene(endpoint, message.sceneId, message.requestId, message.text).catch(() => null).then(prepared => {
           if (frame.current === target && new URL(target.src).searchParams.get('revision') === message.revision)
             app.workspace.receive(message, prepared);
         });

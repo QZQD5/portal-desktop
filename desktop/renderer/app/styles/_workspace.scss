@@ -1,5 +1,10 @@
 /* Three-column workspace: destinations, active page, dismissible Being details. */
 .workspace-rail {
+  --rail-surface: light-dark(
+    color-mix(in srgb, var(--workspace-frame), var(--workspace-panel) 50%),
+    color-mix(in srgb, var(--workspace-frame), var(--text) 4%)
+  );
+
   width: var(--workspace-rail-width);
   flex: 0 0 var(--workspace-rail-width);
   display: flex;
@@ -33,13 +38,6 @@ html[data-platform='darwin'] :is(.chat-session-titlebar, #place-panel > .place-s
 // Windows leaves an unnecessary blank band above the workspace.
 html[data-platform='win32'] .workspace-rail {
   padding-top: 10px;
-}
-
-html[data-platform='win32'] .workspace-rail .rail-links {
-  position: static;
-  transform: none;
-  max-height: none;
-  margin-block: auto;
 }
 
 html[data-platform='win32'] .workspace-stage .topbar {
@@ -83,6 +81,11 @@ html[data-platform='win32'] .workspace-stage .topbar {
   border-top-right-radius: var(--panel-radius);
 }
 
+body[data-view='chat'].has-topic #chat-view > .topbar {
+  position: relative;
+  flex-shrink: 0;
+}
+
 .workspace-body > #subagent-model-panel > #settings-panel {
   border-radius: inherit;
   overflow: hidden;
@@ -110,35 +113,27 @@ html[data-platform='win32'] .workspace-stage .topbar {
   }
 }
 
-.rail-links {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  justify-content: center;
-  gap: 10px;
-  min-height: 0;
-  overflow-y: auto;
-  scrollbar-width: none;
-  padding: 8px 0;
-}
-
 .workspace-rail .rail-button {
   display: grid;
   place-items: center;
   flex-shrink: 0;
   width: 44px;
   height: 44px;
-  border-radius: 50%;
-  color: var(--text);
+  border-radius: var(--radius-circle);
+  color: var(--secondary);
   -webkit-app-region: no-drag;
   transition:
     background-color 140ms ease,
     color 140ms ease;
 }
 
-.workspace-rail .rail-button:hover:not(:disabled),
-.workspace-rail .rail-button[aria-expanded='true'] {
-  background: var(--surface);
+.workspace-rail .rail-button:where(:hover, :focus-visible):not(:disabled) {
+  background: var(--navigation-hover);
+  color: var(--text);
+}
+
+.workspace-rail .rail-button:is([aria-current='page'], [aria-expanded='true']) {
+  background: var(--navigation-selected);
   color: var(--text);
 }
 
@@ -149,24 +144,6 @@ html[data-platform='win32'] .workspace-stage .topbar {
 .workspace-rail .rail-button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
-  background: var(--surface);
-}
-
-.workspace-rail .rail-button[aria-current='page'],
-.workspace-rail .rail-button[aria-current='page']:is(:hover, :focus-visible) {
-  background: var(--selected);
-  color: var(--text);
-}
-
-.workspace-rail .rail-button > svg[data-navigation-icon] {
-  color: light-dark(#777, var(--neutral-secondary));
-  stroke-width: 1.35;
-}
-
-.workspace-rail
-  .rail-button:is([aria-current='page'], :hover, :focus-visible):not(:disabled)
-  > svg[data-navigation-icon] {
-  color: light-dark(#2a2a2a, var(--neutral-text));
 }
 
 .workspace-rail .rail-button > svg {
@@ -224,73 +201,6 @@ html[data-platform='darwin'] .workspace-stage .topbar {
   grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(0, 1fr);
 }
 
-.workspace-rail .rail-scene-toggle > :is(svg, .rail-scene-avatar) {
-  transition:
-    opacity 240ms ease,
-    transform 300ms cubic-bezier(0.2, 0.65, 0.3, 1);
-}
-
-.workspace-rail .rail-scene-toggle > svg {
-  position: absolute;
-  width: 22px;
-  height: 22px;
-  fill: none;
-  stroke: currentcolor;
-  stroke-width: 1.5;
-  opacity: 0;
-  transform: scale(0.96);
-}
-
-.workspace-rail .rail-button.rail-scene-toggle:is(:hover, :focus-visible):not(:disabled) > svg {
-  opacity: 1;
-  transform: none;
-}
-
-.workspace-rail
-  .rail-button.rail-scene-toggle:is(:hover, :focus-visible):not(:disabled)
-  > .rail-scene-avatar {
-  opacity: 0;
-  transform: scale(0.96);
-}
-
-.chat-session-titlebar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-shrink: 0;
-  margin: 0 4px 4px;
-}
-
-.chat-session-titlebar strong {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 14px;
-  font-weight: 550;
-}
-
-.chat-session-collapse {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 32px;
-  height: 32px;
-  border-radius: 8px;
-  color: var(--secondary);
-}
-
-.chat-session-titlebar .chat-session-collapse svg {
-  width: 20px;
-  height: 20px;
-}
-
-.chat-session-panel .chat-session-list {
-  flex: 1;
-  max-height: none;
-}
-
 #place-panel.central-place {
   position: relative;
   inset: auto;
@@ -306,7 +216,7 @@ html[data-platform='darwin'] .workspace-stage .topbar {
 }
 
 :is(#place-panel) #view-title {
-  font: 550 23px/1.4 var(--font-sans);
+  font: 550 var(--font-xl) / var(--lh-heading) var(--font-sans);
 }
 
 .being-info {
@@ -339,7 +249,7 @@ html[data-platform='darwin'] .workspace-stage .topbar {
   width: 100px;
   height: 100px;
   margin: 0 auto 16px;
-  border-radius: 50%;
+  border-radius: var(--radius-circle);
   background: var(--surface);
   border: 1px solid var(--line);
   font:
@@ -361,13 +271,13 @@ html[data-platform='darwin'] .workspace-stage .topbar {
   gap: 7px;
   margin: 6px 0 0;
   color: var(--secondary);
-  font-size: 13px;
+  font-size: var(--font-sm);
 }
 
 .being-status > span {
   width: 8px;
   height: 8px;
-  border-radius: 50%;
+  border-radius: var(--radius-circle);
   background: var(--muted);
 }
 
@@ -375,30 +285,8 @@ html[data-platform='darwin'] .workspace-stage .topbar {
   background: var(--green);
 }
 
-.being-tabs {
-  display: flex;
-  padding: 4px;
-  background: var(--surface);
-  border-radius: 24px;
-  margin: 0 0 28px;
-}
-
-.being-tabs button {
-  flex: 1;
-  padding: 8px;
-  border-radius: 20px;
-  color: var(--secondary);
-  font-size: 12px;
-}
-
-.being-tabs button[aria-selected='true'] {
-  background: var(--control);
-  color: var(--text);
-  box-shadow: 0 3px 10px #0000000b;
-}
-
 .being-info h3 {
-  font-size: 14px;
+  font-size: var(--font-ui);
   font-weight: 550;
   margin-bottom: 18px;
 }
@@ -413,26 +301,15 @@ html[data-platform='darwin'] .workspace-stage .topbar {
 }
 
 .being-details dt {
-  font-size: 11px;
+  font-size: var(--font-caption);
   color: var(--muted);
   margin-bottom: 5px;
 }
 
 .being-details dd {
   margin: 0;
-  font-size: 13px;
+  font-size: var(--font-sm);
   overflow-wrap: anywhere;
-}
-
-.being-connect {
-  display: flex;
-  justify-content: space-between;
-  width: 100%;
-  padding: 12px 14px;
-  margin-top: 24px;
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  font-size: 12px;
 }
 
 .being-activities {
@@ -448,7 +325,7 @@ html[data-platform='darwin'] .workspace-stage .topbar {
 }
 
 .being-activities strong {
-  font-size: 13px;
+  font-size: var(--font-sm);
   font-weight: 500;
   overflow-wrap: anywhere;
 }
@@ -456,16 +333,16 @@ html[data-platform='darwin'] .workspace-stage .topbar {
 .being-activities p,
 .being-empty {
   margin: 6px 0;
-  font-size: 12px;
+  font-size: var(--font-xs);
   color: var(--secondary);
-  line-height: 1.7;
+  line-height: var(--lh-reading);
 }
 
 .being-activity-dot {
   flex: 0 0 8px;
   height: 8px;
   margin-top: 6px;
-  border-radius: 50%;
+  border-radius: var(--radius-circle);
   background: var(--green);
 }
 
@@ -584,7 +461,7 @@ html[data-platform='darwin'] .workspace-stage .topbar {
   width: 36px;
   height: 36px;
   padding: 8px;
-  border-radius: 50%;
+  border-radius: var(--radius-circle);
   background: transparent;
   color: var(--secondary);
   -webkit-app-region: no-drag;
@@ -642,35 +519,45 @@ html[data-platform='darwin'] .workspace-stage .topbar {
   z-index: 6;
 }
 
-.workspace-rail .rail-links {
-  position: absolute;
-  top: 50%;
-  transform: translateY(-50%);
+.rail-navigation,
+.workspace-rail .rail-being {
+  background: var(--rail-surface);
+  outline: 1px solid color-mix(in srgb, var(--text) 6%, transparent);
+  outline-offset: -1px;
+}
 
-  // Reserve equal space for the avatar and bottom controls without shifting the center.
-  max-height: calc(100% - 232px);
+.rail-navigation {
+  --rail-icon-gap: 8px;
+
+  display: flex;
   flex: 0 1 auto;
-  justify-content: safe center;
-  gap: 8px;
-  padding: 5px 4px;
+  flex-direction: column;
+  align-items: center;
+  width: 56px;
   min-height: 0;
+  margin-block: auto;
+  padding-block: 4px;
+  gap: calc(var(--rail-icon-gap) / 2);
   border-radius: 26px;
-  background: color-mix(in srgb, var(--control) 80%, transparent);
-  box-shadow: var(--panel-shadow);
+  -webkit-app-region: no-drag;
+}
+
+@media (max-height: 720px) {
+  .rail-navigation {
+    --rail-icon-gap: 5px;
+  }
 }
 
 .workspace-rail .rail-being {
   flex: none;
   width: 48px;
   height: 48px;
-  font: 22px/1 var(--font-sans);
+  font: 500 var(--font-title) / 1 var(--font-sans);
   margin-bottom: 10px;
-  border-radius: 50%;
-  box-shadow: none;
 }
 
-.workspace-rail .rail-being:hover:not(:disabled) {
-  background: var(--selected);
+.workspace-rail .rail-being:is(:hover, :focus-visible):not(:disabled, :active) {
+  background: color-mix(in srgb, var(--rail-surface), var(--text) var(--overlay-hover-strength));
 }
 
 .rail-button {
@@ -687,6 +574,17 @@ html[data-platform='darwin'] .workspace-stage .topbar {
 
 .rail-links {
   position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--rail-icon-gap);
+  width: 100%;
+  min-height: 0;
+  padding-block: 4px;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
 }
 
 .rail-links[data-sorting]::before {
@@ -716,7 +614,7 @@ html[data-platform='darwin'] .workspace-stage .topbar {
   z-index: 2;
   transition: none;
   background: var(--control);
-  box-shadow: 0 3px 10px #00000012;
+  box-shadow: var(--panel-shadow);
 }
 
 body:has(.rail-links[data-sorting]) .rail-tooltip {
@@ -742,8 +640,8 @@ body:has(.rail-links[data-sorting]) .rail-tooltip {
   width: 6px;
   height: 6px;
   background: var(--green);
-  border-radius: 50%;
-  border: 1px solid var(--bg);
+  border-radius: var(--radius-circle);
+  border: 1px solid var(--rail-surface);
 }
 
 .rail-tooltip {
@@ -753,9 +651,7 @@ body:has(.rail-links[data-sorting]) .rail-tooltip {
 
 /* stylelint-disable-next-line selector-class-pattern -- Shared global component selector. */
 .rail-tooltip .warm-tooltip__box {
-  box-shadow:
-    0 10px 28px #00000024,
-    0 2px 6px #0000000a;
+  box-shadow: var(--popover-shadow);
 }
 
 /* stylelint-disable-next-line selector-class-pattern -- Shared global component selector. */
@@ -792,33 +688,6 @@ body:has(.rail-links[data-sorting]) .rail-tooltip {
   max-width: calc(100% - 396px);
 }
 
-.chat-session-panel {
-  max-width: calc(100% - 48px);
-  border: 0;
-  outline: 1px solid var(--panel-border);
-  outline-offset: -1px;
-  border-radius: var(--panel-radius);
-}
-
-.chat-session-panel[data-pinned='false'] {
-  inset: 48px auto auto 0;
-  max-height: calc(100% - 64px);
-  height: min(560px, calc(100% - 64px));
-  box-shadow: var(--popover-shadow);
-}
-
-.chat-session-panel[data-pinned='true'] {
-  --resize-gap: var(--panel-gap);
-
-  position: relative;
-  order: -1;
-  flex-shrink: 0;
-  inset: auto;
-  margin-right: var(--panel-gap);
-  max-width: 40cqw;
-  box-shadow: none;
-}
-
 .workspace-stage:has(> .workspace-content) {
   flex-direction: row;
 }
@@ -836,36 +705,8 @@ body:has(.rail-links[data-sorting]) .rail-tooltip {
     }
 
     .workspace-body {
-      background: light-dark(rgb(246 246 246 / 78%), rgb(26 26 26 / 62%));
+      background: color-mix(in srgb, var(--workspace-frame) 78%, transparent);
     }
-  }
-
-  @container stage (width > 700px) {
-    html[data-platform='darwin'] .chat-session-panel[data-pinned='true'] {
-      background: transparent;
-      outline-color: transparent;
-    }
-  }
-}
-
-@container stage (max-width: 700px) {
-  .chat-session-panel[data-pinned='true'] {
-    position: absolute;
-    inset: 0 auto 0 0;
-    margin-right: 0;
-    max-width: calc(100% - 16px);
-    box-shadow: var(--popover-shadow);
-  }
-
-  @media (prefers-reduced-transparency: no-preference) {
-    html[data-platform='darwin'] .chat-session-panel[data-pinned='true'] {
-      background: light-dark(rgb(246 246 246 / 78%), rgb(26 26 26 / 80%));
-      backdrop-filter: blur(50px);
-    }
-  }
-
-  .chat-session-panel > [data-slot='panel-resize-handle'] {
-    display: none;
   }
 }
 

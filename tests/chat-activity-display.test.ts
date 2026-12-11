@@ -12,6 +12,7 @@ it.each([
   ['queued','queued','1 项排队中'], ['running','running','1 项运行中'], ['done','done','全部完成'],
   ['cancelled','stopped','1 项已停止'], ['interrupted','stopped','1 项已停止'],
   ['failed','failed','1 项失败'], ['timeout','timeout','1 项超时'], ['budget_exhausted','budget_exhausted','1 项预算用尽'],
+  ['unknown','unknown','1 项状态待确认'],
 ] as const)('distinguishes delegated %s in its compact entry', (status, displayStatus, label) => {
   const html=renderToStaticMarkup(createElement(ChatActivity,{run:{...run,scheduling:{hint:'',tasks:[
     {id:'child',sceneId:'a',createdAt:1,status},
@@ -20,6 +21,21 @@ it.each([
   expect(html).toContain(label);
   expect(html).toContain('run-subagent-mark');
   expect(html).not.toContain('run-delegation-label');
+});
+it.each(['done', 'running', 'queued', 'failed', 'cancelled', 'timeout', 'budget_exhausted'] as const)('never hides an unconfirmed child beside a %s child', status => {
+  const html = renderToStaticMarkup(createElement(ChatActivity, {run: {...run, scheduling: {hint: '', tasks: [
+    {id: 'unconfirmed', sceneId: 'a', createdAt: 1, status: 'unknown'},
+    {id: 'other', sceneId: 'a', createdAt: 2, status},
+  ]}}, onOpenSubagents: () => {}}));
+  expect(html).toContain('1 项状态待确认');
+  expect(html).not.toContain('全部完成');
+});
+it('keeps a failed child visible while another child is running', () => {
+  const html = renderToStaticMarkup(createElement(ChatActivity, {run: {...run, scheduling: {hint: '', tasks: [
+    {id: 'active', sceneId: 'a', createdAt: 1, status: 'running'},
+    {id: 'failed', sceneId: 'a', createdAt: 2, status: 'failed'},
+  ]}}, onOpenSubagents: () => {}}));
+  expect(html).toContain('1 项运行中 · 1 项失败');
 });
 it.each([true, false])('exposes delegated work even when reasoning visibility is %s', showDetails => {
   const delegated: Run = {...run, scheduling: { hint: '', tasks: [
@@ -106,12 +122,13 @@ it.each(['error','timeout','stopped'] as const)('retires an older %s notice when
   const detailed = renderToStaticMarkup(createElement(ChatActivity,{run:previous,showDetails:true,superseded:true}));
   expect(detailed).toContain('用时 1 分钟 13 秒');
   expect(detailed).toContain('class="run-icon" aria-hidden="true"');
-  expect(detailed).not.toContain('1 次失败');
+  expect(detailed).not.toContain('1 次工具调用失败');
   expect(detailed).not.toContain('旧轮次异常');
   expect(detailed).toContain('report.html');
   const quiet = renderToStaticMarkup(createElement(ChatActivity,{run:previous,showDetails:false,superseded:true}));
   expect(quiet).not.toContain('chat-status-row');
-  expect(quiet).toContain('1 次工具调用失败');
+  expect(quiet).toContain('<details class="run-activity"');
+  expect(quiet).not.toContain('1 次工具调用失败');
   expect(quiet).not.toContain('旧轮次异常');
   expect(quiet).toContain('report.html');
   expect(previous.outcome).toBe(status);

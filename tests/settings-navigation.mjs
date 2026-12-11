@@ -15,8 +15,7 @@ try {
   });
   browser=await chromium.launch({channel:'chrome',headless:true});
   const page=await browser.newPage({viewport:{width:1440,height:960},reducedMotion:'reduce'});
-  await page.goto(origin);
-  await page.locator('#chat-frame').waitFor();
+  await page.goto(origin + '/?startup=loading');
   const settings=page.locator('#client-settings-dialog');
   const assertAlignedPage = async () => {
     const panel = settings.locator('.settings-inline-body > [role="tabpanel"]:not([hidden])');
@@ -29,16 +28,56 @@ try {
     const title = await settings.locator('.settings-page-title').textContent();
     assert.ok(offsets.every(offset => Math.abs(offset) < 1), `${title} fills the shared settings content area: ${offsets}`);
   };
-  for (const startup of ['loading', 'error', 'loading']) {
-    await page.evaluate(value => { fixtureApp.startup = value; fixtureApp.changed(); }, startup);
+  const assertStartupShortcuts = async () => {
     await page.locator('#startup-screen').waitFor({ state: 'visible' });
     assert.equal(await page.locator('.rail-settings-menu,.rail-update').count(), 0);
     await page.keyboard.press('Meta+,');
     await page.keyboard.press('Control+,');
     assert.equal(await settings.isVisible(), false, 'Startup must not open settings through shortcuts');
-  }
-  await page.evaluate(() => { fixtureApp.startup = 'ready'; fixtureApp.changed(); });
+  };
+  await assertStartupShortcuts();
+  await page.evaluate(() => {
+    fixtureApp.startup = 'error';
+    fixtureApp.changed();
+    const retry = new Promise(resolve => { window.finishStartup = resolve; });
+    fixtureApp.api.snapshot = async () => { await retry; return fixtureApp.snapshot; };
+    fixtureApp.api.takeNotificationTarget = async () => null;
+  });
+  await page.getByRole('button', {name: '重试'}).waitFor();
+  await assertStartupShortcuts();
+  await page.getByRole('button', {name: '重试'}).click();
+  await page.locator('#startup-screen[aria-busy="true"]').waitFor();
+  await assertStartupShortcuts();
+  await page.evaluate(() => window.finishStartup());
   await page.locator('#options-trigger').waitFor({ state: 'visible' });
+  assert.equal(await settings.isVisible(), false, 'Finishing startup must not replay startup shortcuts');
+  for (const [button, route] of [['Being 连接', 'connection'], ['检查本机连接', 'portal'], ['管理应用连接', 'apps']]) {
+    await page.locator('#options-trigger').click();
+    await page.locator('#options-help').click();
+    await page.locator('#open-getting-started').click();
+    const guide = page.getByRole('dialog', {name: '连接与使用指南'});
+    await guide.waitFor();
+    assert.equal(await page.locator('dialog[open]').count(), 1);
+    if (route === 'connection') {
+      await mkdir('test-results', {recursive: true});
+      await page.screenshot({path: 'test-results/getting-started-wide.png'});
+      await page.setViewportSize({width: 435, height: 746});
+      assert.equal(await guide.evaluate(node => node.scrollWidth > node.clientWidth), false);
+      await guide.getByRole('button', {name: '连接诊断', exact: true}).scrollIntoViewIfNeeded();
+      const action = await guide.getByRole('button', {name: '连接诊断', exact: true}).boundingBox();
+      assert.ok(action.y >= 0 && action.y + action.height <= 746, 'Last guide action stays reachable on a small screen');
+      await page.screenshot({path: 'test-results/getting-started-narrow.png'});
+      await page.setViewportSize({width: 1440, height: 960});
+    }
+    await guide.getByRole('button', {name: button, exact: true}).click();
+    await guide.waitFor({state: 'detached'});
+    await settings.waitFor();
+    assert.equal(await page.evaluate(() => fixtureApp.settingsRoute), route);
+    assert.equal(await page.locator('dialog[open]').count(), 1, 'Guide closes before opening settings');
+    await page.keyboard.press('Escape');
+    await settings.waitFor({state: 'hidden'});
+    await page.locator('.client-settings-backdrop').waitFor({state: 'detached'});
+  }
   await page.evaluate(()=>fixtureApp.openConnectionSettings('portal'));
   // Finish the dialog's initial focus/layout effects before testing manual Tab navigation.
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -50,15 +89,43 @@ try {
   assert(await filteredTab.evaluate(el => el === document.activeElement));
   await page.keyboard.press('Enter');
   await settings.getByRole('tab', { name: 'Portal', exact: true }).click();
-  await settings.getByRole('button',{name:'本机配置 名称、工作目录、后台常驻与工具权限',exact:true}).click();
+  await settings.getByRole('button',{name:'本机配置',exact:true}).click();
   await settings.locator('#workspace-input').fill('/fixture/retained-draft');
   await settings.getByRole('tab',{name:'外观与阅读',exact:true}).click();
   await assertAlignedPage();
+  const sceneCreation = settings.getByRole('switch',{name:'启用对话创建',exact:true});
+  const sceneName = settings.getByRole('textbox',{name:'对话名称'});
+  const scenePicker = page.locator('#client-main button[aria-label="查看历史对话"]');
+  const sceneMenu = page.locator('#client-main [popover][aria-label="对话列表"]');
+  const historyGroup = sceneMenu.locator('[aria-label="历史对话"]');
+  const createSceneOption = historyGroup.locator('button').filter({hasText:'新建对话'});
+  assert.equal(await sceneCreation.isChecked(),false);
+  assert.equal(await sceneName.count(),0);
+  assert.equal(await createSceneOption.count(),0);
+  await sceneCreation.check();
+  assert.equal(await page.evaluate(()=>localStorage.getItem('beings:scene-creation')),'true');
+  await createSceneOption.waitFor({state:'attached'});
+  assert.equal((await historyGroup.locator('button').first().textContent()).trim(),'新建对话');
+  assert.equal(await scenePicker.innerText(),'日常对话');
+  assert.equal(await sceneName.count(),0);
+  await sceneCreation.uncheck();
+  assert.equal(await page.evaluate(()=>localStorage.getItem('beings:scene-creation')),'false');
+  await createSceneOption.waitFor({state:'detached'});
   await settings.getByRole('tab',{name:'Portal',exact:true}).click();
-  await settings.getByRole('button',{name:'本机配置 名称、工作目录、后台常驻与工具权限',exact:true}).click();
+  await settings.getByRole('button',{name:'本机配置',exact:true}).click();
   assert.equal(await settings.locator('#workspace-input').inputValue(),'/fixture/retained-draft');
   await settings.getByRole('tab',{name:'模型',exact:true}).click();
-  await settings.getByRole('button',{name:'subagent',exact:true}).click();
+  await settings.getByRole('tab',{name:'subagent',exact:true}).click();
+  const subagentOverview=settings.getByRole('region',{name:'当前 subagent 模型'});
+  await subagentOverview.getByRole('heading',{name:'local-fixture',exact:true}).waitFor();
+  await mkdir('test-results',{recursive:true});
+  await page.screenshot({path:'test-results/settings-model-overview-wide.png'});
+  await page.setViewportSize({width:435,height:746});
+  assert.equal(await settings.evaluate(n=>n.scrollWidth>n.clientWidth),false);
+  await page.screenshot({path:'test-results/settings-model-overview-narrow.png'});
+  await page.setViewportSize({width:1440,height:960});
+  await subagentOverview.getByRole('button',{name:'更换',exact:true}).click();
+  await settings.getByRole('heading',{name:'更换 subagent 模型',exact:true}).waitFor();
   await settings.locator('#subagent-source').selectOption('custom');
   await settings.locator('#subagent-custom-model').fill('inline-model-draft');
   await mkdir('test-results',{recursive:true});
@@ -67,13 +134,13 @@ try {
   assert.equal(await settings.evaluate(n=>n.scrollWidth>n.clientWidth),false);
   await page.screenshot({path:'test-results/settings-model-subpage-narrow.png'});
   await page.setViewportSize({width:1440,height:960});
-  await settings.getByRole('button',{name:'Being 模型',exact:true}).click();
-  await settings.getByRole('button',{name:'subagent',exact:true}).click();
+  await settings.getByRole('tab',{name:'Being 模型',exact:true}).click();
+  await settings.getByRole('tab',{name:'subagent',exact:true}).click();
   assert.equal(await settings.locator('#subagent-custom-model').inputValue(),'inline-model-draft');
   assert.equal(await page.evaluate(()=>fixtureApp.form.workspace),'/fixture/retained-draft', 'Independent model editing preserves the Portal draft');
   assert.equal(await page.locator('dialog[open]').count(),1);
   await settings.getByRole('tab',{name:'Portal',exact:true}).click();
-  await settings.getByRole('button',{name:'本机配置 名称、工作目录、后台常驻与工具权限',exact:true}).click();
+  await settings.getByRole('button',{name:'本机配置',exact:true}).click();
   await settings.locator('#workspace-input').waitFor({state:'visible'});
   assert.equal(await page.locator('dialog[open]').count(),1,'Returning must preserve the single settings dialog');
   assert.equal(await settings.locator('#workspace-input').inputValue(),'/fixture/retained-draft');
@@ -99,13 +166,40 @@ try {
   await page.keyboard.press('Escape');
   await settings.getByRole('button',{name:'放弃并关闭',exact:true}).click();
   await settings.waitFor({state:'hidden'});
+  await page.evaluate(() => {
+    const app = window.fixtureApp;
+    app.setSceneCreationEnabled(true);
+    app.api.changeChatSession = async (operation, name, endpoint) => {
+      if (operation !== 'create' || endpoint !== app.snapshot.settings.endpoint) throw new Error('场景操作错误。');
+      const chatScene = {scene_id:'new-scene',scene_meta:{scene_label:name,client:'portal-desktop'}};
+      return {...app.snapshot,chatScene,chatSessions:[...app.snapshot.chatSessions,chatScene]};
+    };
+  });
+  const createScene = page.getByRole('dialog',{name:'新建对话'});
+  await scenePicker.click();
+  await createSceneOption.click();
+  await createScene.getByRole('button',{name:'取消'}).click();
+  assert.equal(await scenePicker.innerText(),'日常对话');
+  await scenePicker.click();
+  await createSceneOption.click();
+  await createScene.getByRole('textbox',{name:'对话名称'}).fill('发布讨论');
+  await createScene.getByRole('button',{name:'新建对话',exact:true}).click();
+  await createScene.waitFor({state:'detached'});
+  assert.equal(await scenePicker.innerText(),'发布讨论');
+  assert.equal((await historyGroup.locator('button').first().textContent()).trim(),'新建对话');
+  assert.equal(await createSceneOption.locator('svg').count(),1);
+  assert.notEqual(await createSceneOption.evaluate(button=>getComputedStyle(button).backgroundColor),
+    await historyGroup.locator('[data-scene-id="new-scene"]').evaluate(button=>getComputedStyle(button).backgroundColor));
+  await page.evaluate(()=>fixtureApp.setSceneCreationEnabled(false));
+  await createSceneOption.waitFor({state:'detached'});
+  assert.equal(await scenePicker.innerText(),'发布讨论');
   // Each destination replaces only the right-hand page of the same native modal.
   await page.evaluate(()=>fixtureApp.openClientSettings());
   await settings.getByRole('tab',{name:'通用',exact:true}).click();
   await assertAlignedPage();
   const frame=await settings.boundingBox();
   await page.evaluate(()=>{window.settingsOpenMutations=0;window.settingsObserver=new MutationObserver(records=>settingsOpenMutations+=records.length);settingsObserver.observe(document.querySelector('#client-settings-dialog'),{attributes:true,attributeFilter:['open']});});
-  await settings.getByRole('button',{name:'通知设置 桌面通知、私信、围炉与场景提醒',exact:true}).click();
+  await settings.getByRole('button',{name:'通知设置 桌面通知、私信、围炉与对话提醒',exact:true}).click();
   assert.equal(await settings.locator('.settings-page-title').innerText(),'通知设置');
   await assertAlignedPage();
   assert.equal(await settings.locator('#notification-enabled').isVisible(),true);
@@ -187,26 +281,43 @@ try {
   await page.evaluate(()=>{
     window.savedSubagentMode=false;
     fixtureApp.api.subagentStatus=async()=>({enabled:true,inheritModel:savedSubagentMode,configured:true,provider:'openai',model:'fixture',thinking:'medium',apiKeyConfigured:true,ready:true,health:'ok',message:''});
+    fixtureApp.api.subagentConfig=async()=>({enabled:true,inherit_model:savedSubagentMode,provider:'openai',model:'fixture',thinking:'medium',api_key_configured:true});
     fixtureApp.api.save=async form=>{savedSubagentMode=form.subagentInherit;return fixtureApp.snapshot;};
     fixtureApp.openConnectionSettings('subagent');
   });
-  await settings.getByRole('button',{name:'subagent',exact:true}).click();
+  await settings.getByRole('tab',{name:'subagent',exact:true}).click();
+  const current=settings.getByRole('region',{name:'当前 subagent 模型'});
+  const change=()=>current.getByRole('button',{name:'更换',exact:true}).click();
   const source=settings.locator('#subagent-source');
-  await page.waitForFunction(()=>document.querySelector('#subagent-source')?.value==='custom');
+  let formerMode='custom';
   for(const mode of ['inherit','custom']) {
+    await change();
+    assert.equal(await source.inputValue(),formerMode);
     await source.selectOption(mode);
+    if(mode==='custom') {
+      await settings.getByLabel('服务商',{exact:true}).selectOption('openai');
+      await settings.getByLabel('模型名称',{exact:true}).fill('fixture');
+    }
     await settings.getByRole('button',{name:'验证并应用 subagent 配置',exact:true}).click();
     await settings.getByText('模型验证成功，已应用并重启 Portal。',{exact:true}).waitFor();
     assert.equal(await page.evaluate(()=>savedSubagentMode),mode==='inherit');
-    assert.equal(await source.inputValue(),mode);
+    assert.equal(await source.count(),0);
     assert.equal(await settings.isVisible(),true);
+    formerMode=mode;
   }
   await page.evaluate(()=>{fixtureApp.api.save=async()=>{throw new Error('保存失败测试');};});
+  await change();
   await source.selectOption('inherit');
   await settings.getByRole('button',{name:'验证并应用 subagent 配置',exact:true}).click();
   await settings.getByText('保存失败测试',{exact:true}).waitFor();
   assert.equal(await source.inputValue(),'inherit','A failed save retains the model draft');
   assert.equal(await page.evaluate(()=>savedSubagentMode),false);
+  await settings.getByRole('button',{name:'取消',exact:true}).click();
+  await current.getByRole('heading',{name:'fixture',exact:true}).waitFor();
+  await page.keyboard.press('Escape');
+  await page.evaluate(()=>fixtureApp.openSubagentSettings());
+  await current.getByRole('heading',{name:'fixture',exact:true}).waitFor();
+  assert.equal(await source.count(),0);
   console.log('PASS: draft navigation/discard, independent subagent validation and failed-save drafts, shared second-level pages and stable modal geometry, Town shared settings, keyboard tabs, closed-browser zero IPC and modal visibility.');
 } finally {
   await browser?.close();

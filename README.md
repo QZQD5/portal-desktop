@@ -28,6 +28,7 @@ Portal Desktop is an open-source desktop client built with **React, TypeScript, 
 The main view centers on one Being conversation. Search, model, connection, and local settings live in the overflow menu. Town content opens in a reading panel while preserving the current draft.
 
 - **Open original Loom**: open the configured Being's original website in the embedded browser.
+- **Connection and usage guide**: open **对话与帮助 → 连接与使用指南** (Conversation and help → Connection and usage guide) for connection credentials, local Portal requirements, application authorization, and direct links to the relevant settings. Local readiness without confirmed cloud connectivity is shown as unconfirmed; unknown delegated-task states are never counted as completed.
 - **About the Town**: open [beings.town](https://beings.town/) without connecting a Being first.
 - **Resize the split**: drag the divider, double-click to restore the default ratio, or adjust it with the keyboard.
 - **Connection diagnostics**: inspect the version, build identifier, and Being / Town / Portal status. Exported reports omit conversation text, credentials, and engine logs.
@@ -237,7 +238,7 @@ Use [Issues](https://github.com/d5z/portal-desktop/issues) for bug reports and p
 3. For code changes, run type checks and relevant tests. For UI changes, include screenshots or a recording and the validation environment. Documentation-only changes need link, command, and example checks.
 4. Explain the problem, behavior change, validation results, and untested platforms in the PR. Update affected documentation, keep both README languages aligned, and distinguish plans from completed work.
 
-Bug reports should include the client version/build identifier, OS and architecture, reproduction steps, and expected and actual behavior. A redacted diagnostic report can help. Do not commit real connection links, tokens, private conversations, personal Portal configuration, Kit secrets, or build artifacts. Portal compatibility changes belong on `codex/portal-desktop-compat`; follow [UPSTREAM.md](UPSTREAM.md) before updating the client submodule reference.
+Bug reports should include the client version/build identifier, OS and architecture, reproduction steps, and expected and actual behavior. A redacted diagnostic report can help. Do not commit real connection links, tokens, private conversations, personal Portal configuration, Kit secrets, or build artifacts. Publish Portal compatibility changes in the integration fork before updating the client submodule reference. See [UPSTREAM.md](UPSTREAM.md).
 
 ## License and acknowledgments
 

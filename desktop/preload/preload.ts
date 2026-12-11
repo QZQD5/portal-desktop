@@ -1,7 +1,8 @@
+import { needsNamedMedium } from '../shared/subagent-model';
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { DesktopAPI, PortalState, TownLiveState } from '../shared/types';
 import type { VoiceSpeakerUpdate } from '../shared/voice';
-import { HOME_ORIGIN, CONNECTOR_NETWORK_METHODS, connectorNetworkPath, homeKitBundlePath } from '../shared/home';
+import { resolveHomeResource, CONNECTOR_NETWORK_METHODS, connectorNetworkPath, homeKitBundlePath } from '../shared/home';
 
 async function connectorRequest(operation: keyof typeof CONNECTOR_NETWORK_METHODS, ...args: unknown[]): Promise<any> {
   const key = await ipcRenderer.invoke('beings:home-connector-network-key');
@@ -27,16 +28,19 @@ async function connectorRequest(operation: keyof typeof CONNECTOR_NETWORK_METHOD
   if (!response.ok && !(operation === 'lifecycle' && response.status === 409 && value?.accepted === false)) {
     throw new Error(typeof value?.error === 'string' ? value.error : `Connector 请求失败（HTTP ${response.status}）。`);
   }
+  const icon = (url: string | null | undefined) => {
+    if (!url) return null;
+    try { return resolveHomeResource(url).href; } catch { return null; }
+  };
   if (operation === 'catalog' || operation === 'legacy-catalog') {
     const page = value as import('../shared/home').HomeConnectorCatalogPage;
     if (!page || !Array.isArray(page.items)) throw new Error('统一应用目录响应无效。');
-    return { ...page, items: page.items.map(item => ({ ...item, icon_url: item.icon_url ? URL.parse(item.icon_url, HOME_ORIGIN)?.href ?? null : item.icon_url ?? null })) };
+    return { ...page, items: page.items.map(item => ({ ...item, icon_url: icon(item.icon_url) })) };
   }
   if (operation === 'app-detail') {
     const detail = value as import('../shared/home').HomeAppDetail;
     if (!detail?.app || !['cloud_connector', 'local_kit'].includes(detail.kind) ||
         (detail.kind === 'local_kit' ? !detail.local_kit || !Array.isArray(detail.local_kit.tools) : !detail.connector || !Array.isArray(detail.connector.accounts) || !Array.isArray(detail.connector.methods))) throw new Error('统一应用详情响应无效。');
-    const icon = (url: string | null | undefined) => url ? URL.parse(url, HOME_ORIGIN + '/')?.href ?? null : null;
     detail.app.icon_url = icon(detail.app.icon_url);
     if (detail.kind === 'cloud_connector') detail.connector.icon_url = icon(detail.connector.icon_url);
     return detail;
@@ -64,6 +68,10 @@ const api: DesktopAPI = {
     },
   },
   home: {
+    connectorResources: {
+      context: () => ipcRenderer.invoke('beings:home-connector-context'),
+      access: () => ipcRenderer.invoke('beings:home-connector-network-key'),
+    },
     connectors: {
       catalog: query => connectorRequest('catalog', query),
       localKitHistory: after => connectorRequest('local-kit-history', after),
@@ -159,8 +167,8 @@ const api: DesktopAPI = {
     },
   },
   platform: process.platform,
-  changeChatSession: (operation, value, endpoint, sceneId) => ipcRenderer.invoke('beings:chat-session', operation, value, endpoint, sceneId),
-  prepareChatScene: (endpoint, sceneId, requestId) => ipcRenderer.invoke('beings:prepare-chat-scene', endpoint, sceneId, requestId),
+  changeChatSession: (operation, value, endpoint) => ipcRenderer.invoke('beings:chat-session', operation, value, endpoint),
+  prepareChatScene: (endpoint, sceneId, requestId, text) => ipcRenderer.invoke('beings:prepare-chat-scene', endpoint, sceneId, requestId, text),
   clientStartup: enabled => ipcRenderer.invoke('beings:client-startup', enabled),
   notifications: patch => ipcRenderer.invoke('beings:notifications', patch),
   testNotification: () => ipcRenderer.invoke('beings:notification-test'),
@@ -178,6 +186,20 @@ const api: DesktopAPI = {
   copyImage: (data, mime) => ipcRenderer.invoke('beings:clipboard-image', data, mime),
   editChat: command => ipcRenderer.invoke('beings:chat-edit', command),
   editSelection: command => ipcRenderer.invoke('beings:selection-edit', command),
+  floatingComposer: enabled => ipcRenderer.invoke('beings:floating-composer', enabled),
+  layoutFloatingComposer: (expanded, height) => ipcRenderer.invoke('beings:floating-composer-layout', expanded, height),
+  moveFloatingComposer: (dx, dy) => ipcRenderer.invoke('beings:floating-composer-move', dx, dy),
+  showFloatingComposerChat: () => ipcRenderer.invoke('beings:floating-composer-show-chat'),
+  onFloatingComposerPlacement: callback => {
+    const listener = (_event: unknown, placement: import('../shared/types').FloatingComposerPlacement) => callback(placement);
+    ipcRenderer.on('beings:floating-composer-placement', listener);
+    return () => ipcRenderer.removeListener('beings:floating-composer-placement', listener);
+  },
+  onFloatingComposerClosed: callback => {
+    const listener = () => callback();
+    ipcRenderer.on('beings:floating-composer-closed', listener);
+    return () => ipcRenderer.removeListener('beings:floating-composer-closed', listener);
+  },
   browserAction: action => ipcRenderer.invoke('beings:browser-action', action),
   browserBounds: bounds => ipcRenderer.invoke('beings:browser-bounds', bounds),
   onBrowser: callback => {
@@ -196,6 +218,8 @@ const api: DesktopAPI = {
     return () => ipcRenderer.removeListener('beings:update-state', listener);
   },
   appearance: theme => ipcRenderer.invoke('beings:appearance', theme),
+  desktopTheme: change => ipcRenderer.invoke('beings:desktop-theme', change),
+  exportDesktopTheme: (variant, palette) => ipcRenderer.invoke('beings:export-desktop-theme', variant, palette),
   town: query => ipcRenderer.invoke('beings:town', query),
   townLive: () => ipcRenderer.invoke('beings:town-live'),
   reconnectTown: () => ipcRenderer.invoke('beings:town-reconnect'),
@@ -229,14 +253,20 @@ const api: DesktopAPI = {
   snapshot: () => ipcRenderer.invoke('beings:snapshot'),
   save: async input => {
     if (input.subagentInherit === undefined && !input.subagentSetup) return ipcRenderer.invoke('beings:save', input);
-    const { key, url, body } = await ipcRenderer.invoke('beings:subagent-network-prepare', input);
-    const response = await fetch(url, {
-      method: 'POST', credentials: 'omit', cache: 'no-store',
-      headers: { 'Content-Type': 'application/json', 'X-Subagent-Access': key },
-      body,
-    });
+    const submit = async (namedMedium = false) => {
+      const { key, url, body } = await ipcRenderer.invoke('beings:subagent-network-prepare', input, namedMedium);
+      const response = await fetch(url, {
+        method: 'POST', credentials: 'omit', cache: 'no-store',
+        headers: { 'Content-Type': 'application/json', 'X-Subagent-Access': key }, body,
+      });
+      return { key, response, body };
+    };
+    let { key, response, body } = await submit();
+    if (response.status === 400 && needsNamedMedium(body, await response.clone().text())) {
+      ({ key, response } = await submit(true));
+    }
     // DevTools retains the original response; the form displays the safe summary.
-    if (!response.ok && response.headers.has('X-Subagent-Error')) {
+    if (response.headers.has('X-Subagent-Error')) {
       await response.arrayBuffer();
       throw new Error(decodeURIComponent(response.headers.get('X-Subagent-Error')!));
     }
@@ -249,6 +279,23 @@ const api: DesktopAPI = {
   },
   toolApprovalPending: () => ipcRenderer.invoke('beings:tool-approval-pending'),
   answerToolApproval: (id, allowed) => ipcRenderer.invoke('beings:tool-approval-answer', id, allowed),
+  prepareWorkSessionDirectory: (endpoint, sceneId, executor) => ipcRenderer.invoke('beings:work-session-directory', endpoint, sceneId, executor),
+  onWorkChanged: callback => {
+    const listener = (_event: unknown, endpoint: string) => callback(endpoint);
+    ipcRenderer.on('beings:work-changed', listener);
+    return () => ipcRenderer.removeListener('beings:work-changed', listener);
+  },
+  onChatSessionsChanged: callback => {
+    const listener = (_event: unknown, endpoint: string, open: boolean) => callback(endpoint, open);
+    ipcRenderer.on('beings:chat-sessions-changed', listener);
+    return () => ipcRenderer.removeListener('beings:chat-sessions-changed', listener);
+  },
+  onWorkBlockersChanged: callback => {
+    const listener = () => callback();
+    ipcRenderer.on('beings:work-blockers-changed', listener);
+    return () => ipcRenderer.removeListener('beings:work-blockers-changed', listener);
+  },
+  setToolApprovalMode: (id, mode) => ipcRenderer.invoke('beings:tool-approval-mode', id, mode),
   onToolApproval: callback => {
     const listener = (_event: unknown, value: import('../shared/security').ToolApprovalView | null) => callback(value);
     ipcRenderer.on('beings:tool-approval', listener);

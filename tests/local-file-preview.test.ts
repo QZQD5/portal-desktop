@@ -56,7 +56,7 @@ describe('local preview capabilities', () => {
     const showItem = vi.fn();
     const file = path.join(workspace, '奇门遁甲 demo.html');
     await writeFile(file, 'a'.repeat(2 * 1024 * 1024 + 1));
-    expect(await previews.available([file])).toEqual([false]);
+    expect(await previews.available([file])).toEqual(['too-large']);
     expect(await previews.reveal(pathToFileURL(file).href, showItem)).toEqual({ ok: true });
     expect(showItem).toHaveBeenLastCalledWith(await realpath(file));
     await writeFile(path.join(workspace, 'config.toml'), '');
@@ -78,9 +78,9 @@ describe('local preview capabilities', () => {
     const broken = process.platform === 'win32' ? 'broken/missing.html' : 'broken.html';
     await symlink(path.join(workspace, process.platform === 'win32' ? 'missing-dir' : 'missing.html'),
       path.join(workspace, process.platform === 'win32' ? 'broken' : broken), process.platform === 'win32' ? 'junction' : 'file');
-    expect(await previews.available(['exists.html','missing.html','folder.html','.portal-connection.url','large.txt',broken,'https://example.com/file.html'])).toEqual([true,false,false,false,false,false,false]);
+    expect(await previews.available(['exists.html','missing.html','folder.html','.portal-connection.url','large.txt',broken,'https://example.com/file.html'])).toEqual([true,'missing','invalid-path','unsupported','too-large','missing','invalid-path']);
     await rm(path.join(workspace,'exists.html'));
-    expect(await previews.available(['exists.html'])).toEqual([false]);
+    expect(await previews.available(['exists.html'])).toEqual(['missing']);
     await writeFile(path.join(workspace,'exists.html'),'New file');
     expect(await previews.available(['exists.html'])).toEqual([true]);
     await expect(previews.available(Array(65).fill('exists.html'))).rejects.toThrow();
@@ -103,17 +103,13 @@ describe('local preview capabilities', () => {
     await writeFile(path.join(workspace, 'index.html'), '<h1>Preview</h1>');
     await writeFile(path.join(workspace, 'style.css'), 'body{color:red}');
     await writeFile(path.join(workspace, 'private.json'), '{"secret":true}');
-    await writeFile(path.join(root, 'outside.html'), 'outside');
-    let escape = 'escape.html';
-    if (process.platform === 'win32') {
-      await mkdir(path.join(root, 'outside-assets'));
-      await writeFile(path.join(root, 'outside-assets', 'outside.html'), 'outside');
-      await symlink(path.join(root, 'outside-assets'), path.join(workspace, 'escape'), 'junction');
-      escape = 'escape/outside.html';
-    } else await symlink(path.join(root, 'outside.html'), path.join(workspace, escape));
+    const outside = path.join(root, 'outside');
+    await mkdir(outside);
+    await writeFile(path.join(outside, 'outside.html'), 'outside');
+    await symlink(outside, path.join(workspace, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
     const file = await previews.preview('index.html'); const base = file.url!.slice(0, file.url!.lastIndexOf('/') + 1);
     expect((await previews.resource(new Request(base + 'style.css'))).status).toBe(200);
-    for (const name of ['..%2Foutside.html', escape, 'private.json']) expect((await previews.resource(new Request(base + name))).status).toBe(403);
+    for (const name of ['..%2Foutside/outside.html', 'escape/outside.html', 'private.json']) expect((await previews.resource(new Request(base + name))).status).toBe(403);
     expect((await previews.resource(new Request(base + 'index.html', { method: 'POST' }))).status).toBe(405);
     expect((await previews.resource(new Request('beings://preview/unknown/index.html'))).status).toBe(404);
   });
@@ -124,5 +120,6 @@ describe('local preview capabilities', () => {
     await expect(previews.preview('large.txt')).rejects.toThrow('过大');
     await writeFile(path.join(workspace, 'app.exe'), 'fake');
     await expect(previews.preview('app.exe')).rejects.toThrow('暂不支持');
+    expect(await previews.available(['missing.html', 'large.txt', 'app.exe', 'https://example.com/a.html'])).toEqual(['missing', 'too-large', 'unsupported', 'invalid-path']);
   });
 });

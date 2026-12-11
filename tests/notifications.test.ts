@@ -139,7 +139,7 @@ it('notifies once on scene completion, excludes restored history and failures, a
   service.receiveSceneActivity(endpoint,{a:'done',b:'done',c:'error'});
   service.receiveSceneActivity(endpoint,{a:'done',b:'done',c:'error'});
   expect(created).toHaveLength(2);
-  expect(options.create).toHaveBeenCalledWith({title:'场景对话完成',body:'场景对话已处理完成，点击查看回复。'});
+  expect(options.create).toHaveBeenCalledWith({title:'对话完成',body:'对话已处理完成，点击查看回复。'});
   created[0].emit('click');
   expect(options.open).toHaveBeenCalledWith({channel:'scenes',sceneId:'a',endpoint});
   service.receiveSceneActivity(endpoint,{c:'thinking'});
@@ -176,14 +176,15 @@ it('opens the completed scene when its notification is clicked', async () => {
   expect(select).toHaveBeenCalledWith('select','finished');
   expect(model.view).toBe('chat');
 });
-it('forwards completion before the currently viewed scene is marked read', async () => {
-  const notifySceneActivity=vi.fn(async()=>{});
-  const model=new AppModel({notifySceneActivity} as unknown as DesktopAPI);
-  model.snapshot={settings:{endpoint:'https://example.test/alice'},chatScene:{scene_id:'a'}} as any;
-  model.setChatSceneActivity({a:'replying'});
-  model.setChatSceneActivity({a:'done'});
-  expect(notifySceneActivity).toHaveBeenLastCalledWith('https://example.test/alice',{a:'done'});
-  expect(model.chatSceneActivity.a).toBeUndefined();
+it.each(['all', 'current'] as const)('forwards completion before marking the viewed scene read in %s history', async scope => {
+  const notifySceneActivity = vi.fn(async () => {});
+  const model = new AppModel({ notifySceneActivity } as unknown as DesktopAPI);
+  model.snapshot = { settings: { endpoint: 'https://example.test/alice' }, chatScene: { scene_id: 'a' } } as any;
+  model.setChatHistoryScope(scope);
+  model.setChatSceneActivity({ a: 'replying', b: 'replying' });
+  model.setChatSceneActivity({ a: 'done', b: 'done' });
+  expect(notifySceneActivity).toHaveBeenLastCalledWith('https://example.test/alice', { a: 'done', b: 'done' });
+  expect(model.chatSceneActivity).toEqual({ b: 'done' });
 });
 it('does not suppress a second completed turn in the same scene within five seconds', async()=>{
   const {service,created}=await fixture();

@@ -10,7 +10,7 @@ import styles from './subagent-tasks.module.scss';
 
 const labels: Record<SceneTask['status'], string> = {
   queued: '排队中', running: '执行中', done: '已完成', failed: '执行失败',
-  cancelled: '已取消', interrupted: '已中断', budget_exhausted: '已达限额', timeout: '已超时',
+  cancelled: '已取消', interrupted: '已中断', unknown: '状态同步中', budget_exhausted: '已达限额', timeout: '已超时',
 };
 const activeStatuses = new Set<SceneTask['status']>(['running', 'queued']);
 
@@ -38,10 +38,11 @@ export function SubagentTasks({ app }: { app: AppModel }) {
   }, [app, app.view, endpoint, ids, snapshot, retry]);
   const tasks = snapshot && snapshot.endpoint === endpoint ? snapshot.tasks.filter(task => ids.includes(task.id)) : [];
   return ids.length && app.view === 'chat' ? <SubagentTaskPanel key={`${ids.join(',')}:${app.subagentSelectedTaskId || ''}`} initialSelectedId={app.subagentSelectedTaskId} tasks={tasks} details={details} error={error}
-    onRetry={() => setRetry(value => value + 1)} onClose={app.closeSubagentTasks} /> : null;
+    onWork={id => app.openWork(id)} onRetry={() => setRetry(value => value + 1)} onClose={app.closeSubagentTasks} /> : null;
 }
 
-export function SubagentTaskPanel({ tasks, details, error, onRetry, onClose, initialSelectedId }: {
+export function SubagentTaskPanel({ tasks, details, error, onRetry, onClose, initialSelectedId, onWork }: {
+  onWork?: (id?: string) => void;
   initialSelectedId?: string;
   tasks: SceneTask[]; details: SubagentTaskDetail[]; error: string; onRetry: () => void; onClose: () => void;
 }) {
@@ -52,7 +53,8 @@ export function SubagentTaskPanel({ tasks, details, error, onRetry, onClose, ini
   const active = tasks.filter(task => activeStatuses.has(task.status)).length;
   const failed = tasks.filter(task => ['failed', 'cancelled', 'interrupted', 'budget_exhausted', 'timeout'].includes(task.status)).length;
   const completed = tasks.filter(task => task.status === 'done').length;
-  const overviewStatus = active ? `${active} 个执行中` : failed ? `${failed} 个未完成` : tasks.length ? `${completed} 个已完成` : '等待状态同步';
+  const unknown = tasks.filter(task => task.status === 'unknown').length;
+  const overviewStatus = [active && `${active} 个执行中`, failed && `${failed} 个未完成`, unknown && `${unknown} 个状态待确认`, completed && `${completed} 个已完成`].filter(Boolean).join(' · ') || '等待状态同步';
   useEffect(() => {
     if (!active) return;
     const timer = setInterval(() => setNow(Date.now()), 1000);
@@ -68,7 +70,7 @@ export function SubagentTaskPanel({ tasks, details, error, onRetry, onClose, ini
   const selected = tasks.find(task => task.id === selectedId);
   const detail = details.find(item => item.taskId === selectedId);
   const steps = detail?.steps || [];
-  const resultStep = !selected || activeStatuses.has(selected.status) ? undefined : steps.filter(step => step.kind === 'message').at(-1);
+  const resultStep = !selected || activeStatuses.has(selected.status) || selected.status === 'unknown' ? undefined : steps.filter(step => step.kind === 'message').at(-1);
   const execution = steps.filter((step, index) => ['tool', 'tool-result', 'message', 'thinking'].includes(step.kind) && step !== resultStep && !(step.kind === 'tool-result' && steps.some(call => call.kind === 'tool' && call.callId === step.callId)) && !(step.kind === 'thinking' && steps[index - 1]?.kind === 'thinking'));
   const ordered = [...tasks].sort((a, b) => Number(activeStatuses.has(b.status)) - Number(activeStatuses.has(a.status)) || b.createdAt - a.createdAt);
   function elapsed(task: SceneTask) {
@@ -112,6 +114,7 @@ export function SubagentTaskPanel({ tasks, details, error, onRetry, onClose, ini
           <span>{elapsed(selected)}{selected.turns ? ` · ${selected.turns} 轮` : ''}</span>
         </div>
         <details className={styles.brief}><summary><span>任务说明</span><ActivityIcon name="chevron" /></summary><p>{steps.find(step => step.kind === 'started')?.input || selected.brief}</p></details>
+        {onWork && <button type="button" onClick={() => onWork(selected.id)}>在事项中继续对话</button>}
         {selected.error && <p className={styles.error} role="alert">{selected.error}</p>}
         <details className={styles.steps} aria-label="子智能体思考过程">
           <summary className={styles.processSummary}>

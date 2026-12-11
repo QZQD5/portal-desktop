@@ -203,6 +203,36 @@ it('still recovers a failed reader using the current stream identity', async () 
   } finally {f.runtime.dispose();}
 });
 
+it('delivers an addressed callback after the dispatch reply without another user turn', async () => {
+  const f = await fixture();
+  try {
+    await f.runtime.send('delegate this task');
+    await vi.advanceTimersByTimeAsync(20);
+    f.emit('content_block_delta', {scene_id:'room',delta:{text:'Accepted sub_123'}});
+    f.emit('message_stop', {scene_id:'room'});
+    f.closeStream();
+    f.setActive(null);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(f.state.streaming).toBe(false);
+
+    f.setActive({stream_id:'completion', origin:'callback', scene_id:null, finished:false, next_seq:4, events:[
+      {seq:1,event:'tool_use',data:{name:'portal_subagent_log',id:'lookup'}},
+      {seq:2,event:'tool_result',data:{tool_use_id:'lookup',content:'verified outcome'}},
+      {seq:3,event:'content_block_delta',data:{scene_id:'room',delta:{text:'The verified answer is 42.'}}},
+    ]});
+    await vi.advanceTimersByTimeAsync(10020);
+    f.setActive({stream_id:'completion', origin:'callback', scene_id:null, finished:true, next_seq:5, events:[
+      {seq:4,event:'message_stop',data:{scene_id:'room'}},
+    ]});
+    await vi.advanceTimersByTimeAsync(5000);
+    const replies = sceneItems(f.state.items, 'current', {sceneId:'room',strict:true}, false)
+      .flatMap(item => item.kind === 'message' && item.role === 'being' ? [item.text] : []);
+    expect(replies).toEqual(['Accepted sub_123', 'The verified answer is 42.']);
+    expect(f.posts).toHaveLength(1);
+    expect(f.state.streaming).toBe(false);
+  } finally { f.runtime.dispose(); }
+});
+
 it.each(['callback', 'beating'])('discovers SBS %s while idle, lets a room interrupt it, and routes its continuation back to that room', async origin => {
   const f = await fixture();
   try {
@@ -233,7 +263,7 @@ it.each(['callback', 'beating'])('discovers SBS %s while idle, lets a room inter
     await vi.advanceTimersByTimeAsync(500);
     expect(f.state.streaming).toBe(true);
     expect(f.state.sbsStreamingOrigin).toBeUndefined();
-    expect(f.state.items.find(i=>i.kind==='run' && !i.sceneId)).toMatchObject({end:expect.any(Number),label:'已切换到场景对话'});
+    expect(f.state.items.find(i=>i.kind==='run' && !i.sceneId)).toMatchObject({end:expect.any(Number),label:'已切换到当前对话'});
     expect(f.state.items.filter(i=>i.kind==='run' && !i.end)).toHaveLength(1);
     f.setActive({...active,next_seq:5,events:[
       {seq:4,event:'message_stop',data:{scene_id:'room'}},
@@ -370,6 +400,53 @@ it('keeps one activity record when a refreshed human stream finishes after repla
   } finally {f.runtime.dispose();}
 });
 
+it('keeps replaying a stream that makes progress beyond 30 minutes', async () => {
+  const f = await fixture();
+  try {
+    const active = {stream_id:'long-replay',origin:'human',finished:false,next_seq:2,events:[
+      {seq:1,event:'reasoning',data:{scene_id:'room',text:'first step'}},
+    ]};
+    f.setActive(active);
+    await vi.advanceTimersByTimeAsync(10020);
+    const run = f.state.items.find(item => item.kind === 'run');
+    expect(run).toBeDefined();
+    for (let seq = 2; seq <= 94; seq++) {
+      active.events = [{seq,event:'reasoning',data:{scene_id:'room',text:`step ${seq}`}}];
+      active.next_seq = seq + 1;
+      await vi.advanceTimersByTimeAsync(20000);
+    }
+    expect(f.state.streaming).toBe(true);
+    expect(f.state.items.filter(item => item.kind === 'run')).toEqual([run]);
+    f.setActive({...active,finished:true,next_seq:97,events:[
+      {seq:95,event:'content_block_delta',data:{scene_id:'room',delta:{text:'long replay answer'}}},
+      {seq:96,event:'message_stop',data:{scene_id:'room'}},
+    ]});
+    await vi.advanceTimersByTimeAsync(5500);
+    expect(f.state.streaming).toBe(false);
+    expect(f.state.items).toContainEqual(expect.objectContaining({kind:'message',text:'long replay answer'}));
+  } finally { f.runtime.dispose(); }
+});
+
+it('recovers from replay inactivity even when empty deltas keep arriving', async () => {
+  const f = await fixture();
+  const warnings = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const active = {stream_id:'idle-replay',origin:'human',finished:false,next_seq:2,events:[
+      {seq:1,event:'reasoning',data:{scene_id:'room',text:'first step'}},
+    ]};
+    f.setActive(active);
+    await vi.advanceTimersByTimeAsync(10020);
+    for (let seq = 2; seq <= 62; seq++) {
+      f.setActive({...active,next_seq:seq + 1,events:[
+        {seq,event:'content_block_delta',data:{scene_id:'room',delta:{text:''}}},
+      ]});
+      await vi.advanceTimersByTimeAsync(20000);
+    }
+    expect(warnings).toHaveBeenCalledWith('pollActiveStream: stalled past budget, falling back to history');
+    expect(f.fetcher.mock.calls.some(([url])=>new URL(url).pathname==='/api/stop')).toBe(false);
+  } finally { f.runtime.dispose(); }
+});
+
 it('does not reopen a completed replay when an older reconnect probe returns late', async () => {
   const f = await fixture();
   let resolve!: (response: Response) => void;
@@ -417,6 +494,26 @@ it('clears a stale open reader after server completion, reconciles the reply and
   } finally {f.runtime.dispose();}
 });
 
+it.each([null, {stream_id:'human-1', finished:true}])('keeps reading live SSE when the active snapshot gets ahead of the final reply (%j)', async active => {
+  const f = await fixture();
+  try {
+    await f.runtime.send('wait for the final frame');
+    await vi.advanceTimersByTimeAsync(20);
+    f.emit('tool_use', {scene_id:'room',id:'tool-1',name:'read'});
+    f.emit('tool_result', {scene_id:'room',tool_use_id:'tool-1',content:'done'});
+    await vi.advanceTimersByTimeAsync(60000);
+    f.setActive(active);
+    await vi.advanceTimersByTimeAsync(10020);
+    expect(f.state.streaming).toBe(true);
+    f.emit('content_block_delta', {scene_id:'room',delta:{text:'the delayed final reply'}});
+    f.emit('message_stop', {scene_id:'room'});
+    f.closeStream();
+    await vi.advanceTimersByTimeAsync(20);
+    expect(f.state.items.find(i=>i.kind==='run' && i.sceneId==='room')).toMatchObject({outcome:'done',replyConfirmed:true});
+    expect(f.state.items.filter(i=>i.kind==='message' && i.text==='the delayed final reply')).toHaveLength(1);
+  } finally {f.runtime.dispose();}
+});
+
 it.each(['', '/being/alice'])('ignores an idle response captured before a new send (API prefix: %s)', async apiPrefix => {
   const f = await fixture(apiPrefix);
   let resolve!: (response:Response)=>void;
@@ -450,11 +547,13 @@ it('releases a vanished stream with no reply after its bounded wait so another s
   const f = await fixture();
   try {
     await f.runtime.send('lost response'); await vi.advanceTimersByTimeAsync(20);
+    f.emit('content_block_delta',{scene_id:'room',delta:{text:'unfinished fragment'}});
     f.setActive(null);
-    await vi.advanceTimersByTimeAsync(311000);
+    await vi.advanceTimersByTimeAsync(341000);
     expect(f.state.streaming).toBe(false);
     expect(f.state.thinking).toBe(false);
     expect(f.state.items.find(i=>i.kind==='run' && i.sceneId==='room')).toMatchObject({outcome:'timeout',waitingForReply:false});
+    expect(f.state.items.find(i=>i.kind==='message' && i.text==='unfinished fragment')).toMatchObject({streaming:false,interim:true});
     await f.runtime.selectScene({sceneId:'other',strict:true});
     await f.runtime.send('next request');
     await vi.advanceTimersByTimeAsync(20);
@@ -493,7 +592,8 @@ it.each([null, {stream_id:'completed', finished:true}])('releases a 202 orphan a
     expect(f.posts).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(22000);
     expect(f.posts).toHaveLength(2);
-    expect(f.state.items.find(i=>i.kind==='run' && i.sceneId==='room')).toMatchObject({outcome:'timeout',waitingForReply:false});
+    expect(f.state.items.find(i=>i.kind==='run' && i.sceneId==='room')).toMatchObject({outcome:'timeout',waitingForReply:false,
+      replyWait:{httpStatus:202, active:{status:active ? 200 : 204, state:active ? 'finished' : 'idle'},history:{failed:false}}});
     expect(f.fetcher.mock.calls.some(([url])=>new URL(url).pathname==='/api/stop')).toBe(false);
   } finally {f.runtime.dispose();}
 });

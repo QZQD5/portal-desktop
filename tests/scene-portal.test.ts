@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ChatScene, PortalState } from '../desktop/shared/types';
+import { withComposerCommandContext } from '../desktop/renderer/chat/services/composer-command-context';
 import { withScenePortal } from '../desktop/main/chat/scene-portal';
 import { ChatProxy } from '../desktop/main/chat/proxy';
 import { parseConnection } from '../desktop/main/chat/connection';
@@ -75,6 +76,40 @@ describe('scene Portal identity', () => {
     expect((await send(a.scene_id)).scene_meta).toMatchObject({ scene_label: 'A', portal_name: 'new-laptop' });
   });
 
+  it('sends the prepared Work reference as displayed in Network and keeps plain Work queries unchanged', async () => {
+    const proxy = new ChatProxy(() => connection, async (_url, init) => new Response(init?.body), a, undefined, true);
+    const plain = withComposerCommandContext('/work 查进度', false);
+    const initial = await proxy.prepareChatScene(connection.endpoint, a.scene_id, 'query', plain);
+    expect(initial).toEqual({ scene: a, includePortalNotice: false, message: plain });
+    const work = '/work 创建目标\n\n[客户端斜杠功能上下文]\n@work create-goal\n[/客户端斜杠功能上下文]';
+    const prepared = await proxy.prepareChatScene(connection.endpoint, a.scene_id, 'goal', work);
+    expect(prepared?.message).toMatch(/事项消息标识 [0-9a-f-]{36}/);
+    const body = JSON.stringify({ message: withScenePortalNotice(prepared!.message!, a), ...a });
+    const response = await proxy.handle(new Request('beings://chat/api/chat/stream', {
+      method: 'POST', headers: { 'X-Portal-Request-Id': 'goal', 'X-Portal-Scene-Id': a.scene_id }, body,
+    }));
+    expect(await response.text()).toBe(body);
+  });
+
+  it('resolves a Work origin by its hidden reference and scene, including identical visible requests', async () => {
+    const ref = 'f203f66f-eecc-4ac4-becc-b29fedd9dd73';
+    const content = '做同一件事\n\n[客户端斜杠功能上下文]\n事项消息标识 ' + ref + '。';
+    const messages = [
+      { role: 'user', seq: 8, scene_id: a.scene_id, content: '做同一件事' },
+      { role: 'user', seq: 9, scene_id: b.scene_id, content },
+      { role: 'user', seq: 10, scene_id: a.scene_id, content },
+    ];
+    let reads = 0;
+    const proxy = new ChatProxy(() => connection, async () => { reads++; return Response.json({ messages }); });
+    const signal = new AbortController().signal;
+    expect(await proxy.workChatSource('another', a.scene_id, ref, signal)).toBeUndefined();
+    expect(await proxy.workChatSource(connection.endpoint, a.scene_id, ref, signal)).toEqual({ sceneId: a.scene_id, seq: 10 });
+    expect(await proxy.workChatSource(connection.endpoint, a.scene_id, ref, signal)).toEqual({ sceneId: a.scene_id, seq: 10 });
+    expect(reads).toBe(1);
+    messages.push({ ...messages[1], seq: 11 });
+    expect(await proxy.workChatSource(connection.endpoint, b.scene_id, ref, signal)).toBeUndefined();
+  });
+
   it('announces first send, scene changes and Portal changes, retries failed announcements, and hides the cue in history', async () => {
     let current = a;
     let runtime = portal;
@@ -92,8 +127,19 @@ describe('scene Portal identity', () => {
       await response.text();
       return sent.at(-1).message as string;
     };
+    const plainWork = withComposerCommandContext('/work 查进度', false);
+    expect(await send(plainWork)).toBe(plainWork);
+    const besideGoal = withComposerCommandContext('/work 查进度', false, undefined, undefined, a.scene_id, undefined, false, '@work goal goal_a');
+    expect(besideGoal).toContain('@work goal goal_a');
+    expect(await send(besideGoal)).toBe(besideGoal);
+    expect(sent.at(-1).scene_id).toBe(a.scene_id);
     const first = await send();
     expect(first).toContain('场景 ID：desktop-a；本机 Portal：laptop；状态：已连接');
+    expect(first).toContain('已有事项的派发、排查和续跑都用 portal_work');
+    expect(first).toContain('独立委托才用 portal_subagent_spawn，scene_id 使用本条场景 ID');
+    expect(first).toContain('收到各项启动回执后立即结束本轮');
+    expect(first).toContain('在原对话汇总交付');
+    expect(first).not.toMatch(/\bpi\b/i);
     expect(stripClientMessageContext(first)).toBe('继续');
     expect(await send()).toBe('继续');
     // A restart/reconnect can finish between sends with the same name/status.

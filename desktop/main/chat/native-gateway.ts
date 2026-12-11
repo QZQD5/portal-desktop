@@ -6,7 +6,8 @@ import {
   DEFAULT_CALL_VOICE, DEFAULT_VOICE_PREFERENCES, VOICE_ADJUSTMENT_MIN, VOICE_ADJUSTMENT_MAX, VOICE_PRESETS,
   type VoiceSpeakerPreferences, type VoiceSpeakerUpdate,
 } from '../../shared/voice';
-import type { Connection } from './connection';
+import { connectionIdentity, type Connection } from './connection';
+import { upstreamRequest } from './proxy';
 import { NativeHistory, type ArchivedMessage } from './native-history';
 import {
   callbackReply,
@@ -96,7 +97,7 @@ export class NativeChatGateway {
   private initialPairing?: { endpoint: string; tokenHash: string; scene: ChatScene };
   constructor(private options: ChatOptions) {
     const saved = options.binding();
-    if (saved)
+    if (saved?.connection.token)
       this.initialPairing = {
         endpoint: saved.connection.endpoint,
         tokenHash: createHash('sha256').update(saved.connection.token).digest('hex'),
@@ -112,8 +113,7 @@ export class NativeChatGateway {
     }
     const { connection, scene } = binding;
     if (
-      this.runtime?.connection.endpoint === connection.endpoint &&
-      this.runtime.connection.token === connection.token
+      this.runtime && connectionIdentity(this.runtime.connection) === connectionIdentity(connection)
     ) {
       this.runtime.scene = scene;
       return this.runtime;
@@ -255,10 +255,9 @@ export class NativeChatGateway {
   }
 
   private request(rt: Runtime, route: string, init: RequestInit = {}) {
-    const url = new URL(rt.connection.endpoint + route);
-    url.searchParams.set('token', rt.connection.token);
-    return this.options.fetcher(url.href, {
-      ...init,
+    const upstream = upstreamRequest(new Request('beings://chat' + route, { method: init.method, headers: init.headers }), rt.connection);
+    return this.options.fetcher(upstream.url, {
+      ...init, headers: upstream.headers,
       redirect: 'error',
       credentials: 'omit',
       cache: 'no-store',

@@ -7,7 +7,7 @@ import { pendingCallMemoryKey, VoiceTasks } from '../../shared/voice-tasks';
 import { NativeChatGateway } from '../chat/native-gateway';
 import type { ArchivedMessage } from '../chat/native-history';
 import { upstreamRequest } from '../chat/proxy';
-import type { Connection } from '../chat/connection';
+import { connectionIdentity, type Connection } from '../chat/connection';
 import { DevelopmentGateway } from './legacy-gateway';
 import { isSpeakerPreviewSession, renderSpeakerPreview } from './speaker-preview';
 import { afterTextChat, VoiceOpeningMemory } from './opening-memory-cache';
@@ -35,6 +35,7 @@ export interface GatewayOptions {
 function providerSocket(binding: VoiceBinding, fixture: NodeJS.ProcessEnv | undefined) {
   const being = new URL(binding.connection.endpoint).pathname.slice(1);
   const override = fixture?.PORTAL_DESKTOP_VOICE_PROVIDER_URL;
+  if (!override && binding.connection.authMode === 'relay_header') throw new Error('语音网关需要 Loom token，当前 Home 连接仅提供中继凭据。');
   if (
     !override &&
     (!/^[a-zA-Z0-9_-]{1,128}$/.test(being) || !/^[a-zA-Z0-9._~-]{16,2048}$/.test(binding.connection.token))
@@ -104,7 +105,7 @@ export class VoiceGateway {
   }
   private get identity() {
     const binding = this.options.binding();
-    return binding ? JSON.stringify([binding.connection.endpoint, binding.connection.token]) : '';
+    return binding ? connectionIdentity(binding.connection) : '';
   }
   constructor(private options: GatewayOptions) {
     if (!options.packaged && (options.env || process.env).PORTAL_DESKTOP_GATEWAY_URL)
@@ -201,7 +202,7 @@ export class VoiceGateway {
     }
   }
   private taskScope(binding: VoiceBinding) {
-    return createHash('sha256').update(binding.connection.token).digest('hex') + ':';
+    return createHash('sha256').update(binding.connection.token || connectionIdentity(binding.connection)).digest('hex') + ':';
   }
   private requestBeing(connection: Connection, route: string, init: RequestInit) {
     const upstream = upstreamRequest(new Request('beings://chat' + route, init), connection);
@@ -220,8 +221,7 @@ export class VoiceGateway {
       stopText: (streamId, order) => this.chat.stopText(id, streamId, order),
       scene: () => {
         const current = this.options.binding();
-        return current?.scene.scene_id === id && current.connection.endpoint === connection.endpoint &&
-          current.connection.token === connection.token ? current.scene : scene;
+        return current?.scene.scene_id === id && connectionIdentity(current.connection) === connectionIdentity(connection) ? current.scene : scene;
       },
       onCallMemoryError: this.options.onCallMemoryError,
       onMemoryChange: phase => {

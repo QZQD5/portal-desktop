@@ -11,10 +11,11 @@ export type ImageViewerNavigation = {
   renderThumbnail?(item: { src: string; name: string }): ReactNode;
   select(index: number): void;
 };
-export function ImageViewer({ src, name, onClose, actions, notice, onLoad, onError, navigation }: {
+export function ImageViewer({ src, name, onClose, actions, notice, onLoad, onError, navigation, ownerDocument = document }: {
   src?: string; name: string; onClose(): void; actions: ReactNode; notice?: ReactNode;
   onLoad?(): void; onError?(): void;
   navigation?: ImageViewerNavigation;
+  ownerDocument?: Document;
 }) {
   const dialog = useRef<HTMLDialogElement>(null), stage = useRef<HTMLDivElement>(null), image = useRef<HTMLImageElement>(null);
   const thumbnails = useRef<HTMLDivElement>(null);
@@ -75,11 +76,11 @@ export function ImageViewer({ src, name, onClose, actions, notice, onLoad, onErr
     node.addEventListener('wheel', wheel, {passive:false});
     return () => node.removeEventListener('wheel', wheel);
   }, [scale, ready, minimum]);
-  return createPortal(<dialog ref={dialog} className={styles.viewer} aria-label={`图片预览：${name}`} onClose={onClose}
-    onClick={event => { if (event.target === event.currentTarget) dialog.current?.close(); }}
+  return createPortal(<dialog ref={dialog} closedby="any" className={styles.viewer} aria-label={`图片预览：${name}`} onClose={onClose}
     onKeyDown={event => {
       // Portals still bubble through React parents, including expanded intelligent UI.
       event.stopPropagation();
+      if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229 || event.ctrlKey || event.metaKey || event.altKey) return;
       if (navigation && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
         event.preventDefault();
         if (event.key === 'ArrowLeft' && navigation.index > 0) navigation.previous();
@@ -142,5 +143,5 @@ export function ImageViewer({ src, name, onClose, actions, notice, onLoad, onErr
         </button>
       </div>
     </div>
-  </dialog>, document.body);
+  </dialog>, ownerDocument.body);
 }

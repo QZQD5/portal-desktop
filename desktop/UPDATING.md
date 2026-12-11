@@ -41,16 +41,27 @@ macOS 更新流程读取 GitHub `releases/latest`，使用 `vX.Y.Z` 正式 tag �
 
 配套更新仅管理客户端创建的 macOS LaunchAgent / Windows 计划任务。独立 Portal 只参与冲突停止，不迁移其运行程序或恢复其守护。旧客户端服务与独立守护并存时，先停止同一 Being 的冲突实例，再按前台或后台设置启动客户端版本。其他用户或其他 Being 的进程不受影响。
 
-旧服务缺少配置归属标记时，仅内容完全匹配客户端默认模板的配置可以重新生成，自定义 TOML 保留原路径和内容。配置不可读取或解析失败时，在停止旧服务前中止升级，避免静默丢弃设置。已登记为当前版本但运行目录中的引擎文件丢失时，仍会从客户端配套包重新安装并验证。
+macOS 上，同一用户数据目录内由客户端管理的 Portal 在前台、后台、登录启动、升级和回滚时，都从 `portal-service/heart-portal` 执行。启动前将选定的引擎原子替换到这个固定位置。旧服务在下一次启用或配套同步时迁移。首次迁移失败并重新加载旧守护时，客户端保留旧脚本的配置、参数和环境，只把引擎启动路径切换到固定位置。用户可以在系统设置中手动移除旧 UUID 路径的权限记录。清理后可在同一「完全磁盘访问权限」列表检查是否仍只有一条 Portal 记录。macOS 会分别管理不同隐私权限和签名身份。
+
+macOS 后台服务在磁盘上保留当前服务目录和最多一份上一代回滚目录。更新期间另有临时候选目录。候选服务就绪并提交后，保留上一代的引擎、启动脚本、凭据和配套任务运行时，清理更早的客户端引擎副本。失败或中断时，先恢复上一次登记和启用状态，恢复成功后清理失败的候选目录。仍供恢复使用的安装记录会保留到安装交接结束。旧目录里经过编辑的配置和用户文件保留原路径，因此磁盘上可能还看得到只存配置或用户文件的目录。
+
+旧服务缺少配置归属标记时，仅内容完全匹配客户端默认模板的配置可以重新生成，自定义 TOML 保留原路径和内容。配置不可读取或解析失败时，在停止旧服务前中止升级。当前版本的服务引擎丢失或摘要不符时，从客户端配套包修复，并保留完好的上一代备份。失败候选独用的 Python/Node 运行时在恢复后清理；当前服务、回滚副本或安装交接仍引用的版本继续保留。
 
 这里只升级引擎与其守护；不自动升级第三方 Kits、npm/Python、系统组件或改写 Portal 配置。恢复日志用于 Portal 恢复，不替代客户端安装包回退。当前没有破坏性配置迁移；未来新增不兼容配置需单独设计迁移及回退。
+
+Windows 上排查 Portal 启动、升级或恢复期间的文件操作失败时，在客户端日志目录的 `client-errors.log` 中搜索 `[windows-file-operation]`。`operation` 标明删除、重命名或移动，`path` 是失败操作的路径，重命名和移动还包含目标路径 `dest`。`win32Api`、`win32Code` 和 `win32Message` 记录失败调用及 Windows 返回的错误码和本机语言的系统说明。递归删除遇到被占用的文件时，记录对应子文件。若移动整个目录失败，Windows 提供的是参与移动的目录路径；共享冲突码本身无法识别持有句柄的进程。
+
+macOS 上排查同一流程时，在 `client-errors.log` 中搜索 `[macos-file-operation]`。文件操作失败时会先记录日志，再将原异常交回调用方。用 `operation`、`path` 和 `dest` 定位删除、重命名或移动；递归删除时 `requestedPath` 是请求删除的目录，`path` 优先保留系统报错的子项。`syscall`、`code`、`errno` 保留 Node 提供的调用和错误信息，`posixErrno` 是对应的 POSIX 数值错误码，`systemMessage` 是该错误的系统说明。独立安装助手接管客户端后的操作记录在该次安装的 `install.log`。
 
 ## 发布维护
 
 - `npm version X.Y.Z --no-git-tag-version` 同步客户端与 lockfile 版本。
 - `npm run build:portal` 构建配套源码；`npm run make` 打包时从实际二进制读取版本、计算摘要并生成清单。不要复用未知来源或不对应源码的二进制。
-- `.github/workflows/release.yml` 只由版本 tag 触发。macOS arm64、macOS x64 和 Windows x64 三组构建、各 Mac 架构的 DMG 安装及 ZIP 暂存验证和 Windows 原生升级测试通过、包内引擎摘要核对后，先创建草稿并上传全部安装包、清单及摘要，最后公开为正式 Release。每个 Mac 架构必须同时提供一个 DMG 和一个 ZIP，各自写入 `SHA256SUMS.txt`；缺包或上传失败不发布正式版本。重试发布同样检查三组原生构建结果。
+- 推送 `vX.Y.Z` tag 触发正式发布。macOS arm64、macOS x64 和 Windows x64 三组构建、各 Mac 架构的 DMG 安装及 ZIP 暂存验证和 Windows 原生升级测试通过、包内引擎摘要核对后，先创建草稿并上传全部安装包、清单及摘要，最后公开为正式 Release。每个 Mac 架构必须同时提供一个 DMG 和一个 ZIP，各自写入 `SHA256SUMS.txt`；缺包或上传失败不发布正式版本。重试发布同样检查三组原生构建结果。
+- 推送 `X.Y.Z-test`（也接受 `vX.Y.Z-test`）构建三平台测试包。同一基础版本需要再次打包时，可使用 `X.Y.Z-test.2` 等新 tag。tag 的 `X.Y.Z` 需与该提交的 `package.json` 版本一致，例如 `git tag 0.1.18-test` 后运行 `git push origin 0.1.18-test`。
+- 测试包与正式版使用同一套生产打包和签名配置。测试包显示测试版本后缀，只通过 GitHub Actions **Artifacts** 提供手动下载，产物保留 30 天。生产 Changelog 提供下载入口，客户端更新只读取正式 GitHub Release。安装了测试包仍可通过「检查更新 → 下载并升级」安装同一基础版本或更高的正式版。例如 `0.1.18-test.2` 可升级到正式 `0.1.18`。测试包在对应平台打包成功后即可下载，后续验证失败时 CI 仍会标记失败。Windows 测试构建使用本地生成的升级基线。
 - 更新 `desktop/RELEASE_NOTES.md` 后再创建版本 tag；草稿和预发布不会提示用户更新。
+- 测试包和正式版均使用生产 Home，CI 通过 GitHub Actions Secret `CHANGELOG_PROD_KEY` 将更新说明发布到 [生产更新日志](https://beings.town/changelog)的 `desktop` 分组。下载区逐个链接 macOS Apple Silicon 和 Intel 的 DMG、ZIP，以及 Windows x64 的 Setup、ZIP。测试包使用逐个上传的 Actions Artifact，六个包齐全后才发布带 `-test` 版本号的条目。正式 GitHub Release 公开后发布正式版本条目，使用 Release 资产直链。
 - 默认更新源为 `d5z/portal-desktop`。私有仓库无法匿名检测：应在构建时设置 `PORTAL_DESKTOP_UPDATE_REPOSITORY=owner/public-release-repo`（Actions 中使用同名 repository variable），只公开版本及二进制；不内置 GitHub token。保持私有时可在浏览器登录发布页下载。
 - 下载和安装由用户手动触发。macOS 与 Portal 源仓使用相同的 D5 Developer ID、固定标识、Hardened Runtime 和安全时间戳；公证同样暂缓。签发和 Secrets 配置见 [BUILDING.md](BUILDING.md)。Windows Authenticode 尚未配置。SHA-256 检查不能代替签名和来源信任。
 

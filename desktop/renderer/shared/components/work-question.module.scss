@@ -1,0 +1,113 @@
+.question {
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  overflow-wrap: anywhere;
+
+  > strong {
+    font-size: var(--font-md);
+    font-weight: 500;
+    line-height: 24px;
+  }
+
+  .answer,
+  label {
+    display: grid;
+    min-width: 0;
+    gap: 6px;
+  }
+
+  .options,
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .options {
+    align-items: flex-start;
+  }
+
+  .actions {
+    margin-block-start: 6px;
+
+    button {
+      min-block-size: 30px;
+    }
+  }
+
+  input {
+    width: 100%;
+    min-width: 0;
+    min-height: 34px;
+    box-sizing: border-box;
+    padding: 6px 9px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-compact);
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+    font-weight: 400;
+  }
+  .submitAnswer {
+    background: var(--text);
+    color: var(--bg);
+  }
+  button:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .option {
+    display: inline-grid;
+    grid-template-columns: 14px minmax(0, 1fr);
+    max-width: 100%;
+    min-block-size: 34px;
+    align-items: start;
+    gap: 6px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text);
+    font-size: var(--font-sm);
+    line-height: 20px;
+    text-align: start;
+    overflow-wrap: anywhere;
+
+    > span {
+      display: flex;
+      padding-block-start: 3px;
+    }
+
+    &:hover:enabled {
+      background: var(--hover, var(--hover-overlay));
+    }
+
+    &[aria-pressed='true'] {
+      background: color-mix(in srgb, var(--accent) 8%, var(--bg));
+      color: var(--accent);
+    }
+  }
+  small,
+  label span {
+    color: var(--secondary, var(--text-dim));
+    font-size: var(--font-xs);
+    line-height: 18px;
+  }
+  p {
+    margin: 0;
+    font-size: var(--font-sm);
+    line-height: 20px;
+  }
+
+  p[role='alert'] {
+    color: var(--error);
+    font-size: var(--font-xs);
+    line-height: 18px;
+  }
+}

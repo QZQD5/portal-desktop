@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import type { VoiceEvent } from '../../shared/voice';
 import type { GatewayOptions, VoiceBinding } from './gateway';
+import { connectionIdentity } from '../chat/connection';
 const COMMANDS = new Set(['input_audio_buffer.append', 'input.mute', 'input.unmute', 'response.cancel',
   'playback.started', 'playback.ended', 'playback.cancelled', 'conversation.item.create', 'task.create', 'task.cancel']);
 
@@ -22,7 +23,7 @@ export class DevelopmentGateway {
 
   private currentKey() {
     const binding = this.options.binding();
-    return binding ? JSON.stringify([binding.connection.endpoint, binding.connection.token]) : '';
+    return binding ? connectionIdentity(binding.connection) : '';
   }
   async syncBinding() {
     if (this.bindingKey && this.bindingKey !== this.currentKey()) await this.shutdown();
@@ -177,6 +178,7 @@ export class DevelopmentGateway {
     }
   }
   private async attach(binding: VoiceBinding, generation: number, env: NodeJS.ProcessEnv) {
+    if (binding.connection.authMode === 'relay_header') throw new Error('开发 Gateway 需要 Loom token，当前 Home 连接仅提供中继凭据。');
     const url = new URL(env.PORTAL_DESKTOP_GATEWAY_URL!);
     if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port || url.pathname !== '/' ||
         url.username || url.password || url.search || url.hash) throw new Error('开发 Gateway 地址必须是 http://127.0.0.1:端口。');

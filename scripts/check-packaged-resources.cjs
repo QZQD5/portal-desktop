@@ -30,9 +30,10 @@ for (const asset of [/^silero-v6\.2\.3(?:-[\w-]+)?\.onnx$/, /^ort-wasm-simd-thre
 for (const [target, source] of expected) {
   const original = fs.readFileSync(source), packaged = fs.readFileSync(target);
   if (packaged.equals(original)) continue;
-  // osx-sign re-signs bundled interpreters and extension modules after copying.
+  // osx-sign re-signs bundled interpreters and native modules after copying.
   // Their signature bytes change; scripts/data must still match exactly.
-  if (process.platform === 'darwin' && target.startsWith(path.join(resources, 'portal-runtime') + path.sep) &&
+  if (process.platform === 'darwin' && (target === path.join(resources, 'macos-floating-window.node') ||
+      target.startsWith(path.join(resources, 'portal-runtime') + path.sep)) &&
       ['feedface','cefaedfe','feedfacf','cffaedfe','cafebabe','bebafeca','cafebabf','bfbafeca'].includes(original.subarray(0,4).toString('hex'))) {
     execFileSync('/usr/bin/codesign', ['--verify', '--strict', target], {stdio:'pipe'});
     continue;

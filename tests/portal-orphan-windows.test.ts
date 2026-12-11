@@ -12,7 +12,12 @@ import { foregroundRecordFile, saveForegroundRecord, type ForegroundRecord } fro
 import { PortalSupervisor } from '../desktop/main/portal/supervisor';
 
 const roots: string[] = [];
-afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+afterEach(async () => {
+  // Windows can take longer to release files after the fixture processes exit.
+  for (const root of roots.splice(0)) {
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+}, 60_000);
 const connection = parseConnection('http://127.0.0.1:1/windows-orphan/?token=fixture');
 const proof = 'a'.repeat(64);
 const entry = { pid: 123, binary: 'C:\\client\\heart-portal.exe', identity: '127.0.0.1:1/windows-orphan', proof };
@@ -69,6 +74,12 @@ it.skipIf(process.platform !== 'win32').each([false, true])('handles a crashed W
         // The orphan must not retain output pipes owned by the killed client.
         ...(f.detached ? {stdio:'ignore'} : {}),
       }));
+      portal.on('state', state => {
+        if (state.phase !== 'starting' || !state.pid) return;
+        const file = require('node:path').join(f.root, 'portal-foreground.json');
+        const record = JSON.parse(require('node:fs').readFileSync(file, 'utf8'));
+        require('node:assert/strict').equal(record.pid, state.pid);
+      });
       (async () => { await portal.start(f.settings, f.connection); await portal.waitReady(); console.log(portal.state.pid); })()
         .catch(error => { console.error(error); process.exit(1); });
       setInterval(() => {}, 1000);

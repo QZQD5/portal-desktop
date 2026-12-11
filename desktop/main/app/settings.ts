@@ -1,15 +1,22 @@
-import { mkdir, readFile, writeFile, rename, stat } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, stat } from 'node:fs/promises';
+import { renameFile as rename, removeFile as rm } from '../portal/file-operations';
 import path from 'node:path';
 import os from 'node:os';
+import { createHmac } from 'node:crypto';
 import { parse } from 'smol-toml';
-import { parseConnection, type Connection } from '../chat/connection';
+import { homeConnection, parseConnection, type Connection } from '../chat/connection';
 import type { Settings, SaveSettings } from '../../shared/types';
 import { permissionMode } from '../../shared/security';
 
 export interface SecretStorage { isEncryptionAvailable(): boolean; encryptString(value: string): Buffer; decryptString(value: Buffer): string }
 interface Stored { version: 1; settings: Omit<Settings, 'hasToken'>; credential: string }
 export class SettingsStore {
-  connection: Connection | null = null;
+  private storedConnection: Connection | null = null;
+  connectionAllowed = true;
+  directLoom = false;
+  get savedConnection() { return this.storedConnection; }
+  get connection() { return this.connectionAllowed ? this.storedConnection : null; }
+  set connection(value: Connection | null) { this.storedConnection = value; }
   settings: Settings;
   constructor(private directory: string, private storage: SecretStorage, private binary: string) {
     this.settings = { endpoint: '', being: '', hasToken: false, workspace: path.join(os.homedir(), 'portal-desktop Workspace'),
@@ -23,9 +30,12 @@ export class SettingsStore {
     const saved = JSON.parse(raw) as Stored;
     if (saved.version !== 1) throw new Error('不支持的客户端配置版本。');
     const secrets = JSON.parse(this.storage.decryptString(Buffer.from(saved.credential, 'base64')));
-    const connection = parseConnection(secrets.link);
-    connection.relaySecret = secrets.relaySecret || connection.token;
+    const connection = secrets.homeAccountId
+      ? homeConnection(secrets, secrets.homeAccountId) : parseConnection(secrets.link);
+    if (!connection) throw new Error('无法读取已保存的 Being 连接。');
+    if (!connection.homeAccountId) connection.relaySecret = secrets.relaySecret || connection.token;
     this.connection = connection;
+    this.directLoom = secrets.directLoom === true;
     this.settings = { ...this.settings, ...saved.settings, portalBinary: this.binary, endpoint: connection.endpoint, being: connection.being, hasToken: true };
     this.settings.permissionMode = permissionMode(saved.settings.permissionMode);
     // A path persisted by an older client is only a hint. If it was removed or
@@ -39,6 +49,12 @@ export class SettingsStore {
         this.settings.portalConfigPath = undefined;
       }
     }
+  }
+  async forgetConnection() {
+    this.connection = null;
+    this.directLoom = false;
+    this.settings = { ...this.settings, endpoint: '', being: '', hasToken: false, portalConfigPath: undefined };
+    await rm(path.join(this.directory, 'connection.json'), { force: true });
   }
   async reusePortalConfig(candidates: string[]) {
     if (this.settings.portalConfigPath) return;
@@ -62,10 +78,10 @@ export class SettingsStore {
       return;
     }
   }
-  async save(input: SaveSettings, persist = true) {
+  async save(input: SaveSettings, persist = true, candidate?: Connection) {
     if (!input || typeof input !== 'object') throw new Error('无效的设置。');
     const mode = permissionMode(input.permissionMode ?? this.settings.permissionMode);
-    const connection = this.resolveConnection(input);
+    const connection = candidate ?? this.resolveConnection(input);
     if (!this.storage.isEncryptionAvailable()) throw new Error('系统密钥库不可用，无法安全保存连接。请启用系统密钥库后重试。');
     if (typeof input.workspace !== 'string' || !path.isAbsolute(input.workspace)) throw new Error('请选择绝对路径的工作目录。');
     if (typeof input.portalName !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(input.portalName)) throw new Error('Portal 名称仅支持 1–80 个字母、数字、横线和下划线。');
@@ -82,17 +98,23 @@ export class SettingsStore {
       backgroundEnabled: input.backgroundEnabled ?? this.settings.backgroundEnabled,
       portalConfigPath: input.portalConfigPath || undefined, portalEnvironmentPath: input.portalEnvironmentPath || undefined };
     const { hasToken: _, ...publicSettings } = next;
-    const credential = this.storage.encryptString(JSON.stringify({ link: connection.link, relaySecret: connection.relaySecret })).toString('base64');
+    const credential = this.storage.encryptString(JSON.stringify(connection.homeAccountId ? {
+      homeAccountId: connection.homeAccountId, endpoint: connection.endpoint, heart_being_id: connection.being,
+      auth_mode: connection.authMode, credential: connection.token || connection.relaySecret,
+    } : { link: connection.link, relaySecret: connection.relaySecret, directLoom: this.directLoom })).toString('base64');
     if (persist) {
       await mkdir(this.directory, { recursive: true, mode: 0o700 });
       const temporary = path.join(this.directory, 'connection.json.tmp');
-      await writeFile(temporary, JSON.stringify({ version: 1, settings: publicSettings, credential }), { mode: 0o600 });
+      const fullAccessProof = mode === 'full-access' ? createHmac('sha256', connection.token || connection.relaySecret)
+        .update('portal-desktop/full-access/' + connection.endpoint).digest('base64') : undefined;
+      await writeFile(temporary, JSON.stringify({ version: 1, settings: publicSettings, credential, fullAccessProof }), { mode: 0o600 });
       await rename(temporary, path.join(this.directory, 'connection.json'));
     }
     this.connection = connection;
     this.settings = next;
   }
   resolveConnection(input: Pick<SaveSettings, 'connectionLink'>): Connection {
+    if (!this.connectionAllowed) throw new Error('请先登录已关联此 Being 的 Home 账号。');
     const connection = input.connectionLink?.trim() ? parseConnection(input.connectionLink) : this.connection;
     if (!connection) throw new Error('请先输入 Being 链接。');
     return { ...connection };

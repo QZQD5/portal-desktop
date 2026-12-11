@@ -1,3 +1,5 @@
+import { shortcutAria, shortcutKeys, shortcutLabel, useShortcutBindings } from '../../shared/shortcuts';
+import { ChatHistoryPicker } from '../../shared/components/chat-history-picker';
 import { AnimatePresence } from "motion/react";
 import { DropdownMenuMotion } from "../../shared/components/animate-ui/dropdown-menu-motion";
 import { NavigationMenuMotion } from "../../shared/components/animate-ui/navigation-menu-motion";
@@ -10,7 +12,10 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { AppModel } from "../models/app";
 import { useModel } from "../../shared/hooks/use-model";
 import { UpdateProgress } from "./update-progress";
-import { PortalStatus, portalStatus } from '../../portal/status';
+import { PortalStatus, portalStatus, portalDisplayName } from '../../portal/status';
+import { GettingStarted } from './getting-started';
+import { SceneCreationForm } from './scene-creation-form';
+import { TOWN_ORIGIN } from '../../../shared/town-client';
 import styles from './topbar.module.scss';
 export function Topbar({ model }: { model: AppModel }) {
   const app = useModel(model);
@@ -18,9 +23,12 @@ export function Topbar({ model }: { model: AppModel }) {
   return app.startup === 'ready' ? <ReadyTopbar model={app} /> : null;
 }
 function ReadyTopbar({ model: app }: { model: AppModel }) {
+  const settingsKeys = shortcutKeys('settings', useShortcutBindings());
   const town = useModel(app.town);
   const [expanded, setExpanded] = useState(false),
     [help, setHelp] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [creatingScene, setCreatingScene] = useState(false);
   const options = useRef<HTMLDetailsElement>(null),
     trigger = useRef<HTMLElement>(null);
   const helpButton = useRef<HTMLButtonElement>(null),
@@ -73,30 +81,39 @@ function ReadyTopbar({ model: app }: { model: AppModel }) {
     };
   }, []);
   const hasToken = Boolean(app.snapshot?.settings.hasToken);
-  const sceneName = hasToken && !app.subagentSettingsOpen ? app.snapshot?.chatScene?.scene_meta.scene_label : undefined;
+  const scene = hasToken && !app.subagentSettingsOpen ? app.snapshot?.chatScene : undefined;
+  const sessions = app.snapshot?.chatSessions ?? [];
+  const canCreateScene = app.canCreateChatScene;
   const checkingUpdate = app.updateChecking || app.update?.phase === "checking";
   const updateActivity = app.update?.activity;
-  const portal = app.snapshot?.portal;
-  const localStatus = portalStatus(portal);
+  const localStatus = portalStatus(app.snapshot);
   const downloadUpdate = () => {
     toggle(false, true);
     void app.downloadClientUpdate();
   };
   return (
     <header className={`topbar ${styles.bar}`}>
-      {sceneName ? <h2 id="current-chat-scene" className={styles.sceneName} title={sceneName}>{sceneName}</h2> : <div aria-hidden="true" />}
+      {scene ? <div className={styles.sceneName} title={scene.scene_meta.scene_label}>
+        {sessions.length > 1 || canCreateScene
+          ? <ChatHistoryPicker key={app.snapshot?.settings.endpoint} sessions={sessions} current={scene.scene_id}
+            activity={app.chatSceneStatuses.current}
+            select={id => void app.run(() => app.changeChatSession('select', id))} remove={id => app.changeChatSession('delete', id)}
+            onCreate={canCreateScene ? () => setCreatingScene(true) : undefined} />
+          : <span>{scene.scene_meta.scene_label}</span>}
+        {canCreateScene && creatingScene && <SceneCreationForm create={name => app.changeChatSession('create', name)} close={() => setCreatingScene(false)} />}
+      </div> : <div aria-hidden="true" />}
       <div className="pair-name" hidden={app.subagentSettingsOpen}>
-        <SbsControl name={town.displayName || app.snapshot?.settings.being || "Being"} known={hasToken && app.sbsKnown && !app.chatLoading} enabled={app.sbsEnabled}
+        {!hasToken && app.homeState?.chatBeingId ? <span>{app.homeState.beingName || "Being"}</span> : <SbsControl name={town.displayName || app.snapshot?.settings.being || "Being"} known={hasToken && app.sbsKnown && !app.chatLoading} enabled={app.sbsEnabled}
           origin={app.chatSbsOrigin} phase={app.chatSbsPhase} showContent={app.chatShowSbsMessages} allScenes={app.chatHistoryScope==='all'}
           visibilityReady={hasToken && !app.chatLoading && !!app.chatSbsSceneId && app.chatSbsSceneId===app.snapshot?.chatScene?.scene_id}
-          onVisibility={show=>app.changeChatSbsVisibility(show)} onToggle={()=>app.toggleSbs()} />
+          onVisibility={show=>app.changeChatSbsVisibility(show)} onToggle={()=>app.toggleSbs()} />}
       </div>
       <div className="topbar-actions">
         <IconButton
           id="refresh-chat"
           className="topbar-icon-button"
           label="刷新 Being 对话"
-          disabled={!hasToken || app.chatLoading}
+          disabled={!app.chatSource || app.chatLoading}
           aria-busy={app.chatLoading}
           onClick={() => {
             if (app.snapshot) app.applySnapshot(app.snapshot, true);
@@ -104,7 +121,7 @@ function ReadyTopbar({ model: app }: { model: AppModel }) {
         >
           <Icon name="refresh" />
         </IconButton>
-        {app.view === "chat" && !app.subagentSettingsOpen && <IconButton
+        {!app.homeOnly && app.view === "chat" && !app.subagentSettingsOpen && <IconButton
           id="toggle-being-info" className="topbar-icon-button" label="资料"
           aria-controls="being-info" aria-expanded={app.beingInfoOpen} onClick={app.toggleBeingInfo}>
           <Icon name="person" />
@@ -182,19 +199,19 @@ function ReadyTopbar({ model: app }: { model: AppModel }) {
             {!help ? <div id="options-home">
               <button type="button" id="local-portal-status" className="options-portal-status"
                 aria-label={`本机 Portal：${localStatus.label}，查看运行状态`}
-                title={`${app.snapshot?.settings.portalName || '本机 Portal'} · ${localStatus.label}${portal?.message ? `\n${portal.message}` : ''}`}
+                title={`${portalDisplayName(app.snapshot)} · ${localStatus.label}${localStatus.message ? `\n${localStatus.message}` : ''}`}
                 onClick={() => app.openPortalSettings()}>
                 <span className="options-portal-copy">
-                  <strong>{app.snapshot?.settings.portalName || '本机 Portal'}</strong>
-                  <span className="options-portal-meta"><span>本机 Portal</span><PortalStatus state={portal} /></span>
+                  <strong>{portalDisplayName(app.snapshot)}</strong>
+                  <span className="options-portal-meta"><span>本机 Portal</span><PortalStatus status={localStatus} /></span>
                 </span>
                 <Icon name="chevron-right-20" className="options-portal-chevron" />
               </button>
               <button
-                id="client-settings-button"
+                id="client-settings-button" aria-keyshortcuts={shortcutAria(settingsKeys)}
                 onClick={() => void app.openClientSettings()}
               >
-                <Icon name="menu-settings" className="options-icon" /><span>设置</span><small>⌘ ,</small>
+                <Icon name="menu-settings" className="options-icon" /><span>设置</span>{settingsKeys[0] && <small>{shortcutLabel(settingsKeys[0])}</small>}
               </button>
               <button
                 id="options-help"
@@ -220,8 +237,12 @@ function ReadyTopbar({ model: app }: { model: AppModel }) {
                 <Icon name="menu-update" className="options-icon" /><span>{updateActivity?.phase === "ready" ? "安装更新"
                   : updateActivity ? updateActivity.phase === "installing" ? "正在安装…" : "正在下载更新…"
                   : checkingUpdate ? "正在检查更新…"
-                  : app.update?.phase === "available" ? "下载更新" : "手动检查更新"}</span>
+                  : app.update?.phase === "available" ? "下载更新" : "检查更新"}</span>
                 {app.update?.phase === "available" && <small>v{app.update.latestVersion}</small>}
+              </button>
+              <button type="button" id="open-changelog"
+                onClick={() => void app.run(() => app.api.openBrowser(`${TOWN_ORIGIN}/changelog?group=desktop`))}>
+                <Icon name="external-link" className="options-icon" /><span>查看更新日志</span>
               </button>
               <button
                 id="collect-logs"
@@ -230,12 +251,11 @@ function ReadyTopbar({ model: app }: { model: AppModel }) {
               >
                 <Icon name="menu-logs" className="options-icon" /><span>{app.collectingLogs ? '正在收集日志…' : '收集日志'}</span>
               </button>
-              <button
-                id="quit-client"
-                onClick={() => void app.run(() => app.api.quit())}
-              >
-                <Icon name="menu-exit" className="options-icon" /><span>退出客户端</span>
-              </button>
+              {app.api.home && (app.homeState?.authenticated || hasToken) &&
+                <button type="button" id="account-sign-out" disabled={!!app.homeBusy}
+                  onClick={() => void app.homeAction('logout')}>
+                  <Icon name="menu-sign-out" className="options-icon" /><span>退出登录</span>
+                </button>}
               <span id="client-version" aria-label="当前客户端版本">
                 {app.update?.currentVersion ? `v${app.update.currentVersion}` : "正在读取版本…"}
               </span>
@@ -248,13 +268,13 @@ function ReadyTopbar({ model: app }: { model: AppModel }) {
                 ‹ 返回
               </button>
               <div className="options-divider" />
-              <button
-                id="open-loom"
-                disabled={!hasToken}
-                onClick={() => void app.run(() => app.api.openLoom())}
-              >
-                打开原版 Loom
+              <button id="open-getting-started" onClick={() => { toggle(false, true); setGuideOpen(true); }}>
+                连接与使用指南
               </button>
+              {app.homeState?.homeBound && app.homeState.beingConnection === 'unavailable' &&
+                <button disabled={!!app.homeBusy} onClick={() => void app.homeAction('retry-being')}>重试 Being 连接</button>}
+              {app.homeState?.homeBound && app.homeState.beingConnection === 'ready' && app.homeState.localPortalUnavailable &&
+                <span>此 Being 的本机 Portal 暂不可用</span>}
               <button
                 data-chat-action="being"
                 disabled={!hasToken}
@@ -279,6 +299,7 @@ function ReadyTopbar({ model: app }: { model: AppModel }) {
             </NavigationMenuMotion>
           </DropdownMenuMotion>}</AnimatePresence>
         </details>, document.body)}
+        {guideOpen && createPortal(<GettingStarted app={app} onClose={() => setGuideOpen(false)} />, document.body)}
       </div>
     </header>
   );
