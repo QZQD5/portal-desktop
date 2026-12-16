@@ -1,4 +1,4 @@
-name: Mac installers for ffdb1ab
+name: Apple Silicon installer for ffdb1ab
 on:
   push:
     branches: [codex/mac-build-ffdb1ab]
@@ -11,10 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
+          - os: macos-26
             arch: arm64
-          - os: macos-15-intel
-            arch: x64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
