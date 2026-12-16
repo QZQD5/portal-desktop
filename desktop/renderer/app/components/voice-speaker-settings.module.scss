@@ -7,6 +7,37 @@
   min-width: 0;
 }
 
+.provider {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 550;
+}
+
+.apiKey {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 14px;
+
+  label {
+    margin: 0;
+    color: var(--text);
+    font-size: 14px;
+    font-weight: 550;
+  }
+}
+
+.sophonHint {
+  margin: 0;
+  color: var(--secondary);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
 .picker {
   container: voice-picker / inline-size;
   overflow: hidden;
@@ -66,8 +97,13 @@
     fill: currentcolor;
   }
 
-  &:hover {
+  &:hover:enabled {
     border-color: var(--voice-ink);
+  }
+
+  &:disabled {
+    opacity: var(--opacity-disabled);
+    cursor: default;
   }
 }
 

@@ -216,7 +216,7 @@ export function createDesktopApplication(options: DesktopOptions) {
         return net.fetch(request, { bypassCustomProtocolHandlers: true });
       });
     }
-    const voicePreview = new VoicePreviewNetwork(shellURL, () => store.connection?.endpoint, request => voice!.previewSpeaker(request));
+    const voicePreview = new VoicePreviewNetwork(shellURL, () => store.connection?.endpoint, (request, apiKey) => voice!.previewSpeaker(request, apiKey));
     voice = new VoiceGateway({
       secretStorage,
       canPrepareOpeningMemory: () => !!lifecycle.window?.isVisible(),
@@ -226,7 +226,7 @@ export function createDesktopApplication(options: DesktopOptions) {
       scenes: () => chatSessions?.list(store.connection?.endpoint) || [],
       binding: () => {
         const scene = chat.currentScene();
-        return store.connection && scene ? { connection: store.connection, scene } : null;
+        return store.connection && scene ? { connection: store.connection, scene, beingName: proxy.beingName || home?.matchedBeingName } : null;
       },
       emit: event => {
         const target = lifecycle.window;
@@ -241,6 +241,7 @@ export function createDesktopApplication(options: DesktopOptions) {
       return init?.body instanceof ReadableStream ? fetch(url, init) : net.fetch(url as string, init);
     });
     proxy.localHistory = (route, init) => voice!.request(route, init);
+    proxy.voiceContext = (endpoint, sceneId) => voice!.voiceContext(endpoint, sceneId);
     if (store.connection) void voice.ensure().catch(error => errorLog.report('gateway-start', error, '本地 Gateway 启动失败，可在聊天中重试。'));
     const workNetwork = new WorkNetwork(shellURL, () => {
       const endpoint = store.connection?.endpoint || '';
@@ -329,8 +330,8 @@ export function createDesktopApplication(options: DesktopOptions) {
       return voice!.start(mode);
     });
     handle('beings:voice-finish-dictation', () => voice!.finishDictation());
-    handle('beings:voice-speaker-preferences', (endpoint: string, update?: VoiceSpeakerUpdate) => voice!.speakerPreferences(endpoint, update));
-    handle('beings:voice-speaker-preview-access', (endpoint: string) => voicePreview.access(endpoint));
+    handle('beings:voice-speaker-preferences', (endpoint: string, update?: VoiceSpeakerUpdate, access?: string) => voice!.speakerPreferences(endpoint, update, access));
+    handle('beings:voice-speaker-preview-access', (endpoint: string, apiKey?: string) => voicePreview.access(endpoint, apiKey));
     handle('beings:voice-speaker-preview-release', (key: string) => voicePreview.release(key));
     handle('beings:voice-stop', () => voice!.disconnect());
     handle('beings:voice-send', (event: import('../../shared/voice').VoiceEvent) => voice!.send(event));

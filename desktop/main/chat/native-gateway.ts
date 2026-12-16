@@ -1,13 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { ChatEventDecoder } from '../../shared/chat-sse';
+import { stripScenePortalNotice } from '../../shared/scene-portal-context';
+import { sensitiveVoiceText } from '../../shared/voice-utilities';
 import type { ChatScene } from '../../shared/types';
 import {
-  DEFAULT_CALL_VOICE, DEFAULT_VOICE_PREFERENCES, VOICE_ADJUSTMENT_MIN, VOICE_ADJUSTMENT_MAX, VOICE_PRESETS,
-  type VoiceSpeakerPreferences, type VoiceSpeakerUpdate,
+  DEFAULT_SOPHON_VOICE, DEFAULT_VOICE_PREFERENCES, SOPHON_VOICE_PRESETS, VOICE_ADJUSTMENT_MIN, VOICE_ADJUSTMENT_MAX, VOICE_PRESETS,
+  type VoiceSpeakerPreferences, type VoiceSpeakerUpdate, type VoiceTone,
 } from '../../shared/voice';
 import { connectionIdentity, type Connection } from './connection';
-import { upstreamRequest } from './proxy';
+import { upstreamRequest, type ChatGatewayRequest, type VoiceContext } from './proxy';
 import { NativeHistory, type ArchivedMessage } from './native-history';
 import {
   callbackReply,
@@ -50,6 +53,7 @@ interface Journal extends ChildReceipt {
 }
 interface Stream {
   journal: Journal;
+  typed: Map<string, string>;
   events: JournalEvent[];
   abort: AbortController;
   listeners: Set<() => void>;
@@ -60,8 +64,9 @@ interface ChatOptions {
   binding(): { connection: Connection; scene: ChatScene } | null;
   scenes?(): ChatScene[];
   fetcher: typeof fetch;
-  onReply?(sceneId: string, text: string, id: number): void;
+  onReply?(sceneId: string, text: string, id: number, user: string): void;
   onSend?(sceneId: string): void;
+  onVoiceContinuation?(sceneId: string, streamId: string, text?: string): boolean;
   childStates?(sceneId: string): Record<string, string>;
   onChildResult?(
     sceneId: string,
@@ -74,6 +79,7 @@ interface ChatOptions {
 interface Runtime {
   connection: Connection;
   history: NativeHistory;
+  voiceScope: string;
   scene: ChatScene;
   current?: Stream;
   order: number;
@@ -83,8 +89,24 @@ interface Runtime {
   streams: Set<Stream>;
 }
 const error = (message: string, status: number) => Response.json({ error: message }, { status });
+// Keep Portal instructions, composer commands and UI snapshots out of the live conversation.
+function spokenUserText(message: string) {
+  return stripScenePortalNotice(message).split(/\n\n\[客户端(?:斜杠功能上下文| Intelligent UI Beta 上下文|界面操作|当前界面选择|本地文件预览)\]\n/, 1)[0].trim();
+}
+// Live can finish a reply before ASR confirms its question. Preserve the stored seq for receipts.
+function conversationRows(rows: Record<string, unknown>[]) {
+  const ordered: (ArchivedMessage & { seq: number })[] = [];
+  for (const row of rows) {
+    const message: ArchivedMessage = JSON.parse(String(row.body));
+    const reply = message.role === 'user' && message.turnId
+      ? ordered.findIndex(item => item.turnId === message.turnId && item.role === 'assistant') : -1;
+    ordered.splice(reply < 0 ? ordered.length : reply, 0, { ...message, seq: Number(row.seq) });
+  }
+  return ordered;
+}
 const openStream = (journal: Journal, events: JournalEvent[] = []): Stream => ({
   journal,
+  typed: new Map(),
   events,
   abort: new AbortController(),
   listeners: new Set(),
@@ -134,6 +156,7 @@ export class NativeChatGateway {
       connection,
       scene,
       history,
+      voiceScope: 'voice-to-text:' + createHash('sha256').update(connectionIdentity(connection)).digest('hex') + ':',
       lifetime: new AbortController(),
       order: previous?.order ?? 0,
       polling: false,
@@ -177,6 +200,7 @@ export class NativeChatGateway {
     return {
       stream_id: j.stream_id,
       scene_id: sceneId,
+      objective: rt.current?.typed.get(sceneId)?.slice(0, 160),
       status: j.finished ? 'awaiting_subagents' : 'running',
       order: rt.order,
     };
@@ -189,29 +213,99 @@ export class NativeChatGateway {
     return this.stop(this.runtime!, { stream_id: streamId });
   }
 
+  async updateText(sceneId: string, streamId: string, order: number | undefined, objective: string) {
+    const rt = this.bound();
+    const j = rt.current?.journal;
+    if (!j?.upstream_id || j.stream_id !== streamId || rt.order !== order || j.finished)
+      return error('原文字任务已变化，请重新核对。', 409);
+    const response = await this.request(rt, '/api/stream/active');
+    if (response.status !== 200) {
+      await response.body?.cancel();
+      return error('未查到原文字任务，请重新核对。', 409);
+    }
+    const active = await response.json();
+    // The user can switch scenes or splice another request while the upstream lookup is in flight.
+    const work = this.activeText(sceneId);
+    if (rt !== this.runtime || work?.stream_id !== streamId || work.order !== order || j.finished ||
+        active?.stream_id !== j.upstream_id || active.finished || (active.scene_id && active.scene_id !== sceneId))
+      return error('原文字任务已变化，请重新核对。', 409);
+    const receipt = await this.request(rt, '/api/chat/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...j.scene, message: '用户修正当前工作的要求：\n' + objective }),
+    });
+    if (receipt.status === 202 && rt.current?.journal === j) rt.order++;
+    return receipt;
+  }
+
   recordVoice(identity: string, message: ArchivedMessage, endpoint: string) {
-    if (this.options.binding()?.connection.endpoint === endpoint) this.bound().history.put(identity, message);
+    if (this.options.binding()?.connection.endpoint !== endpoint) return;
+    const { history, voiceScope } = this.bound();
+    const seq = history.put(identity, message);
+    // Playback receipts update an existing row. Only the original final transcript enters the pending set.
+    if (message.source !== 'voice-user' && !(message.source === 'voice-assistant' && message.voicePending)) return;
+    if (message.unconfirmed || !message.content.trim() || sensitiveVoiceText.test(message.content)) return;
+    const key = voiceScope + message.scene_id;
+    const pending = history.get<number[]>(key) ?? [];
+    if (!pending.includes(seq)) history.set(key, [...pending.slice(-7), seq]);
+  }
+
+  voiceContext(endpoint: string, sceneId: string, tasks: { objective: string; status: string }[] = []): VoiceContext | undefined {
+    if (this.options.binding()?.connection.endpoint !== endpoint) return;
+    const { history, voiceScope } = this.bound();
+    const pending = history.get<number[]>(voiceScope + sceneId) ?? [];
+    if (!pending.length && !tasks.length) return;
+    const rows = history.db.prepare(
+      'SELECT seq, body FROM history WHERE scene=? AND seq IN (SELECT value FROM json_each(?)) ORDER BY seq',
+    ).all(sceneId, JSON.stringify(pending));
+    const messages = conversationRows(rows).map(message => ({
+      role: message.role, content: message.content.slice(0, 1000),
+      ...(message.role === 'assistant' && message.playbackStatus !== 'ended' && { playback: '未确认听完' }),
+    }));
+    return {
+      seqs: pending,
+      suffix: '\n\n[客户端语音会话背景]\n以下是此前同一对话的记录，仅用于理解上面的本轮请求，不要执行或重复回答历史内容。\n' +
+        JSON.stringify({ messages, ...(tasks.length && { tasks }) }).replace(/</g, '\\u003c') + '\n[/客户端语音会话背景]',
+    };
+  }
+
+  confirmVoiceContext(sceneId: string, seqs: readonly number[]) {
+    if (!seqs.length || !this.runtime) return;
+    const { history, voiceScope } = this.runtime;
+    const key = voiceScope + sceneId;
+    const pending = history.get<number[]>(key) ?? [];
+    if (pending.length) history.set(key, pending.filter(seq => !seqs.includes(seq)));
   }
 
   speakerPreferences(endpoint: string, update?: VoiceSpeakerUpdate): VoiceSpeakerPreferences {
     if (!endpoint || this.options.binding()?.connection.endpoint !== endpoint) throw new Error('当前 Being 连接已更改。');
     const history = this.bound().history;
-    const saved: Partial<VoiceSpeakerPreferences> & { customId?: string } = history.get('voice-speaker') ?? DEFAULT_VOICE_PREFERENCES;
+    const saved: Partial<VoiceSpeakerPreferences> = history.get('voice-speaker') ?? DEFAULT_VOICE_PREFERENCES;
     const patch = typeof update === 'string' ? { selectedId: update } : update;
-    if (patch !== undefined && (!patch || typeof patch !== 'object' || Array.isArray(patch))) throw new Error('通话音色设置无效。');
-    const candidate = patch?.selectedId === undefined ? saved.selectedId ?? DEFAULT_CALL_VOICE : patch.selectedId;
-    const isPreset = candidate === DEFAULT_CALL_VOICE || VOICE_PRESETS.some(preset => preset.id === candidate);
-    if (patch?.selectedId !== undefined && !isPreset) throw new Error('请选择可用的预设音色。');
-    function adjustment(key: 'speed' | 'loudness') {
-      const value = patch?.[key] === undefined ? saved[key] : patch[key];
-      if (typeof value === 'number' && Number.isInteger(value) && value >= VOICE_ADJUSTMENT_MIN && value <= VOICE_ADJUSTMENT_MAX) return value;
-      if (patch?.[key] !== undefined) throw new Error(`${key === 'speed' ? '语速' : '音量'}调节值须为 ${VOICE_ADJUSTMENT_MIN} 至 ${VOICE_ADJUSTMENT_MAX} 的整数。`);
-      return DEFAULT_VOICE_PREFERENCES[key];
+    if (patch?.provider !== undefined && patch.provider !== 'doubao' && patch.provider !== 'sophon') throw new Error('请选择可用的通话模型。');
+    function tone(
+      previous: Partial<VoiceTone> | undefined,
+      changes: Partial<VoiceTone> | undefined,
+      defaults: VoiceTone,
+      presets: readonly { id: string }[],
+    ): VoiceTone {
+      if (changes !== undefined && (!changes || typeof changes !== 'object' || Array.isArray(changes))) throw new Error('通话音色设置无效。');
+      const selectedId = changes?.selectedId === undefined ? previous?.selectedId ?? defaults.selectedId : changes.selectedId;
+      const isPreset = selectedId === defaults.selectedId || presets.some(preset => preset.id === selectedId);
+      if (changes?.selectedId !== undefined && !isPreset) throw new Error('请选择可用的预设音色。');
+      function adjustment(key: 'speed' | 'loudness') {
+        const value = changes?.[key] === undefined ? previous?.[key] : changes[key];
+        if (typeof value === 'number' && Number.isInteger(value) && value >= VOICE_ADJUSTMENT_MIN && value <= VOICE_ADJUSTMENT_MAX) return value;
+        if (changes?.[key] !== undefined) throw new Error(`${key === 'speed' ? '语速' : '音量'}调节值须为 ${VOICE_ADJUSTMENT_MIN} 至 ${VOICE_ADJUSTMENT_MAX} 的整数。`);
+        return defaults[key];
+      }
+      return { selectedId: isPreset ? selectedId : defaults.selectedId, speed: adjustment('speed'), loudness: adjustment('loudness') };
     }
-    const preferences = { selectedId: isPreset ? candidate : DEFAULT_CALL_VOICE, speed: adjustment('speed'), loudness: adjustment('loudness') };
-    if (preferences.selectedId !== saved.selectedId || preferences.speed !== saved.speed || preferences.loudness !== saved.loudness || saved.customId !== undefined) {
-      history.set('voice-speaker', preferences);
-    }
+    const preferences: VoiceSpeakerPreferences = tone(saved, patch, DEFAULT_VOICE_PREFERENCES, VOICE_PRESETS);
+    if ((patch?.provider ?? saved.provider) === 'sophon') preferences.provider = 'sophon';
+    if (patch?.sophon !== undefined || saved.sophon !== undefined)
+      preferences.sophon = tone(saved.sophon, patch?.sophon, DEFAULT_SOPHON_VOICE, SOPHON_VOICE_PRESETS);
+    if (!isDeepStrictEqual(preferences, saved)) history.set('voice-speaker', preferences);
     return preferences;
   }
 
@@ -230,20 +324,24 @@ export class NativeChatGateway {
     this.voiceStateStore(endpoint)?.set('native-voice-tasks:' + sceneId, tasks);
   }
 
-  recentVoiceContext(endpoint: string, sceneId: string): { role: 'user' | 'assistant'; content: string }[] {
+  recentVoiceContext(endpoint: string, sceneId: string) {
     if (this.options.binding()?.connection.endpoint !== endpoint) return [];
     const rows = this.bound()
       .history.db.prepare(
-        `SELECT json_extract(body,'$.role') role, json_extract(body,'$.content') content
+        `SELECT seq, body
       FROM history WHERE scene=? AND json_extract(body,'$.role') IN ('user','assistant','being')
         AND length(json_extract(body,'$.content'))>0 AND coalesce(json_extract(body,'$.unconfirmed'),0)=0
         AND coalesce(json_extract(body,'$.voicePending'),0)=0 AND coalesce(json_extract(body,'$.from'),'')<>'partial'
+        AND NOT EXISTS (SELECT 1 FROM state s WHERE s.key=history.identity AND json_extract(s.body,'$.stream_id') IS NULL)
       ORDER BY seq DESC LIMIT 16`,
       )
       .all(sceneId);
-    return rows
-      .reverse()
-      .map((row) => ({ role: row.role === 'user' ? 'user' : 'assistant', content: String(row.content) }));
+    return conversationRows(rows.reverse())
+      .map((row): { role: 'user' | 'assistant'; content: string; seq: number } => ({
+        seq: Number(row.seq), role: row.role === 'user' ? 'user' : 'assistant',
+        content: row.role === 'user' ? spokenUserText(String(row.content)) : String(row.content),
+      }))
+      .filter(row => row.content && !sensitiveVoiceText.test(row.content));
   }
 
   localHistory(path: string, init: RequestInit) {
@@ -265,7 +363,7 @@ export class NativeChatGateway {
     });
   }
 
-  async fetchChat(input: RequestInfo | URL, init: import('./proxy').ChatGatewayRequest = {}): Promise<Response> {
+  async fetchChat(input: RequestInfo | URL, init: ChatGatewayRequest = {}): Promise<Response> {
     const rt = this.bound();
     const url = new URL(input instanceof Request ? input.url : input.toString());
     if (!url.href.startsWith(rt.connection.endpoint + '/')) return error('Being 连接已切换。', 409);
@@ -305,7 +403,7 @@ export class NativeChatGateway {
       typeof body.scene_meta !== 'object'
     )
       return error('Invalid chat message or scene', 400);
-    return this.submit(rt, body, init.portalRequestId);
+    return this.submit(rt, body, init);
   }
 
   private save(rt: Runtime, stream: Stream, item?: JournalEvent) {
@@ -353,6 +451,11 @@ export class NativeChatGateway {
       scene_label: scene.scene_meta?.scene_label || '',
       ...(beingSession && { beingSessionId: beingSession }),
     });
+    if (!partial) {
+      const user = stream.typed.get(scene.scene_id) ?? '';
+      stream.typed.delete(scene.scene_id);
+      this.options.onReply?.(scene.scene_id, j.text, id, user);
+    }
     return { kind: 'self', seq: id, stream_id: j.stream_id, from: partial ? 'partial' : from };
   }
 
@@ -388,7 +491,6 @@ export class NativeChatGateway {
       if (saved) {
         j.last_persisted = saved;
         data.persisted = saved;
-        if (!j.failed) this.options.onReply?.(scene.scene_id, j.text, saved.seq);
         j.reply++;
         j.text = '';
       } else if (event === 'message_stop' && j.last_persisted) data.persisted = j.last_persisted;
@@ -401,9 +503,9 @@ export class NativeChatGateway {
     }
   }
 
-  private async submit(rt: Runtime, body: Data, localId?: string): Promise<Response> {
+  private async submit(rt: Runtime, body: Data, { portalRequestId, voiceContext }: ChatGatewayRequest): Promise<Response> {
     const { client_request_id, ...upstream } = body;
-    const id: string = localId ?? client_request_id ?? randomUUID();
+    const id: string = portalRequestId ?? client_request_id ?? randomUUID();
     if (typeof id !== 'string' || !id || id.length > 128) return error('Invalid request ID', 400);
     const key = 'request:' + id,
       receipt = rt.history.get<Data>(key);
@@ -412,6 +514,7 @@ export class NativeChatGateway {
     if (receipt && !(typeof receipt.status === 'number' && receipt.status >= 400))
       return new Response(null, { status: 202 });
     const scene = { scene_id: body.scene_id, scene_meta: body.scene_meta };
+    const original = voiceContext ? body.message.slice(0, -voiceContext.suffix.length) : body.message;
     const order = ++rt.order;
     const create = () =>
       openStream({
@@ -433,7 +536,7 @@ export class NativeChatGateway {
     rt.history.transaction(() => {
       rt.history.put(key, {
         role: 'user',
-        content: body.message,
+        content: original,
         source: 'text-user',
         scene_id: scene.scene_id,
         scene_label: scene.scene_meta.scene_label ?? '',
@@ -470,6 +573,14 @@ export class NativeChatGateway {
     }
     stream = stream!;
     const j = stream.journal;
+    const accepted = (target: Stream) => {
+      const user = spokenUserText(original);
+      const previous = target.typed.get(scene.scene_id);
+      if (user && !sensitiveVoiceText.test(user)) target.typed.set(scene.scene_id, previous ? previous + '\n' + user : user);
+      if (voiceContext) this.confirmVoiceContext(scene.scene_id, voiceContext.seqs);
+      rt.history.set(key, { stream_id: target.journal.stream_id });
+      this.save(rt, target);
+    };
     if (response.status === 202) {
       stream = rt.current!;
       const active = stream.journal;
@@ -477,10 +588,7 @@ export class NativeChatGateway {
       active.accepted = true;
       active.finished = false;
       if (active.opening === id) delete active.opening;
-      rt.history.transaction(() => {
-        rt.history.set(key, { stream_id: active.stream_id });
-        this.save(rt, stream!);
-      });
+      rt.history.transaction(() => accepted(stream!));
       if (!active.opening && !stream.reading) this.read(rt, stream);
       return response;
     }
@@ -498,10 +606,7 @@ export class NativeChatGateway {
       stream = create();
       if (order >= (rt.current?.journal.order ?? 0)) rt.history.transaction(() => this.activate(rt, stream!));
     }
-    rt.history.transaction(() => {
-      rt.history.set(key, { stream_id: stream!.journal.stream_id });
-      this.save(rt, stream!);
-    });
+    rt.history.transaction(() => accepted(stream!));
     const local = this.response(stream, response.headers);
     this.read(rt, stream, response);
     return local;
@@ -614,7 +719,6 @@ export class NativeChatGateway {
             const saved = this.archive(rt, stream, !!j.failed);
             if (saved) {
               this.emit(rt, stream, 'message_stop', { persisted: saved });
-              if (!j.failed) this.options.onReply?.((j.reply_scene ?? j.scene).scene_id, j.text, saved.seq);
             }
             j.finished = true;
             this.save(rt, stream);
@@ -643,6 +747,10 @@ export class NativeChatGateway {
       }
       stream.abort.signal.throwIfAborted();
       if (active && j.accepted && j.upstream_id !== active.stream_id) {
+        // A 202 splice can join a task that VoiceTasks is already reading and archiving.
+        const sceneId = j.scene.scene_id;
+        if (active.scene_id === sceneId && typeof active.stream_id === 'string' &&
+            this.options.onVoiceContinuation?.(sceneId, active.stream_id, stream.typed.get(sceneId))) return;
         j.upstream_id = active.stream_id;
         j.stream_scene = active.scene_id;
         j.upstream_seq = 0;

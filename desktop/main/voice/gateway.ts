@@ -1,21 +1,25 @@
 import { createHash, randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import type { ChatScene } from '../../shared/types';
-import { voiceHandshakeFailure, type VoiceEvent, type VoiceSpeakerUpdate } from '../../shared/voice';
-import { RealtimeVoice, type RealtimeVoiceOptions, type VoiceWireHandlers } from '../../shared/voice-realtime';
-import { pendingCallMemoryKey, VoiceTasks } from '../../shared/voice-tasks';
+import { DEFAULT_SOPHON_VOICE, voiceHandshakeFailure, type VoiceEvent, type VoiceSpeakerUpdate } from '../../shared/voice';
+import { RealtimeVoice, type VoiceWireHandlers } from '../../shared/voice-realtime';
+import { pendingCallMemoryKey, voiceReplyText, VoiceTasks } from '../../shared/voice-tasks';
+import { sensitiveVoiceText } from '../../shared/voice-utilities';
 import { NativeChatGateway } from '../chat/native-gateway';
 import type { ArchivedMessage } from '../chat/native-history';
-import { upstreamRequest } from '../chat/proxy';
+import { upstreamRequest, type ChatGatewayRequest } from '../chat/proxy';
 import { connectionIdentity, type Connection } from '../chat/connection';
 import { DevelopmentGateway } from './legacy-gateway';
 import { isSpeakerPreviewSession, renderSpeakerPreview } from './speaker-preview';
+import { previewSophon, sophonConnection, sophonHealth, speakSophon, type SophonConnection } from './sophon';
 import { afterTextChat, VoiceOpeningMemory } from './opening-memory-cache';
+import type { OpeningMemory } from './opening-memory';
 import type { SecretStorage } from '../app/settings';
 
 export interface VoiceBinding {
   connection: Connection;
   scene: ChatScene;
+  beingName?: string;
 }
 export interface GatewayOptions {
   directory: string;
@@ -52,9 +56,11 @@ function providerSocket(binding: VoiceBinding, fixture: NodeJS.ProcessEnv | unde
   });
 }
 
-function openProvider(binding: VoiceBinding, fixture: NodeJS.ProcessEnv | undefined, handlers: VoiceWireHandlers, log: GatewayOptions['logConnection']) {
+function openProvider(binding: VoiceBinding, fixture: NodeJS.ProcessEnv | undefined, handlers: VoiceWireHandlers, log: GatewayOptions['logConnection'], sophon?: SophonConnection) {
   const dialedAt = performance.now();
-  const socket = providerSocket(binding, fixture);
+  const socket = sophon
+    ? new WebSocket(sophon.ws + '/realtime', { headers: sophon.headers, handshakeTimeout: 8000, maxPayload: 4 * 1024 * 1024 })
+    : providerSocket(binding, fixture);
   socket.on('open', () => {
     log?.('gateway-open', Math.round(performance.now() - dialedAt));
     handlers.open();
@@ -66,14 +72,18 @@ function openProvider(binding: VoiceBinding, fixture: NodeJS.ProcessEnv | undefi
   socket.on('unexpected-response', (_request, response) => {
     response.resume();
     log?.('gateway-error', Math.round(performance.now() - dialedAt), response.statusCode);
-    handlers.error(...voiceHandshakeFailure(response.statusCode!));
+    if (sophon) handlers.error(response.statusCode === 401 || response.statusCode === 403
+      ? 'Sophon 鉴权失败，请在通话音色中更新 API Key。'
+      : `Sophon 连接失败（HTTP ${response.statusCode}），请稍后重试。`, false);
+    else handlers.error(...voiceHandshakeFailure(response.statusCode!));
     socket.terminate();
   });
   socket.on('error', (error: NodeJS.ErrnoException) => {
     if (error.code) log?.('gateway-error', Math.round(performance.now() - dialedAt), error.code);
     const transient = ['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH', 'EPIPE'].includes(error.code || '');
     const code = error.code ? `（${error.code}）` : '';
-    handlers.error(`无法连接语音网关${code}，请检查网络连接。`, transient || undefined);
+    handlers.error(sophon ? `无法连接 Sophon${code}，请检查网络或在设置中切回豆包。` :
+      `无法连接语音网关${code}，请检查网络连接。`, transient || undefined);
   });
   socket.on('close', code => handlers.close(code));
   return {
@@ -94,8 +104,13 @@ export class VoiceGateway {
   private legacy?: DevelopmentGateway;
   private chat: NativeChatGateway;
   private openingMemory?: VoiceOpeningMemory;
+  private callMemory?: OpeningMemory;
   private session?: { client: RealtimeVoice; mode?: 'dictation' };
   private preview?: { identity: string; controller: AbortController };
+  private checkedSophon?: { identity: string; expires: number; access: string; encryptedKey: string };
+  private get fixture() {
+    return this.options.packaged ? undefined : this.options.env || process.env;
+  }
   private voiceScene = '';
   private tasks = new Map<string, VoiceTasks>();
   private account = '';
@@ -117,10 +132,13 @@ export class VoiceGateway {
         this.openingMemory?.invalidate(afterTextChat);
         if (scene === this.voiceScene) this.conversation?.send({ type: 'response.cancel' });
       },
-      onReply: (scene, text) => {
+      onReply: (scene, text, seq, user) => {
         this.openingMemory?.schedule(afterTextChat);
-        if (scene === this.voiceScene) this.conversation?.speak(text, [], 'text');
+        if (scene !== this.voiceScene || !this.conversation) return;
+        if (!sensitiveVoiceText.test(text)) this.conversation.syncTextTurn(user, text, seq);
+        this.conversation.speak(voiceReplyText(text), [], 'text');
       },
+      onVoiceContinuation: (scene, stream, text) => this.tasks.get(scene)?.attachText(stream, text) ?? false,
       childStates: scene =>
         scene
           ? (this.tasks.get(scene)?.childStates() ?? {})
@@ -165,26 +183,74 @@ export class VoiceGateway {
       this.openingMemory?.schedule();
     }
   }
-  async fetchChat(input: RequestInfo | URL, init?: RequestInit) {
+  async fetchChat(input: RequestInfo | URL, init?: ChatGatewayRequest) {
     if (this.legacy) return this.legacy.fetchChat(input, init);
     await this.syncBinding();
     return this.chat.fetchChat(input, init);
+  }
+  voiceContext(endpoint: string, sceneId: string) {
+    if (this.legacy) return;
+    const tasks = this.account === this.identity ? this.tasks.get(sceneId)?.taskContext()
+      .filter(task => ['queued', 'running', 'delegated'].includes(task.status))
+      .map(({ objective, status }) => ({ objective, status })) : undefined;
+    return this.chat.voiceContext(endpoint, sceneId, tasks);
   }
   async request(pathname: string, init: RequestInit = {}) {
     if (this.legacy) return this.legacy.request(pathname, init);
     await this.syncBinding();
     return this.chat.localHistory(pathname, init);
   }
-  speakerPreferences(endpoint: string, update?: VoiceSpeakerUpdate) {
-    return this.chat.speakerPreferences(endpoint, update);
-  }
-  async previewSpeaker(request: Request): Promise<Response> {
-    const input = await request.json().catch(() => null);
+  speakerPreferences(endpoint: string, update?: VoiceSpeakerUpdate, access?: string) {
     const binding = this.options.binding();
-    if (!binding || request.headers.get('X-Portal-Being-Endpoint') !== binding.connection.endpoint ||
-        new URL(request.url).pathname !== '/v1/realtime/' + encodeURIComponent(binding.connection.being))
+    if (!binding || binding.connection.endpoint !== endpoint) throw new Error('当前 Being 连接已更改。');
+    const history = this.chat.voiceStateStore(endpoint)!;
+    const key = this.taskScope(binding) + 'sophon-api-key';
+    const configured = !!history.get(key);
+    const provider = typeof update === 'object' ? update?.provider : undefined;
+    const switching = provider && provider !== (this.chat.speakerPreferences(endpoint).provider ?? 'doubao');
+    if ((switching || access) && this.session) throw new Error('请先结束通话或语音输入，再切换通话模型。');
+    if (provider === 'sophon' && (switching || access || !configured)) {
+      const verified = this.checkedSophon;
+      if (!verified || verified.identity !== this.identity || verified.access !== access || verified.expires < Date.now())
+        throw new Error('Sophon 连接尚未验证，请重新保存。');
+      this.checkedSophon = undefined;
+      return history.transaction(() => {
+        const preferences = this.chat.speakerPreferences(endpoint, update);
+        history.set(key, verified.encryptedKey);
+        return { ...preferences, sophonKeyConfigured: true };
+      });
+    }
+    const preferences = this.chat.speakerPreferences(endpoint, update);
+    return configured ? { ...preferences, sophonKeyConfigured: true } : preferences;
+  }
+  private savedSophonKey(binding: VoiceBinding) {
+    const encrypted = this.chat.voiceStateStore(binding.connection.endpoint)?.get<string>(this.taskScope(binding) + 'sophon-api-key');
+    return encrypted && this.options.secretStorage?.decryptString(Buffer.from(encrypted, 'base64'));
+  }
+  async previewSpeaker(request: Request, apiKey?: string): Promise<Response> {
+    const binding = this.options.binding();
+    if (!binding || request.headers.get('X-Portal-Being-Endpoint') !== binding.connection.endpoint)
       return new Response('当前 Being 连接已更改。', { status: 403 });
-    if (!isSpeakerPreviewSession(input)) return new Response('试听参数无效。', { status: 400 });
+    const path = new URL(request.url).pathname;
+    if (path === '/sophon/v1/health' && request.method === 'GET') {
+      this.checkedSophon = undefined;
+      if (this.legacy || this.session) return new Response('当前语音连接不支持切换。', { status: 409 });
+      const identity = this.identity;
+      const access = request.headers.get('X-Voice-Access');
+      const secret = apiKey ?? this.savedSophonKey(binding);
+      if (!secret) return new Response('请填写 Sophon API Key。', { status: 401 });
+      const response = await sophonHealth(sophonConnection(secret, this.fixture), request.signal);
+      if (access && response.status === 200 && (await response.clone().text()).trim() === 'ok' && !request.signal.aborted) {
+        const storage = this.options.secretStorage;
+        if (!storage?.isEncryptionAvailable()) throw new Error('无法安全保存 Sophon API Key。');
+        this.checkedSophon = { identity, access, expires: Date.now() + 30_000, encryptedKey: storage.encryptString(secret).toString('base64') };
+      }
+      return response;
+    }
+    const sophon = path === '/sophon/v1/audio/speech';
+    if (!sophon && path !== '/v1/realtime/' + encodeURIComponent(binding.connection.being))
+      return new Response('当前 Being 连接已更改。', { status: 403 });
+    const input = await request.json().catch(() => null);
     if (this.legacy) return new Response('外部开发网关不支持试听。', { status: 409 });
     if (this.session) return new Response('请先结束通话或语音输入，再试听音色。', { status: 409 });
     this.preview?.controller.abort();
@@ -193,10 +259,15 @@ export class VoiceGateway {
     try {
       const signal = AbortSignal.any([request.signal, controller.signal]);
       if (signal.aborted) return new Response(null, { status: 499 });
-      const fixture = this.options.packaged ? undefined : this.options.env || process.env;
-      return await renderSpeakerPreview(providerSocket(binding, fixture), input, signal);
+      if (sophon) {
+        const secret = apiKey ?? this.savedSophonKey(binding);
+        if (!secret) return new Response('请填写 Sophon API Key。', { status: 401 });
+        return await previewSophon(sophonConnection(secret, this.fixture), input, signal);
+      }
+      if (!isSpeakerPreviewSession(input)) return new Response('试听参数无效。', { status: 400 });
+      return await renderSpeakerPreview(providerSocket(binding, this.fixture), input, signal);
     } catch {
-      return new Response('无法连接试听服务，请检查 Being 连接。', { status: 502 });
+      return new Response(sophon ? '无法连接 Sophon 试听服务。' : '无法连接试听服务，请检查 Being 连接。', { status: 502 });
     } finally {
       if (this.preview?.controller === controller) this.preview = undefined;
     }
@@ -218,6 +289,7 @@ export class VoiceGateway {
     const tasks = new VoiceTasks({
       callbackHost: true,
       textWork: () => this.chat.activeText(id),
+      updateText: (streamId, order, objective) => this.chat.updateText(id, streamId, order, objective),
       stopText: (streamId, order) => this.chat.stopText(id, streamId, order),
       scene: () => {
         const current = this.options.binding();
@@ -225,10 +297,15 @@ export class VoiceGateway {
       },
       onCallMemoryError: this.options.onCallMemoryError,
       onMemoryChange: phase => {
-        if (phase === 'pending') openingMemory?.invalidate();
-        else openingMemory?.schedule();
+        if (phase === 'pending') {
+          this.callMemory = undefined;
+          openingMemory?.invalidate();
+        } else openingMemory?.schedule();
       },
       history: () => this.chat.recentVoiceContext(connection.endpoint, id),
+      onHistoryAccepted: seqs => {
+        if (this.account === this.identity && this.tasks.get(id) === tasks) this.chat.confirmVoiceContext(id, seqs);
+      },
       load: () => this.chat.readVoiceTasks(connection.endpoint, storeKey),
       save: rows => this.chat.saveVoiceTasks(connection.endpoint, storeKey, rows),
       read: key => this.chat.readVoiceTasks(connection.endpoint, JSON.stringify([storeKey, key])),
@@ -263,16 +340,27 @@ export class VoiceGateway {
     this.tasks.set(id, tasks);
     return tasks;
   }
-  private createConversation(binding: VoiceBinding, connect: RealtimeVoiceOptions['connect']) {
+  private createConversation(binding: VoiceBinding) {
     const { scene, connection } = binding;
+    const outputPreferences = this.speakerPreferences(connection.endpoint);
+    let sophon: SophonConnection | undefined;
+    if (outputPreferences.provider === 'sophon') {
+      const secret = this.savedSophonKey(binding);
+      if (!secret) throw new Error('请在通话音色中设置 Sophon API Key。');
+      sophon = sophonConnection(secret, this.fixture);
+    }
     const tasks = this.sceneTasks(binding),
       sessionId = randomUUID();
     const pending = new Map<string, ArchivedMessage>();
+    // Ordinary typed turns invalidate the next call's cache, not this conversation's opening profile.
+    this.callMemory = this.openingMemory?.current();
     const voice = new RealtimeVoice({
-      connect,
-      outputPreferences: this.speakerPreferences(connection.endpoint),
+      connect: handlers => openProvider(binding, this.fixture, handlers, this.options.logConnection, sophon),
+      outputPreferences,
+      synthesize: sophon ? (text, signal, audio) =>
+        speakSophon(sophon, (outputPreferences.sophon ?? DEFAULT_SOPHON_VOICE).selectedId, text, signal, audio) : undefined,
       history: () => this.chat.recentVoiceContext(connection.endpoint, scene.scene_id),
-      context: () => ({ being_name: this.options.townName?.() || connection.being, scene, being_memory: this.openingMemory?.current() }),
+      context: () => ({ being_name: binding.beingName, scene, being_memory: this.callMemory }),
       taskContext: () => tasks.taskContext(),
       captureTargets: () => tasks.cancellableIds(),
       tools: tasks.tools,
@@ -347,11 +435,12 @@ export class VoiceGateway {
     }
     const startedAt = performance.now();
     this.preview?.controller.abort();
-    const connect = (handlers: VoiceWireHandlers) =>
-      openProvider(binding, this.options.packaged ? undefined : this.options.env || process.env, handlers, this.options.logConnection);
     const voice = mode === 'dictation'
-      ? new RealtimeVoice({ connect, dictation: true, emit: event => this.options.emit(event) })
-      : this.createConversation(binding, connect);
+      ? new RealtimeVoice({
+          connect: handlers => openProvider(binding, this.fixture, handlers, this.options.logConnection),
+          dictation: true, emit: event => this.options.emit(event),
+        })
+      : this.createConversation(binding);
     this.voiceScene = binding.scene.scene_id;
     this.session = { client: voice, mode };
     try {
@@ -386,6 +475,7 @@ export class VoiceGateway {
     this.session?.client.stop();
     this.session = undefined;
     this.voiceScene = '';
+    this.callMemory = undefined;
     this.openingMemory?.schedule();
   }
   async shutdown() {

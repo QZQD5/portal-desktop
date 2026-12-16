@@ -1,8 +1,9 @@
 export type VoiceEvent = { type: string; [key: string]: unknown };
 export const VOICE_CLONE_PREVIEW_TEXT = '你好，这是我的通话音色。很高兴和你聊天。';
-export const DEFAULT_CALL_VOICE = 'zh_female_vv_jupiter_bigtts';
+export const DEFAULT_CALL_VOICE = 'zh_female_vv_uranus_bigtts';
+// Volcengine's S2S full-duplex speaker catalog: https://www.volcengine.com/docs/6561/1257544
 export const VOICE_PRESETS = [
-  { id: 'zh_female_vv_uranus_bigtts', name: '灵动女声', group: '日常交谈' },
+  { id: DEFAULT_CALL_VOICE, name: '灵动女声', group: '日常交谈' },
   { id: 'zh_female_xiaohe_uranus_bigtts', name: '亲切聊天女声', group: '日常交谈' },
   { id: 'zh_female_shuangkuaisisi_uranus_bigtts', name: '爽朗女声', group: '日常交谈' },
   { id: 'zh_female_tianmeixiaoyuan_uranus_bigtts', name: '清甜女声', group: '日常交谈' },
@@ -22,17 +23,51 @@ export const VOICE_PRESETS = [
   { id: 'ICL_uranus_zh_male_youmodaye_tob', name: '诙谐大爷声', group: '角色音色' },
   { id: 'zh_male_naiqimengwa_uranus_bigtts', name: '奶气童声', group: '角色音色' },
   { id: 'ICL_uranus_zh_male_jijiazhineng_tob', name: '机甲电子音', group: '角色音色' },
+  { id: 'zh_female_wenroushunv_uranus_bigtts', name: '温婉女声', group: '日常交谈' },
+  { id: 'zh_female_qiaopinv_uranus_bigtts', name: '俏皮女声', group: '日常交谈' },
+  { id: 'zh_male_ruyaqingnian_uranus_bigtts', name: '儒雅青年男声', group: '日常交谈' },
+  { id: 'zh_male_huolixiaoge_uranus_bigtts', name: '活力男声', group: '日常交谈' },
+  { id: 'zh_male_fanjuanqingnian_uranus_bigtts', name: '松弛青年男声', group: '日常交谈' },
+  { id: 'zh_male_shenyeboke_uranus_bigtts', name: '深夜播客男声', group: '故事讲述' },
+  { id: 'zh_female_shaoergushi_uranus_bigtts', name: '童话讲述女声', group: '故事讲述' },
+  { id: 'zh_female_jitangnv_uranus_bigtts', name: '暖心独白女声', group: '故事讲述' },
+  { id: 'zh_male_jieshuoxiaoming_uranus_bigtts', name: '轻快解说男声', group: '讲解播报' },
+  { id: 'zh_female_yingyujiaoxue_uranus_bigtts', name: '课堂讲解女声', group: '讲解播报' },
+  { id: 'zh_female_kefunvsheng_uranus_bigtts', name: '温和客服女声', group: '讲解播报' },
+  { id: 'zh_female_liuchangnv_uranus_bigtts', name: '流畅播报女声', group: '讲解播报' },
+  { id: 'zh_female_tvbnv_uranus_bigtts', name: '港剧对白女声', group: '角色音色' },
+  { id: 'ICL_uranus_zh_female_jinglingxiangdao_tob', name: '精灵向导女声', group: '角色音色' },
+  { id: 'zh_female_zhishuaiyingzi_uranus_bigtts', name: '直率大姐声', group: '角色音色' },
+  { id: 'zh_female_peiqi_uranus_bigtts', name: '童趣卡通女声', group: '角色音色' },
+  { id: 'zh_male_silang_uranus_bigtts', name: '威严古装男声', group: '角色音色' },
+  { id: 'zh_male_lanyinmianbao_uranus_bigtts', name: '慵懒绵软男声', group: '角色音色' },
+  { id: 'zh_male_aojiaobazong_uranus_bigtts', name: '傲娇总裁男声', group: '角色音色' },
+  { id: 'zh_male_sunwukong_uranus_bigtts', name: '顽皮灵猴男声', group: '角色音色' },
 ] as const;
-export interface VoiceSpeakerPreferences {
+export const SOPHON_VOICE_PRESETS = [
+  ...VOICE_PRESETS.map(preset => ({ ...preset, id: 'v_' + preset.id.toLowerCase() })),
+  { id: 'chelsie', name: '自然女声', group: 'Sophon 原生' },
+  { id: 'chelsie_zh', name: '中文女声', group: 'Sophon 原生' },
+] as const;
+export interface VoiceTone {
   selectedId: string;
   speed: number;
   loudness: number;
 }
-export type VoiceSpeakerUpdate = Partial<VoiceSpeakerPreferences> | string;
+export interface VoiceSpeakerPreferences extends VoiceTone {
+  provider?: 'doubao' | 'sophon';
+  sophon?: VoiceTone;
+  readonly sophonKeyConfigured?: boolean;
+}
+export type VoiceSpeakerUpdate = Partial<Omit<VoiceSpeakerPreferences, 'sophonKeyConfigured'>> | string;
 export const VOICE_ADJUSTMENT_MIN = -50;
 export const VOICE_ADJUSTMENT_MAX = 100;
 export const DEFAULT_VOICE_PREFERENCES: VoiceSpeakerPreferences = { selectedId: DEFAULT_CALL_VOICE, speed: 0, loudness: 0 };
+export const DEFAULT_SOPHON_VOICE: VoiceTone = { selectedId: 'v_zh_female_peiqi_uranus_bigtts', speed: 0, loudness: 0 };
 export const VOICE_PREVIEW_TEXT = '你好，很高兴和你聊天。今天想从哪里开始？';
+export function sophonPreviewRequest({ selectedId }: Pick<VoiceTone, 'selectedId'>) {
+  return { input: VOICE_PREVIEW_TEXT, voice: selectedId, response_format: 'wav' };
+}
 export function voiceSessionRequest(
   { selectedId, speed, loudness }: VoiceSpeakerPreferences,
   instructions?: string,
@@ -148,8 +183,8 @@ export function isVoiceState(value: unknown): value is VoiceState {
 }
 export interface VoiceAPI {
   localActivity?: boolean;
-  speakerPreferences?(endpoint: string, update?: VoiceSpeakerUpdate): Promise<VoiceSpeakerPreferences>;
-  speakerPreviewAccess?(endpoint: string): Promise<string>;
+  speakerPreferences?(endpoint: string, update?: VoiceSpeakerUpdate, access?: string): Promise<VoiceSpeakerPreferences>;
+  speakerPreviewAccess?(endpoint: string, sophonApiKey?: string): Promise<string>;
   releaseSpeakerPreview?(key: string): Promise<void>;
   start(mode?: 'dictation'): Promise<void>;
   finishDictation?(): Promise<string>;

@@ -6,9 +6,11 @@ import { createPlaybackOutputFollow } from './playback-lifecycle.js';
 import { VoicePresentationStream } from './presentation';
 import { MicrophoneInputLevel } from './input-level';
 import { ActivityDetector } from './activity';
+import { createSophonAudio } from './sophon-audio';
 
 interface Playback {
   sources: Set<AudioBufferSourceNode>; resampler: ReturnType<typeof createStreamingResampler>;
+  adjust?: ReturnType<typeof createSophonAudio>;
   done: boolean; started: boolean; timer?: ReturnType<typeof setTimeout>;
 }
 
@@ -216,10 +218,11 @@ export class VoiceSession {
     let item = this.playing.get(id);
     if (!item) {
       item = { sources: new Set(), resampler: createStreamingResampler(), done: false, started: false };
+      if (event.speed || event.loudness) item.adjust = createSophonAudio(Number(event.speed), Number(event.loudness));
       this.playing.set(id, item);
     }
     // Preserve phase across packets; per-source resampling introduces boundary spikes at 44.1 kHz.
-    this.enqueue(id, item.resampler.process(samples, rate, context.sampleRate));
+    this.enqueue(id, item.resampler.process(item.adjust ? item.adjust(samples) : samples, rate, context.sampleRate));
   }
   private enqueue(id: string, samples: Float32Array) {
     const context = this.context;
@@ -262,6 +265,10 @@ export class VoiceSession {
     if (event.type === 'audio.done') {
       const id = String(event.responseId || ''), item = this.playing.get(id);
       if (item) {
+        if (item.adjust && this.context) {
+          const tail = item.adjust(new Float32Array(0), true);
+          this.enqueue(id, item.resampler.process(tail, 24000, this.context.sampleRate));
+        }
         this.enqueue(id, item.resampler.flush());
         this.queue.finish();
       }

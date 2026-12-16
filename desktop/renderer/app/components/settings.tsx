@@ -402,7 +402,7 @@ export const ClientSettings = memo(function ClientSettings({ model }: { model: A
               </SettingsItem>
               {downloadError && <p className="general-setting-help" role="alert">{downloadError}</p>}
               {app.api.voice?.speakerPreferences && <button type="button" className="settings-page-link" disabled={!speakerEndpoint || busy} onClick={() => setGeneralDetail('voice')}>
-                <span><strong>通话音色</strong><small>{speakerEndpoint ? '选择音色，试听不同音量和语速' : '连接 Being 后即可设置'}</small></span><Icon name="chevron-right-20" />
+                <span><strong>通话音色</strong><small>{speakerEndpoint ? '选择通话模型，试听并调整音色、音量和语速' : '连接 Being 后即可设置'}</small></span><Icon name="chevron-right-20" />
               </button>}
             </div>
           </section>

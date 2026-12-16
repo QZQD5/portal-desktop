@@ -1,0 +1,38 @@
+--- a/plugins/sophon_stream_tts.py
++++ b/plugins/sophon_stream_tts.py
+@@ -110,8 +110,12 @@
+     """Swap the speaker row of the prefill prompt for the cloned x-vector (that row is pad_text + codec_embed(speaker))."""
+     try:
+-        vp = os.path.join(MAILBOX, key + ".voice")
+-        if not os.path.exists(vp):
+-            return emb
+-        name = open(vp, encoding="utf-8").read().strip()
++        if key is None:
++            # Fixed-text Talker HTTP and WebSocket requests carry the preset directly.
++            name = _first(flat["speaker"])
++        else:
++            vp = os.path.join(MAILBOX, key + ".voice")
++            if not os.path.exists(vp):
++                return emb
++            name = open(vp, encoding="utf-8").read().strip()
+         xv = _clone_vec(self, name)
+         if xv is None:
+@@ -140,5 +144,5 @@
+             return emb
+         E = E.clone(); E[bi] = pad + xv.to(device=dev, dtype=emb.dtype)
+-        print("[sophon_tts clone]", "clone applied", name, "row", bi, "err", best)
++        print("[sophon_tts clone]", "clone applied", name, "row", bi, "err", best, flush=True)
+         return E.reshape(emb.shape)
+     except Exception as e:  # noqa: BLE001  a bad clone must not take the request down
+@@ -287,5 +291,10 @@
+         key = _key_and_strip(info)
+         if key is None:
+-            return o_pre(self, input_ids, input_embeds, **info)
++            flat = _flat(info)
++            name = _first(flat.get("speaker"))
++            ids_out, emb, update = o_pre(self, input_ids, input_embeds, **info)
++            if isinstance(name, str) and name.startswith("v_") and isinstance(emb, torch.Tensor) and input_ids.shape[0] > 1:
++                emb = _apply_clone(self, None, flat, emb)
++            return ids_out, emb, update
+         flat = _flat(info)
+         span = int(input_ids.shape[0])

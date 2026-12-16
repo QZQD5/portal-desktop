@@ -1,0 +1,211 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { DEFAULT_VOICE_PREFERENCES, type VoiceEvent } from '../desktop/shared/voice';
+import { RealtimeVoice, type RealtimeVoiceOptions, type VoiceWireHandlers } from '../desktop/shared/voice-realtime';
+import { voiceInstructions } from '../scripts/voice-instructions';
+
+afterEach(() => vi.useRealTimers());
+
+const pcm = btoa('\x01\x00\xff\x7f\x00\x80');
+const asr = 'conversation.item.input_audio_transcription.completed';
+
+async function call(options: Partial<RealtimeVoiceOptions> = {}) {
+  const events: VoiceEvent[] = [], wire: VoiceEvent[] = [];
+  let socket: VoiceWireHandlers;
+  const onCallMemory = vi.fn<NonNullable<RealtimeVoiceOptions['onCallMemory']>>();
+  const runTool = vi.fn(async () => ({ status: 'accepted' }));
+  const voice = new RealtimeVoice({
+    outputPreferences: { ...DEFAULT_VOICE_PREFERENCES, provider: 'sophon' },
+    tools: [{ name: 'spawn_thinking' }], runTool, onCallMemory,
+    connect(handlers) {
+      socket = handlers;
+      return { bufferedAmount: 0, send: raw => wire.push(JSON.parse(raw)), close: vi.fn() };
+    },
+    emit: event => events.push(event), ...options,
+  });
+  const receive = (type: string, fields: object = {}) => socket.message(JSON.stringify({ type, ...fields }));
+  const start = voice.start();
+  socket!.open();
+  receive('session.created');
+  await Promise.resolve();
+  expect(events.some(e => e.type === 'voice.ready')).toBe(false);
+  receive('session.updated');
+  await start;
+  const done = (id: string, status = 'completed', output: object[] = []) =>
+    receive('response.done', { response: { id, status, output, usage: { total_tokens: 10 } } });
+  return { events, wire, receive, done, voice, runTool, onCallMemory };
+}
+
+it.each(['小满', undefined])('uses the current Being introduction for name and model questions (%s)', async name => {
+  const c = await call({
+    instructions: voiceInstructions,
+    context: () => ({ being_name: name }),
+    history: () => [{ role: 'assistant', content: '我是旧名字。' }],
+  });
+  const { instructions } = c.wire[0].session as { instructions: string };
+  expect(instructions).toContain('你是什么模型');
+  expect(instructions).toContain(`我是${name ?? 'Being'}，可以陪你聊天，也能帮你处理任务。`);
+  expect(instructions).not.toContain('我是某某，你的 Being');
+  c.voice.stop();
+});
+
+it('opens Live with PCM16, ASR and bounded context, then applies mute locally and refreshes tasks silently', async () => {
+  let status: 'running' | 'completed' = 'running';
+  const c = await call({
+    history: () => [{ role: 'user', content: '之前的问题' }, { role: 'assistant', content: '回答'.repeat(5000) }],
+    taskContext: () => [{ id: 'job', objective: '测试', status, progress: '已读取' }],
+  });
+  expect(c.wire).toHaveLength(1);
+  expect(c.wire[0]).toMatchObject({ type: 'session.update', session: {
+    instructions: expect.stringContaining('之前的问题'),
+    tools: [{ name: 'spawn_thinking', type: 'function' }],
+    audio: {
+      input: { format: { type: 'audio/pcm', rate: 16000 }, transcription: { model: 'Qwen3-ASR-0.6B-hf' } },
+      output: { format: { type: 'audio/pcm', rate: 24000 }, voice: 'v_zh_female_peiqi_uranus_bigtts' },
+    },
+  } });
+  expect(JSON.stringify(c.wire[0])).not.toContain('回答'.repeat(201));
+  c.voice.send({ type: 'input.mute' });
+  c.voice.send({ type: 'input_audio_buffer.append', audio: pcm });
+  c.voice.send({ type: 'input.unmute' });
+  c.voice.send({ type: 'input_audio_buffer.append', audio: pcm });
+  status = 'completed';
+  c.voice.refreshTaskContext();
+  c.receive('session.updated');
+  c.voice.stop();
+  expect(c.wire.map(e => e.type)).toEqual(['session.update', 'input_audio_buffer.append', 'session.update']);
+  expect(JSON.stringify(c.wire[2])).toContain('completed');
+  expect(c.events.filter(e => e.type === 'voice.ready')).toHaveLength(1);
+});
+
+it('updates Live with bounded typed context independently of speech, keeping the original voice and task state', async () => {
+  const c = await call({
+    history: () => Array.from({ length: 8 }, (_, i) => ({ role: 'user', content: '历史' + i, seq: i + 1 })),
+    taskContext: () => [{ id: 'task', objective: '测试', status: 'running', progress: '正在核对' }],
+  });
+  c.voice.syncTextTurn('已恢复', '已恢复', 8);
+  c.voice.syncTextTurn('选第二个，周五交', '青石'.repeat(500), 10);
+  c.voice.syncTextTurn('', '已有结果', 11);
+  c.receive('session.updated');
+  expect(c.wire.map(e => e.type)).toEqual(['session.update', 'session.update', 'session.update']);
+  const initial = c.wire[0].session as { audio: unknown };
+  const updated = c.wire[2].session as { audio: unknown; instructions: string };
+  expect(updated.audio).toEqual(initial.audio);
+  const context = JSON.parse(updated.instructions.split('<runtime_context>').at(-1)!.split('</runtime_context>')[0]);
+  expect(context.recent_messages).toHaveLength(8);
+  expect(context.recent_messages.slice(-4)).toEqual([
+    { role: 'user', content: '历史7' },
+    { role: 'user', content: '选第二个，周五交' },
+    { role: 'assistant', content: '青石'.repeat(200) },
+    { role: 'assistant', content: '已有结果' },
+  ]);
+  expect(context.being_tasks[0].progress).toBe('正在核对');
+  c.receive('response.created', { response: { id: 'unsolicited' } });
+  expect(c.events.some(e => e.type === 'response.started')).toBe(false);
+  c.receive('input_audio_buffer.speech_started', { item_id: 'follow-up' });
+  c.receive(asr, { item_id: 'follow-up', transcript: '提前一天呢？' });
+  c.receive('response.created', { response: { id: 'reply' } });
+  c.receive('response.output_audio_transcript.done', { response_id: 'reply', transcript: '青石，周四交。' });
+  c.done('reply');
+  c.voice.stop();
+  expect(c.onCallMemory.mock.calls[0][1].map(row => row.content)).toEqual(['提前一天呢？', '青石，周四交。']);
+});
+
+it('defers Live background updates while a spoken turn is pending and sends them before explicit TTS', async () => {
+  const c = await call({
+    synthesize: async (_text, _signal, audio) => { audio(pcm); },
+  });
+  c.receive('input_audio_buffer.speech_started', { item_id: 'u' });
+  c.voice.syncTextTurn('代号呢', '青石', 3);
+  c.voice.speak('青石', [], 'text');
+  c.receive(asr, { item_id: 'u', transcript: '先说重点' });
+  c.receive('response.created', { response: { id: 'r' } });
+  c.receive('response.output_audio.delta', { response_id: 'r', delta: pcm });
+  c.done('r');
+  expect(c.wire).toHaveLength(1);
+  c.voice.send({ type: 'playback.ended', responseId: 'r' });
+  expect(c.wire[1]).toMatchObject({ type: 'session.update', session: { instructions: expect.stringContaining('青石') } });
+  expect(c.events.filter(e => e.type === 'audio.delta').map(e => e.origin)).toEqual(['model', 'text']);
+  c.voice.send({ type: 'response.cancel' });
+  c.voice.stop();
+});
+
+it('keeps late ASR before the reply in call memory without cutting playback or duplicating speech', async () => {
+  vi.useFakeTimers();
+  const c = await call();
+  for (const id of ['1', '2']) {
+    c.receive('input_audio_buffer.speech_started', { item_id: id });
+    await vi.advanceTimersByTimeAsync(12_000);
+    c.receive('input_audio_buffer.speech_stopped', { item_id: id });
+    c.receive('response.created', { response: { id } });
+    c.receive('response.output_audio_transcript.delta', { response_id: id, delta: '回答' + id });
+    c.receive('response.output_audio.delta', { response_id: id, delta: pcm });
+    c.receive('response.output_audio.done', { response_id: id });
+    c.receive('response.output_audio_transcript.done', { response_id: id, transcript: '回答' + id });
+    c.done(id);
+    c.receive(asr, { item_id: id, transcript: '问题' + id });
+    c.voice.send({ type: 'playback.ended', responseId: id });
+  }
+  c.voice.stop();
+  expect(c.events.filter(e => e.type === 'audio.delta').map(e => e.audio)).toEqual([pcm, pcm]);
+  expect(c.events.some(e => e.type === 'playback.clear')).toBe(false);
+  expect(c.events.filter(e => e.type === 'transcript.final')).toHaveLength(4);
+  expect(c.onCallMemory).toHaveBeenCalledTimes(1);
+  expect(c.onCallMemory.mock.calls[0][1]).toEqual([
+    { role: 'user', content: '问题1' }, { role: 'assistant', content: '回答1' },
+    { role: 'user', content: '问题2' }, { role: 'assistant', content: '回答2' },
+  ]);
+});
+
+it('waits for both Live response completion and the user transcript before dispatching a task once', async () => {
+  const synthesize = vi.fn(async (_text: string) => {});
+  const c = await call({ synthesize });
+  const tool = { type: 'function_call', call_id: 'job1', name: 'spawn_thinking', arguments: '{"objective":"查资料"}' };
+  c.receive('input_audio_buffer.speech_started', { item_id: 'u' });
+  c.receive('response.created', { response: { id: 'r' } });
+  c.receive('response.function_call_arguments.done', { ...tool, type: 'response.function_call_arguments.done', response_id: 'r' });
+  c.done('r', 'completed', [tool]);
+  expect(c.runTool).not.toHaveBeenCalled();
+  c.receive(asr, { item_id: 'u', transcript: '帮我查资料' });
+  c.done('r', 'completed', [tool]);
+  await vi.waitFor(() => expect(c.wire.at(-1)?.type).toBe('response.create'));
+  expect(c.runTool).toHaveBeenCalledTimes(1);
+  expect(c.runTool).toHaveBeenCalledWith(expect.objectContaining({ transcript: '帮我查资料' }));
+  expect(c.wire[1]).toMatchObject({ type: 'conversation.item.create', item: {
+    type: 'function_call_output', call_id: 'job1', output: '{"status":"accepted"}',
+  } });
+  c.voice.syncTextTurn('选第二个', '青石', 3);
+  c.voice.speak('青石', [], 'text');
+  expect(c.wire.at(-1)?.type).toBe('response.create');
+  expect(synthesize).not.toHaveBeenCalled();
+  c.receive('response.created', { response: { id: 'continuation' } });
+  c.receive('response.output_audio.delta', { response_id: 'continuation', delta: pcm });
+  c.done('continuation');
+  expect(c.events.find(e => e.type === 'audio.delta')?.responseId).toBe('continuation');
+  c.voice.send({ type: 'playback.ended', responseId: 'continuation' });
+  expect(c.wire.at(-1)).toMatchObject({ type: 'session.update', session: { instructions: expect.stringContaining('青石') } });
+  expect(synthesize.mock.calls.map(([text]) => text)).toEqual(['青石']);
+  c.voice.stop();
+});
+
+it('does not finalize cancelled Live transcripts or resume interrupted notification speech', async () => {
+  let signal: AbortSignal | undefined;
+  const c = await call({ synthesize: (_, abort, audio) => {
+    signal = abort;
+    audio(pcm);
+    return new Promise<void>(resolve => abort.addEventListener('abort', () => resolve()));
+  } });
+  c.voice.speak('已完成', ['task']);
+  c.receive('input_audio_buffer.speech_started', { item_id: 'u' });
+  expect(signal!.aborted).toBe(true);
+  c.receive(asr, { item_id: 'u', transcript: '你好' });
+  c.receive('response.created', { response: { id: 'r' } });
+  c.receive('response.output_audio.delta', { response_id: 'r', delta: pcm });
+  c.receive('response.output_audio.done', { response_id: 'r' });
+  c.receive('response.output_audio_transcript.done', { response_id: 'r', transcript: '半句' });
+  c.done('r', 'cancelled');
+  await Promise.resolve();
+  c.voice.stop();
+  expect(c.events.filter(e => e.type === 'playback.cancelled')).toHaveLength(2);
+  expect(c.events.filter(e => e.type === 'transcript.final').map(e => e.content)).toEqual(['你好']);
+  expect(c.wire.map(e => e.type)).toEqual(['session.update']);
+});

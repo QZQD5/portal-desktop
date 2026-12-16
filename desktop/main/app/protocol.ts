@@ -39,7 +39,9 @@ export function registerLocalProtocol(assets: string, proxy: ChatProxy, plugins?
   proxy.onAttachmentUploaded = (token,endpoint,id,checksum) => downloads.bindSource(token,endpoint,id,checksum);
   protocol.handle('beings', async request => {
     const url = new URL(request.url);
-    if (url.host === 'desktop' && !url.search && /^\/v1\/realtime\/[\w-]+$/.test(url.pathname) && voicePreview) return voicePreview.handle(request);
+    if (url.host === 'desktop' && !url.search && voicePreview &&
+        (url.pathname === '/sophon/v1/health' || url.pathname === '/sophon/v1/audio/speech' || /^\/v1\/realtime\/[\w-]+$/.test(url.pathname)))
+      return voicePreview.handle(request);
     if (url.hostname === 'chat' && url.pathname.startsWith(HOME_CHAT_PATH + '/api/')) {
       return homeChat?.()?.handle(request) ?? new Response(null, { status: 503 });
     }

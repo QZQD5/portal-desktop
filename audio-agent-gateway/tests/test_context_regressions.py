@@ -185,7 +185,7 @@ async def test_connected_being_identity_refreshes_after_status_arrives(voice, mo
     await voice.send_session("session.create")
     initial = voice.upstream_send.call_args.args[0]["session"]["instructions"]
     assert '"being_name": null' in initial
-    assert "只问“你是谁”或“你叫什么”时，用一句话回答身份" in initial
+    assert "你是什么模型" in initial and "可以陪你聊天，也能帮你处理任务。" in initial
     assert "你是用户正在对话的 Being" in initial and "BeingAudio" not in initial
     assert "没有相关历史时，默认" in initial
     assert context_from(initial)["messages"] == []

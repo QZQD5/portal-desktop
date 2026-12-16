@@ -13,7 +13,7 @@ from urllib.parse import quote, urlsplit
 from .store import uid
 
 MODEL = "1.2.6.1"
-VOICE = "zh_female_vv_jupiter_bigtts"
+VOICE = "zh_female_vv_uranus_bigtts"
 URL = "wss://openspeech.bytedance.com/api/v3/duplex/realtime/dialogue"
 # Being Voice proxy. It checks the Loom token, then forwards Seeduplex JSON events.
 VOICE_PROXY = "wss://101.132.86.87/v1/realtime/"

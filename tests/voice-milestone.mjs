@@ -18,6 +18,7 @@ const root = path.resolve('test-results/voice-milestone');
 await mkdir(root, { recursive: true });
 const profile = await mkdtemp(path.join(tmpdir(), 'portal-voice-'));
 const external = process.argv.includes('--external');
+const chatUrl = 'beings://chat/api/chat/stream';
 let manual;
 async function startManual(port = 0) {
   const gatewayRoot = process.env.PORTAL_DESKTOP_GATEWAY_ROOT || path.resolve('audio-agent-gateway');
@@ -50,7 +51,11 @@ async function stopManual() {
     const exited = once(manual, 'exit'); manual.kill(); await exited;
   }
 }
-const requests = [], speech = [], cancelledResponses = [], stoppedTasks = [];
+const requests = [], speech = [], cancelledResponses = [], stoppedTasks = [], textUpdates = [];
+const taskQuestion = '杭州今天天气怎么样？';
+const taskReply = external ? '任务已经由 Being 完成。' :
+  '杭州今天小雨。\n\n- **气温**：12~17℃\n- 下午带伞。\n\n来源：[气象台](https://example.org/weather)';
+const spokenReply = external ? taskReply : '杭州今天小雨。气温：12至17℃。下午带伞。';
 let mode = 'hello', needTurn = false, audioInputs = 0, heldResponse = '', lateResponseId = '', lastInputReplyId = '';
 const server = createServer(async (request, response) => {
   const url = new URL(request.url, 'http://localhost');
@@ -63,14 +68,20 @@ const server = createServer(async (request, response) => {
     const submission = JSON.parse(body);
     requests.push(submission);
     server.emit('fixture-chat-request', submission);
-    response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    if (submission.message.startsWith('拒绝本次发送')) {
+      response.writeHead(422, { 'Content-Type': 'text/plain; charset=utf-8' }).end('fixture: 请求未受理');
+      return;
+    }
+    response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+    const text = submission.message.startsWith(taskQuestion) ? taskReply : '任务已经由 Being 完成。';
     for (const [event, data] of [['meta', { stream_id: 'fixture-task' }], ['tool_use', { name: 'fixture' }],
-      ['content_block_delta', { delta: { text: '任务已经由 Being 完成。' } }], ['message_stop', {}]]) response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      ['content_block_delta', { delta: { text } }], ['message_stop', {}]]) response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     response.end(); return;
   }
   response.writeHead(404); response.end();
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+const endpoint = `http://127.0.0.1:${server.address().port}/fixture`;
 const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
 await new Promise(resolve => wss.once('listening', resolve));
 wss.on('connection', ws => {
@@ -81,7 +92,7 @@ wss.on('connection', ws => {
     send({ type: 'response.output_text.delta', response_id: current, text });
     send({ type: 'response.output_text.done', response_id: current, text });
     // Deliver a long Being result faster than playback, as real TTS does.
-    const long = text === '任务已经由 Being 完成。';
+    const long = text === spokenReply || text === '任务已经由 Being 完成。';
     for (let i = 0; i < (long ? 40 : 1); i++)
       send({ type: 'response.output_audio.delta', response_id: current, audio: Buffer.alloc(long ? 48000 : 9600).toString('base64') });
     send({ type: 'response.output_audio.done', response_id: current });
@@ -89,6 +100,8 @@ wss.on('connection', ws => {
   };
   ws.on('message', raw => {
     const event = JSON.parse(raw);
+    if (event.type === 'conversation.item.create' && event.items?.some(item =>
+      item.role === 'user' && item.content[0].text === '文字打断')) textUpdates.push(event.items);
     if (event.type === 'session.create' || event.type === 'session.update') send({ type: event.type === 'session.create' ? 'session.created' : 'session.updated' });
     if (event.type === 'input_audio_buffer.append') {
       audioInputs++;
@@ -106,9 +119,9 @@ wss.on('connection', ws => {
           }
           current = crypto.randomUUID(); lastInputReplyId = current;
           send({ type: 'response.output_audio.started', response_id: current });
-          if (text === 'delegate') {
+          if (text === taskQuestion) {
             waiting = true;
-            send({ type: 'response.function_call_arguments.done', response_id: current, items: [{ name: 'spawn_thinking', call_id: crypto.randomUUID(), arguments: JSON.stringify({ objective: '执行里程碑测试任务' }) }] });
+            send({ type: 'response.function_call_arguments.done', response_id: current, items: [{ name: 'spawn_thinking', call_id: crypto.randomUUID(), arguments: JSON.stringify({ objective: taskQuestion }) }] });
           } else if (text === 'hold') {
             heldResponse = current;
             send({ type: 'response.output_text.delta', response_id: current, text: '正在播报长回复' });
@@ -135,30 +148,54 @@ await viteBuild({ configFile: 'vite.main.config.ts',
     lib: { entry: 'desktop/main/voice/gateway.ts', formats: ['cjs'], fileName: () => 'gateway.cjs' } } });
 await build({ entryPoints: ['desktop/main/app/protocol.ts'], outfile: path.join(root, 'protocol.cjs'), bundle: true, platform: 'node', format: 'cjs', external: ['electron'] });
 await build({ entryPoints: ['desktop/main/chat/proxy.ts'], outfile: path.join(root, 'proxy.cjs'), bundle: true, platform: 'node', format: 'cjs' });
-await build({ stdin: { contents: `import './desktop/preload/preload';import {contextBridge,ipcRenderer} from 'electron';contextBridge.exposeInMainWorld('fixture',{sendText:()=>ipcRenderer.invoke('fixture:text')});`, resolveDir: process.cwd() },
+await build({ entryPoints: ['desktop/preload/preload.ts'],
   outfile: path.join(root, 'text-preload.cjs'), bundle: true, platform: 'node', format: 'cjs', external: ['electron'] });
-await writeFile(path.join(root, 'index.html'), `<!doctype html><html lang="zh-CN"><meta charset="UTF-8"><div id="root"></div><script type="module">
+// Fetch on the real chat origin. Only the local scene preparation goes through preload.
+await writeFile(path.join(root, 'loom.html'), '<!doctype html><meta charset="UTF-8"><script src="/chat.js"></script>');
+await writeFile(path.join(root, 'chat.js'), `
+addEventListener('message', async ({ source, origin, data }) => {
+  if (source !== parent || data?.type !== 'fixture-send') return;
+  const { text, id, prepared } = data;
+  const response = await fetch('${chatUrl}', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(prepared && { 'X-Portal-Request-Id': id }) },
+    body: JSON.stringify(prepared ? { message: prepared.message ?? text, ...prepared.scene } : { message: text, client_request_id: id }),
+  });
+  parent.postMessage({ type: 'fixture-result', text: await response.text() }, origin);
+});`);
+await writeFile(path.join(root, 'index.html'), `<!doctype html><html lang="zh-CN"><meta charset="UTF-8"><div id="root"></div><iframe hidden src="beings://chat/"></iframe><script type="module">
 import React from 'react';
 import {createRoot} from 'react-dom/client';
 import {useVoice} from '/desktop/renderer/voice/use-voice.ts';
 import {VoiceActivity,VoiceControl} from '/desktop/renderer/voice/control.tsx';
 import '/desktop/renderer/voice/_control.scss';
-function Fixture(){const voice=useVoice(window.beings.voice,'fixture',true,'fixture-scene',(text,scene)=>{window.dictated={text,scene}});window.voiceState=voice.state;return React.createElement('div',{id:'input-area',style:{position:'absolute',bottom:30,left:60,right:60}},React.createElement('button',{onClick:()=>window.fixture.sendText().then(text=>{window.textResult=text})},'发送文字打断'),React.createElement(VoiceActivity,{state:voice.state,command:voice.command}),React.createElement('div',{id:'input-row',style:{display:'grid',position:'relative'}},React.createElement(VoiceControl,{state:voice.state,command:voice.command})));}
+const chat = document.querySelector('iframe').contentWindow;
+window.sendText = async (text, id) => {
+  const prepared = !${external} && await window.beings.prepareChatScene('${endpoint}', 'fixture-scene', id, text);
+  chat.postMessage({ type: 'fixture-send', text, id, prepared }, 'beings://chat');
+};
+addEventListener('message', event => {
+  if (event.source === chat && event.data.type === 'fixture-result') window.textResult = event.data.text;
+});
+function Fixture(){const voice=useVoice(window.beings.voice,'fixture',true,'fixture-scene',(text,scene)=>{window.dictated={text,scene}});window.voiceState=voice.state;return React.createElement('div',{id:'input-area',style:{position:'absolute',bottom:30,left:60,right:60}},React.createElement('button',{onClick:()=>window.sendText('文字打断','interrupt-once')},'发送文字打断'),React.createElement(VoiceActivity,{state:voice.state,command:voice.command}),React.createElement('div',{id:'input-row',style:{display:'grid',position:'relative'}},React.createElement(VoiceControl,{state:voice.state,command:voice.command})));}
 createRoot(document.getElementById('root')).render(React.createElement(Fixture));
 </script></html>`);
 const vite = await viteServer({ configFile: false, root: process.cwd(), server: { host: '127.0.0.1', port: 0, hmr:false, watch:null },
   optimizeDeps: { entries: [path.join(root, 'index.html')], include: ['react', 'react-dom/client', 'react/jsx-runtime', 'onnxruntime-web/wasm'] }, esbuild: { jsx: 'automatic' } });
 await vite.listen();
 const url = vite.resolvedUrls.local[0] + 'test-results/voice-milestone/index.html';
-await writeFile(path.join(root, 'main.cjs'), `const {app,BrowserWindow,ipcMain}=require('electron');
+await writeFile(path.join(root, 'main.cjs'), `const {app,BrowserWindow,ipcMain,protocol}=require('electron');
 app.setPath('userData',process.env.PORTAL_DESKTOP_USER_DATA);
-const {VoiceGateway}=require('./gateway.cjs'); const {configureLocalSession}=require('./protocol.cjs'); const {ChatProxy}=require('./proxy.cjs');
+protocol.registerSchemesAsPrivileged([{scheme:'beings',privileges:{standard:true,secure:true,supportFetchAPI:true,stream:true}}]);
+const {VoiceGateway}=require('./gateway.cjs'); const {configureLocalSession,registerLocalProtocol}=require('./protocol.cjs'); const {ChatProxy}=require('./proxy.cjs');
 app.whenReady().then(async()=>{
  const w=new BrowserWindow({show:false,width:900,height:650,webPreferences:{preload:require('node:path').join(__dirname,'text-preload.cjs'),contextIsolation:true,sandbox:true,additionalArguments:${JSON.stringify(external ? ['--portal-external-voice-gateway'] : [])}}});
  const voice=new VoiceGateway({directory:app.getPath('userData'),resources:${JSON.stringify(path.resolve('resources'))},packaged:false,
- binding:()=>({connection:{endpoint:'http://127.0.0.1:${server.address().port}/fixture',token:'heart-test-key'},scene:{scene_id:'fixture-scene',scene_meta:{client:'desktop',scene_label:'Fixture'}}}),emit:e=>{if(!w.isDestroyed()) w.webContents.send('beings:voice-event',e)}});
- const chat=new ChatProxy(()=>({endpoint:'http://127.0.0.1:${server.address().port}/fixture',token:'heart-test-key'}),(url,init)=>voice.fetchChat(url,init),()=>({scene_id:'fixture-scene',scene_meta:{client:'desktop',scene_label:'Fixture'}}));
- ipcMain.handle('fixture:text',async()=>{const r=await chat.handle(new Request('beings://chat/api/chat/stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:'文字打断',client_request_id:'interrupt-once'})}));if(!r.ok)throw new Error('Text send failed');return r.text()});
+ binding:()=>({connection:{endpoint:'${endpoint}',token:'heart-test-key'},scene:{scene_id:'fixture-scene',scene_meta:{client:'desktop',scene_label:'Fixture'}}}),emit:e=>{if(!w.isDestroyed()) w.webContents.send('beings:voice-event',e)}});
+ const chat=new ChatProxy(()=>({endpoint:'${endpoint}',token:'heart-test-key'}),(url,init)=>voice.fetchChat(url,init),()=>({scene_id:'fixture-scene',scene_meta:{client:'desktop',scene_label:'Fixture'}}));
+ if (!${external}) chat.voiceContext = (endpoint, sceneId) => voice.voiceContext(endpoint, sceneId);
+ ipcMain.handle('beings:prepare-chat-scene',(_e,...args)=>chat.prepareChatScene(...args));
+ registerLocalProtocol(__dirname,chat);
  configureLocalSession(()=>${JSON.stringify(url)});
  for(const [name,fn] of Object.entries({'start':mode=>voice.start(mode),'finish-dictation':()=>voice.finishDictation(),'stop':()=>voice.disconnect(),'send':e=>(globalThis.blockMicrophone && e.type==='input_audio_buffer.append') ? false : voice.send(e)})) ipcMain.handle('beings:voice-'+name,(_e,...args)=>fn(...args));
  let quitting=false; app.on('before-quit',e=>{if(!quitting){e.preventDefault();quitting=true;voice.shutdown().finally(()=>app.quit());}});
@@ -264,21 +301,32 @@ try {
   provider.send(JSON.stringify({ ...draft, type: 'conversation.item.input_audio_transcription.failed' }));
   await page.getByText('你：hello', { exact: true }).waitFor();
   assert.equal(await page.evaluate(() => window.voiceState.userTranscripts.some(row => row.text === '临时转写')), false);
-  mode = 'delegate'; needTurn = true;
-  await page.waitForFunction(() => window.voiceState.task.includes('任务已经由 Being 完成。'));
-  await waitForReply('任务已经由 Being 完成。', 55000);
+  mode = taskQuestion; needTurn = true;
+  await page.waitForFunction(expected => window.voiceState.task.includes(expected), taskReply.split('\n')[0]);
+  await waitForReply(taskReply, 55000);
   assert.equal(requests.length, 1); assert.equal(requests[0].scene_id, 'fixture-scene');
-  assert.ok(speech.some(text => text.includes('任务已经由 Being 完成。')));
   await page.waitForFunction(() => window.voiceEvents.some(event => event.type === 'task.notification.delivered'), undefined, { timeout: 55000 });
-  assert.equal(speech.filter(text => text === '任务已经由 Being 完成。').length, 1, 'Long results are delivered without restarting TTS');
+  assert.equal(speech.filter(text => text === spokenReply).length, 1, 'Speak the answer once and preserve the full task reply on screen');
+  if (!external) console.log('PASS: TTS received the forecast, temperature range and umbrella advice while chat retained the source.');
   assert.equal(await page.evaluate(() => window.audioStops), 0, 'Long speech reaches playback.ended without being cleared');
+  if (!external) {
+    mode = '方案代号是青石'; needTurn = true;
+    await waitForReply('收到你的问题：方案代号是青石。');
+    await page.waitForFunction(id => window.voiceEvents.some(event =>
+      event.type === 'playback.ended' && event.responseId === id), lastInputReplyId);
+  }
   mode = 'hold'; needTurn = true;
   await waitForReply('正在播报长回复');
   await page.waitForFunction(() => window.activeAudio.size > 0);
   const stops = await page.evaluate(() => window.audioStops);
   const heldStarts = await page.evaluate(id => window.audioStartsByResponse[id], heldResponse);
   assert.ok(heldStarts > 0);
+  const chatPost = response => response.url() === chatUrl && response.request().method() === 'POST';
+  const sent = page.waitForResponse(chatPost);
   await page.getByRole('button', { name: '发送文字打断' }).click();
+  const receipt = await sent;
+  assert.equal(receipt.status(), 200);
+  assert.match(receipt.headers()['content-type'], /text\/event-stream/);
   // The text request can start new speech immediately; only the interrupted response must stop.
   await page.waitForFunction(({ stops, id }) => window.audioStops > stops &&
     [...window.activeAudio].every(source => source.voiceResponseId !== id), { stops, id: heldResponse });
@@ -286,6 +334,17 @@ try {
   assert.ok(cancelledResponses.includes(heldResponse), 'Text cancels provider speech generation');
   assert.deepEqual(stoppedTasks, [], 'Interrupting speech does not stop Being tasks');
   assert.equal(requests.length, 2); assert.ok(requests[1].message.startsWith('文字打断'));
+  if (!external) {
+    assert.deepEqual(receipt.request().postDataJSON(), requests[1]);
+    assert.equal(await receipt.text(), await page.evaluate(() => window.textResult));
+    assert.ok(requests[1].message.includes('[客户端语音会话背景]'));
+    assert.ok(requests[1].message.includes('收到你的问题：方案代号是青石。'));
+    assert.ok(!requests[1].message.includes('临时转写'));
+    await page.waitForFunction(() => window.voiceEvents.some(event => event.type === 'response.started' && event.origin === 'text'));
+    assert.deepEqual(textUpdates.map(items => items.map(item => [item.role, item.content[0].text])),
+      [[['user', '文字打断'], ['assistant', '任务已经由 Being 完成。']]]);
+    console.log('PASS: Network matches upstream and both voice and text carry the other turn on the same call.');
+  }
   assert.equal(await page.evaluate(id => window.audioStartsByResponse[id], heldResponse), heldStarts, 'Late audio cannot restart interrupted playback');
   await page.getByRole('button', { name: '暂停收音', exact: true }).click();
   await page.getByRole('button', { name: '恢复收音', exact: true }).waitFor();
@@ -307,14 +366,14 @@ try {
     const offset = await page.evaluate(() => window.voiceEvents.length);
     await page.getByRole('button', { name: '开启语音通话' }).click();
     await page.getByText('正在聆听', { exact: true }).waitFor();
-    mode = 'delegate'; needTurn = true;
+    mode = taskQuestion; needTurn = true;
     const playingTask = await page.waitForFunction(from => {
       const event = window.voiceEvents.slice(from).find(e => e.type === 'response.started' && e.origin === 'announcement');
       if (event && [...window.activeAudio].some(source => source.voiceResponseId === event.responseId))
         return { taskId: event.taskIds[0], responseId: event.responseId };
     }, offset);
     const { taskId, responseId } = await playingTask.jsonValue();
-    const spokenResults = speech.filter(text => text === '任务已经由 Being 完成。').length;
+    const spokenResults = speech.filter(text => text === spokenReply).length;
     const beforeInterruption = await page.evaluate(() => window.voiceEvents.length);
     lateResponseId = responseId;
     mode = '换个话题'; needTurn = true;
@@ -345,12 +404,18 @@ try {
     await waitForReply('收到你的问题：新的问题。');
     await page.waitForFunction(from => window.voiceEvents.slice(from).some(e =>
       e.type === 'audio.delta' && window.audioStartsByResponse[e.responseId] > 0), beforeNewTurn);
-    assert.equal(speech.filter(text => text === '任务已经由 Being 完成。').length, spokenResults);
+    assert.equal(speech.filter(text => text === spokenReply).length, spokenResults);
     assert.equal(await page.evaluate(id => window.audioStartsByResponse[id], responseId), startsAtCancel,
       'No late audio from the interrupted result started playback');
     assert.deepEqual(stoppedTasks, []);
     await page.getByRole('button', { name: '结束语音通话', exact: true }).click();
     console.log('PASS: An ordinary new turn interrupts task audio, accepts its own reply, and does not replay the old result on reconnect or redial.');
+    const failed = page.waitForResponse(chatPost);
+    await page.evaluate(() => window.sendText('拒绝本次发送', 'rejected-send'));
+    const rejected = await failed;
+    assert.equal(rejected.status(), 422);
+    assert.equal(rejected.headers()['content-type'], 'text/plain; charset=utf-8');
+    assert.equal(await rejected.text(), 'fixture: 请求未受理');
   }
   if (external) {
     await page.getByRole('button', { name: '开启语音通话' }).click();

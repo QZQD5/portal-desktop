@@ -8,6 +8,12 @@ function opening(seedHistory = false, dictation = false, taskContext?: RealtimeV
     events: VoiceEvent[] = [];
   const runTool = vi.fn(async () => ({ status: 'accepted' }));
   const onCallMemory = vi.fn<(id: string, rows: readonly VoiceCallTranscriptRow[]) => void>();
+  const history: { role: string; content: string; seq?: number }[] = seedHistory ? [
+    { role: 'assistant', content: 'orphan' },
+    { role: 'user', content: 'question' },
+    { role: 'assistant', content: 'answer' },
+    { role: 'user', content: 'unanswered' },
+  ] : [];
   const socket = {
     bufferedAmount: 0,
     send(text: string) {
@@ -26,16 +32,11 @@ function opening(seedHistory = false, dictation = false, taskContext?: RealtimeV
     tools: voiceToolCatalog,
     runTool,
     onCallMemory,
-    history: () => seedHistory ? [
-      { role: 'assistant', content: 'orphan' },
-      { role: 'user', content: 'question' },
-      { role: 'assistant', content: 'answer' },
-      { role: 'user', content: 'unanswered' },
-    ] : [],
+    history: () => history,
   });
   const receive = (event: VoiceEvent) => connections.at(-1)!.message(JSON.stringify(event));
   const joined = voice.start();
-  return { voice, wire, events, receive, connections, runTool, socket, joined, onCallMemory };
+  return { voice, wire, events, receive, connections, runTool, socket, joined, onCallMemory, history };
 }
 
 async function call(seedHistory = false, dictation = false) {
@@ -115,8 +116,64 @@ it('does not read or sync Being tasks for dictation', async () => {
   c.receive({ type: 'session.created' });
   await c.joined;
   c.voice.refreshTaskContext();
+  c.voice.syncTextTurn('文字提问', '文字回复', 1);
   expect(tasks).not.toHaveBeenCalled();
   expect(c.wire.map(e => e.type)).toEqual(['session.create', 'input_audio_unmute.commit']);
+  c.voice.stop();
+});
+
+it('silently inserts one confirmed typed pair before playback and accepts a spoken follow-up after interruption', async () => {
+  const c = await call();
+  c.voice.syncTextTurn('选第二个，周五交', '青石，周五交。', 5);
+  c.voice.syncTextTurn('选第二个，周五交', '青石，周五交。', 5);
+  expect(c.wire.slice(2)).toEqual([expect.objectContaining({ type: 'conversation.item.create', items: [
+    { id: expect.any(String), type: 'message', role: 'user', content: [{ type: 'input_text', text: '选第二个，周五交' }] },
+    { id: expect.any(String), type: 'message', role: 'assistant', content: [{ type: 'input_text', text: '青石，周五交。' }] },
+  ] })]);
+  c.receive({ type: 'response.output_text.done', response_id: 'echo', text: '收到。' });
+  expect(c.events.some(e => e.type === 'response.started')).toBe(false);
+  c.voice.speak('青石，周五交。', [], 'text');
+  c.receive({ type: 'response.output_audio.delta', response_id: 'tts', audio: 'AAAAAA==' });
+  c.voice.send({ type: 'response.cancel' });
+  c.receive({ type: asr + 'completed', item_id: 'new', text: '提前一天呢？' });
+  c.receive({ type: 'response.output_text.done', response_id: 'reply', text: '青石，周四交。' });
+  c.receive({ type: 'response.done', response_id: 'reply' });
+  c.voice.stop();
+  expect(c.wire.filter(e => e.type === 'speech_text_buffer.commit')).toHaveLength(1);
+  expect(c.wire.filter(e => e.type === 'conversation.item.create')).toHaveLength(1);
+  expect(c.onCallMemory.mock.calls[0][1].map(row => row.content)).toEqual(['提前一天呢？', '青石，周四交。']);
+});
+
+it('keeps typed background separate from queued audio when interrupting an unrelated spoken answer', async () => {
+  const c = await call();
+  c.receive({ type: asr + 'completed', item_id: 'q', text: '刚才说了什么' });
+  c.voice.syncTextTurn('选第二个', '青石', 3);
+  c.voice.syncTextTurn('', '清单完成', 4);
+  c.voice.speak('青石', [], 'text');
+  c.receive({ type: 'response.output_audio.delta', response_id: 'speaking', audio: 'AAAAAA==' });
+  c.receive({ type: 'response.output_audio.done', response_id: 'speaking' });
+  expect(c.wire.map(e => e.type)).toEqual(['session.create', 'input_audio_unmute.commit']);
+  c.voice.send({ type: 'response.cancel' });
+  expect(c.wire.slice(2)).toMatchObject([{ type: 'conversation.item.create', items: [
+    { role: 'user', content: [{ text: '选第二个' }] },
+    { role: 'assistant', content: [{ text: '青石' }] },
+    { role: 'user', content: [{ text: expect.stringContaining('仅作背景') }] },
+    { role: 'assistant', content: [{ text: '清单完成' }] },
+  ] }]);
+  c.voice.stop();
+});
+
+it('does not inject a typed reply twice when it was archived during reconnect', async () => {
+  vi.useFakeTimers();
+  const c = await call();
+  c.connections[0].close(1006);
+  c.history.push({ role: 'user', content: 'question', seq: 2 }, { role: 'assistant', content: 'answer', seq: 3 });
+  c.voice.syncTextTurn('question', 'answer', 3);
+  await vi.advanceTimersByTimeAsync(500);
+  c.connections[1].open();
+  c.receive({ type: 'session.created' });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(c.wire.filter(e => e.type === 'conversation.item.create')).toHaveLength(1);
   c.voice.stop();
 });
 

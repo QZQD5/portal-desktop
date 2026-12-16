@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { parseConnection } from '../desktop/main/chat/connection';
 import { NativeChatGateway } from '../desktop/main/chat/native-gateway';
 import { ChatProxy } from '../desktop/main/chat/proxy';
+import { DEFAULT_SOPHON_VOICE, DEFAULT_VOICE_PREFERENCES, VOICE_PRESETS } from '../desktop/shared/voice';
 
 const connection = parseConnection('https://example.org/willow/?token=fixture-token');
 const scene = { scene_id: 'scene-1', scene_meta: { client: 'desktop', scene_label: 'First' } };
@@ -38,6 +39,7 @@ function fixture(
     () => scene,
   );
   proxy.localHistory = (route, init) => gateway.localHistory(route, init);
+  proxy.voiceContext = (endpoint, sceneId) => gateway.voiceContext(endpoint, sceneId);
   cleanups.push(
     () => rmSync(directory, { recursive: true, force: true }),
     () => gateway.dispose(),
@@ -54,6 +56,52 @@ function fixture(
   const send = (id: string) => post('chat/stream', { message: '问题', client_request_id: id });
   return { gateway, proxy, directory, get, post, send };
 }
+
+it('persists the call provider per Being and preserves Doubao voice settings when switching', () => {
+  let current = connection;
+  const { gateway } = fixture(vi.fn(), { binding: () => ({ scene, connection: current }) });
+  const tuned = { selectedId: VOICE_PRESETS[0].id, speed: -20, loudness: 30 };
+  gateway.speakerPreferences(current.endpoint, tuned);
+  expect(gateway.speakerPreferences(current.endpoint, { provider: 'sophon' })).toEqual({ ...tuned, provider: 'sophon' });
+  gateway.dispose();
+  current = parseConnection('https://example.org/other/?token=fixture-token');
+  expect(gateway.speakerPreferences(current.endpoint)).toEqual(DEFAULT_VOICE_PREFERENCES);
+  current = connection;
+  expect(() => gateway.speakerPreferences(current.endpoint, { provider: 'unknown' as never, speed: 10 })).toThrow('通话模型');
+  expect(gateway.speakerPreferences(current.endpoint)).toEqual({ ...tuned, provider: 'sophon' });
+  expect(gateway.speakerPreferences(current.endpoint, { provider: 'doubao' })).toEqual(tuned);
+  gateway.dispose();
+  expect(gateway.speakerPreferences(current.endpoint)).toEqual(tuned);
+});
+
+it('stores and validates Sophon tone independently of the Doubao preset and adjustments', () => {
+  const { gateway } = fixture(vi.fn());
+  const { endpoint } = connection;
+  const doubao = { selectedId: VOICE_PRESETS[0].id, speed: -20, loudness: 30 };
+  const sophon = { selectedId: 'chelsie_zh', speed: 100, loudness: -50 };
+  gateway.speakerPreferences(endpoint, doubao);
+  gateway.speakerPreferences(endpoint, { provider: 'sophon', sophon });
+  gateway.dispose();
+  expect(gateway.speakerPreferences(endpoint)).toEqual({ ...doubao, provider: 'sophon', sophon });
+  expect(() => gateway.speakerPreferences(endpoint, { provider: 'doubao', sophon: doubao })).toThrow('预设音色');
+  expect(() => gateway.speakerPreferences(endpoint, { speed: 10, sophon: { ...sophon, speed: 1.5 } })).toThrow('语速');
+  expect(() => gateway.speakerPreferences(endpoint, { sophon: { ...sophon, loudness: -51 } })).toThrow('音量');
+  expect(() => gateway.speakerPreferences(endpoint, { sophon: null as never })).toThrow('音色设置无效');
+  expect(gateway.speakerPreferences(endpoint)).toEqual({ ...doubao, provider: 'sophon', sophon });
+  expect(gateway.speakerPreferences(endpoint, { provider: 'doubao' })).toEqual({ ...doubao, sophon });
+  expect(gateway.speakerPreferences(endpoint, { sophon: DEFAULT_SOPHON_VOICE })).toEqual({ ...doubao, sophon: DEFAULT_SOPHON_VOICE });
+});
+
+it('repairs stale Sophon settings on read without changing the Doubao voice', () => {
+  const { gateway } = fixture(vi.fn());
+  const { endpoint } = connection;
+  const storage = gateway.voiceStateStore(endpoint)!;
+  const doubao = { selectedId: VOICE_PRESETS[1].id, speed: 5, loudness: -10 };
+  storage.set('voice-speaker', { ...doubao, sophon: { selectedId: 'retired', speed: 101, loudness: 15 } });
+  const repaired = { ...doubao, sophon: { ...DEFAULT_SOPHON_VOICE, loudness: 15 } };
+  expect(gateway.speakerPreferences(endpoint)).toEqual(repaired);
+  expect(storage.get('voice-speaker')).toEqual(repaired);
+});
 
 it('keeps Home relay credentials in the Heart header and uses the new credential after rotation', async () => {
   let binding = { ...connection, token: '', relaySecret: 'first-secret', authMode: 'relay_header' as const, homeAccountId: 'account' };
@@ -87,6 +135,92 @@ it('passes the visible prepared JSON to Heart and deduplicates its local receipt
   gateway.dispose();
   expect((await submit()).status).toBe(202);
   expect(upstream).toHaveBeenCalledTimes(1);
+});
+
+it('sends recent speech once in the visible request, keeps the original text in history and pairs the spoken reply', async () => {
+  const onReply = vi.fn();
+  const posts: string[] = [];
+  const { proxy, gateway, get } = fixture(async (_, init) => {
+    posts.push(String(init?.body));
+    if (posts.length === 1) return new Response('busy', { status: 429 });
+    return new Response(frames, { headers: { 'content-type': 'text/event-stream' } });
+  }, { onReply });
+  const { endpoint } = connection;
+  const user = { scene_id: scene.scene_id, source: 'voice-user', role: 'user', content: '给方案起两个代号' };
+  gateway.recordVoice('voice:1', user, endpoint);
+  const assistant = { ...user, role: 'assistant', source: 'voice-assistant', content: '松风和青石' };
+  gateway.recordVoice('voice:2', { ...assistant, voicePending: true }, endpoint);
+  gateway.recordVoice('voice:2', { ...assistant, voicePending: false, playbackStatus: 'cancelled' }, endpoint);
+  gateway.recordVoice('draft', { ...user, unconfirmed: true, content: '未定稿' }, endpoint);
+  gateway.recordVoice('private', { ...user, content: '验证码 1234' }, endpoint);
+  gateway.recordVoice('another', { ...user, scene_id: 'another', content: '其他场景' }, endpoint);
+  gateway.dispose();
+
+  const original = '选第二个，周五交';
+  const prepare = async () => (await proxy.prepareChatScene(endpoint, scene.scene_id, 'choose', original))!.message!;
+  const send = (message: string) => proxy.handle(new Request('beings://chat/api/chat/stream', {
+    method: 'POST', headers: { 'X-Portal-Request-Id': 'choose' }, body: JSON.stringify({ message, ...scene }),
+  }));
+  const message = await prepare();
+  expect(message).toContain(original + '\n\n[客户端语音会话背景]');
+  expect(message).toContain(user.content);
+  expect(message).toContain('松风和青石');
+  expect(message).toContain('未确认听完');
+  expect(message).not.toMatch(/未定稿|1234|其他场景/);
+  expect((await send(original)).status).toBe(409);
+  const rejected = await send(await prepare());
+  expect(rejected.status).toBe(429);
+  expect(await rejected.text()).toBe('busy');
+  expect(await prepare()).toBe(message);
+  gateway.recordVoice('later', { ...user, content: '再加一份' }, endpoint);
+  expect(await (await send(message)).text()).toContain('答案');
+  expect(posts).toEqual(Array(2).fill(JSON.stringify({ message, ...scene })));
+  expect(onReply).toHaveBeenCalledExactlyOnceWith(scene.scene_id, '答案', expect.any(Number), original);
+  const { messages } = await (await get('history')).json();
+  expect(messages.filter((m: { source: string }) => m.source === 'text-user')).toMatchObject([{ content: original }]);
+  expect(JSON.stringify(messages)).not.toContain('客户端语音会话背景');
+  const next = await prepare();
+  expect(next).toContain('再加一份');
+  expect(next).not.toContain('松风和青石');
+  expect((await send(next)).status).toBe(202); // Local duplicate, no new upstream receipt.
+  expect(gateway.voiceContext(endpoint, scene.scene_id)?.suffix).toContain('再加一份');
+});
+
+it('keeps late ASR ahead of its own reply in both directions and only confirms the delegated snapshot', () => {
+  const { gateway } = fixture(async () => new Response(null, { status: 204 }));
+  const { endpoint } = connection;
+  const sceneId = scene.scene_id;
+  for (const turnId of ['1', '2']) {
+    const reply = { turnId, scene_id: sceneId, source: 'voice-assistant', role: 'assistant', content: '回答' + turnId };
+    gateway.recordVoice('a' + turnId, { ...reply, voicePending: true }, endpoint);
+    gateway.recordVoice('u' + turnId, { turnId, scene_id: sceneId, source: 'voice-user', role: 'user', content: '问题' + turnId }, endpoint);
+    gateway.recordVoice('a' + turnId, { ...reply, voicePending: false, playbackStatus: 'ended' }, endpoint);
+  }
+  const restored = gateway.recentVoiceContext(endpoint, sceneId);
+  expect(restored.map(row => row.content)).toEqual(['问题1', '回答1', '问题2', '回答2']);
+  expect(gateway.voiceContext(endpoint, sceneId)?.suffix).toMatch(/问题1.*回答1.*问题2.*回答2/);
+  gateway.confirmVoiceContext(sceneId, restored.slice(0, 2).map(row => row.seq));
+  const remaining = gateway.voiceContext(endpoint, sceneId)?.suffix;
+  expect(remaining).not.toMatch(/问题1|回答1/);
+  expect(remaining).toMatch(/问题2.*回答2/);
+});
+
+it('scopes bounded handoff to the credential and hides client-only text when restoring a call', async () => {
+  let binding = connection;
+  const { gateway, post } = fixture(async () =>
+    new Response(frames, { headers: { 'content-type': 'text/event-stream' } }),
+    { binding: () => ({ scene, connection: binding }) });
+  await (await post('chat/stream', { message: '周五交\n\n[客户端斜杠功能上下文]\n内部说明\n[/客户端斜杠功能上下文]' })).text();
+  expect(gateway.recentVoiceContext(connection.endpoint, scene.scene_id).map(row => row.content)).toEqual(['周五交', '答案']);
+  for (let i = 1; i <= 10; i++) gateway.recordVoice('u' + i,
+    { scene_id: scene.scene_id, source: 'voice-user', role: 'user', content: '第' + i + '个' }, connection.endpoint);
+  const pending = () => gateway.voiceContext(connection.endpoint, scene.scene_id)?.suffix;
+  expect(pending()).not.toContain('第2个');
+  expect(pending()).toContain('第3个');
+  binding = { ...connection, token: 'other' };
+  expect(pending()).toBeUndefined();
+  binding = connection;
+  expect(pending()).toContain('第10个');
 });
 
 it('delivers reply receipts with local seqs, replays local events, and never reposts an accepted id', async () => {
@@ -201,12 +335,13 @@ it('forwards upstream admission errors unchanged and allows an explicit retry on
   const fetcher = vi.fn(
     async () => new Response('原始错误', { status: 429, headers: { 'content-type': 'text/plain' } }),
   );
-  const { send } = fixture(fetcher);
+  const { send, gateway } = fixture(fetcher);
   for (let i = 0; i < 2; i++) {
     const response = await send('retry');
     expect(response.status).toBe(429);
     expect(response.headers.get('content-type')).toBe('text/plain');
     expect(await response.text()).toBe('原始错误');
+    expect(gateway.recentVoiceContext(connection.endpoint, scene.scene_id)).toEqual([]);
   }
   expect(fetcher).toHaveBeenCalledTimes(2);
 });
@@ -337,6 +472,43 @@ it('correlates a background callback while a human stream owns the replay window
   expect((await (await get('stream/active')).json()).stream_id).toBe(active.stream_id);
   expect((await (await get('history')).json()).messages).toHaveLength(1);
   await body.cancel();
+});
+
+it('sends a spoken correction only to the matching live text stream and keeps its original reader', async () => {
+  const corrections: unknown[] = [];
+  let active = 'other';
+  let finish!: () => void;
+  const { gateway, send, get } = fixture(async (input, init) => {
+    if (String(input).includes('/api/stream/active'))
+      return Response.json({ stream_id: active, scene_id: scene.scene_id, finished: false });
+    const body = JSON.parse(String(init?.body));
+    if (body.message === '问题') return new Response(new ReadableStream({
+      start(controller) {
+        const encode = new TextEncoder();
+        controller.enqueue(encode.encode(frame('meta', { stream_id: 'up' })));
+        finish = () => {
+          controller.enqueue(encode.encode(frame('content_block_delta', { delta: { text: '三项清单' } }) + frame('message_stop', {})));
+          controller.close();
+        };
+      },
+    }), { headers: { 'content-type': 'text/event-stream' } });
+    corrections.push(body);
+    return new Response(null, { status: 202 });
+  });
+  const reader = (await send('checklist')).body!.getReader();
+  await reader.read();
+  const original = gateway.activeText(scene.scene_id)!;
+  expect(original.objective).toBe('问题');
+  const correct = () => gateway.updateText(scene.scene_id, original.stream_id, original.order, '只列三项');
+  expect((await correct()).status).toBe(409);
+  active = 'up';
+  expect((await correct()).status).toBe(202);
+  expect((await correct()).status).toBe(409);
+  expect(corrections).toEqual([{ ...scene, message: '用户修正当前工作的要求：\n只列三项' }]);
+  finish();
+  await expect.poll(() => gateway.activeText(scene.scene_id)).toBeUndefined();
+  expect((await (await get('history')).json()).messages.map((row: { content: string }) => row.content)).toEqual(['问题', '三项清单']);
+  await reader.cancel();
 });
 
 it('checks the original stream, scene and request order when stopping typed work from voice', async () => {

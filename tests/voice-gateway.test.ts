@@ -7,9 +7,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { WebSocketServer } from 'ws';
 import { VoiceGateway, type GatewayOptions } from '../desktop/main/voice/gateway';
+import { VoicePreviewNetwork } from '../desktop/main/voice/preview-network';
 import { parseConnection } from '../desktop/main/chat/connection';
 import { NativeHistory } from '../desktop/main/chat/native-history';
 import { ChatSessions } from '../desktop/main/chat/scene';
+import { encodeVoiceSample } from '../desktop/renderer/voice/voice-sample';
 import { DEFAULT_CALL_VOICE, DEFAULT_VOICE_PREFERENCES, voiceSessionRequest, VOICE_PRESETS, VOICE_PREVIEW_TEXT, type VoiceEvent } from '../desktop/shared/voice';
 
 const scene = { scene_id: 'fixture-scene', scene_meta: { client: 'desktop', scene_label: 'Fixture' } };
@@ -20,6 +22,325 @@ async function options(env: NodeJS.ProcessEnv): Promise<GatewayOptions> {
     emit: () => {},
   };
 }
+
+const sophonKey = 'secret-sophon-fixture';
+function secretStorage() {
+  return {
+    isEncryptionAvailable: () => true,
+    encryptString: vi.fn((value: string) => Buffer.from(value).reverse()),
+    decryptString: vi.fn((value: Buffer) => Buffer.from(value).reverse().toString()),
+  };
+}
+
+it('saves only a verified Sophon key for this Being and keeps Live and Doubao credentials separate', async () => {
+  let health = 'not ready';
+  const probes: object[] = [];
+  const server = createServer((request, response) => {
+    if (request.url !== '/sophon/v1/health') return response.writeHead(204).end();
+    probes.push({ method: request.method, auth: request.headers.authorization, key: request.headers['x-api-key'],
+      ticket: request.headers['x-voice-access'], endpoint: request.headers['x-portal-being-endpoint'] });
+    if (request.headers.authorization !== 'Bearer ' + sophonKey) response.writeHead(401).end('invalid key');
+    else response.writeHead(200).end(health);
+  });
+  const sessions: { path?: string; auth?: string; key?: string; type: string; payload: string }[] = [];
+  const provider = new WebSocketServer({ server });
+  provider.on('connection', (peer, request) => {
+    peer.once('message', raw => {
+      const payload = raw.toString();
+      const { type } = JSON.parse(payload);
+      sessions.push({ path: request.url, auth: request.headers.authorization, key: request.headers['x-api-key'] as string, type, payload });
+      peer.send(JSON.stringify({ type: type === 'session.update' ? 'session.updated' : 'session.created' }));
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const host = '127.0.0.1:' + (server.address() as { port: number }).port;
+  const connection = parseConnection(`http://${host}/fixture/?token=secret-being-token`);
+  let current = connection;
+  const storage = secretStorage();
+  const opts = {
+    ...await options({
+      PORTAL_DESKTOP_SOPHON_URL: 'ws://' + host + '/v1/realtime',
+      PORTAL_DESKTOP_VOICE_PROVIDER_URL: 'ws://' + host + '/doubao', DOUBAO_API_KEY: 'secret-doubao-key',
+    }),
+    secretStorage: storage,
+    binding: () => ({ connection: current, scene, beingName: '小溪' }),
+  };
+  let gateway = new VoiceGateway(opts);
+  const preview = new VoicePreviewNetwork(() => 'beings://desktop/', () => current.endpoint,
+    (request, apiKey) => gateway.previewSpeaker(request, apiKey));
+  let ticket = '';
+  const probe = (apiKey?: string) => {
+    ticket = preview.access(current.endpoint, apiKey);
+    return preview.handle(new Request('beings://desktop/sophon/v1/health', {
+      headers: { 'X-Portal-Being-Endpoint': current.endpoint, 'X-Voice-Access': ticket },
+    }));
+  };
+  const select = (access?: string) => gateway.speakerPreferences(current.endpoint, { provider: 'sophon' }, access);
+  try {
+    expect(() => select()).toThrow('尚未验证');
+    expect((await probe()).status).toBe(401);
+    expect(probes).toHaveLength(0);
+    expect(await (await probe(sophonKey)).text()).toBe('not ready');
+    expect(() => select(ticket)).toThrow('尚未验证');
+    expect(probes).toEqual([{ method: 'GET', auth: 'Bearer ' + sophonKey, key: undefined, ticket: undefined, endpoint: undefined }]);
+    health = 'ok\n';
+    expect((await probe(sophonKey)).status).toBe(200);
+    expect(() => select('wrong-ticket')).toThrow('尚未验证');
+    expect(gateway.speakerPreferences(connection.endpoint)).toEqual(DEFAULT_VOICE_PREFERENCES);
+    const configured = { ...DEFAULT_VOICE_PREFERENCES, provider: 'sophon', sophonKeyConfigured: true };
+    expect(select(ticket)).toEqual(configured);
+    expect(() => select(ticket)).toThrow('尚未验证');
+    expect(storage.encryptString).toHaveBeenCalledWith(sophonKey);
+    const failure = await probe('rejected-replacement');
+    expect(failure.status).toBe(401);
+    expect(await failure.text()).toBe('invalid key');
+    expect(() => gateway.speakerPreferences(connection.endpoint, { provider: 'sophon', speed: 20 }, ticket)).toThrow('尚未验证');
+    expect(gateway.speakerPreferences(connection.endpoint)).toEqual(configured);
+    await gateway.shutdown();
+    const history = new NativeHistory(opts.directory, connection.endpoint, [scene]);
+    const records = JSON.stringify(history.db.prepare('SELECT * FROM state').all());
+    history.db.close();
+    expect(records).not.toContain(sophonKey);
+    expect(records).toContain(Buffer.from(sophonKey).reverse().toString('base64'));
+    gateway = new VoiceGateway(opts);
+    current = parseConnection(`http://${host}/other/?token=another-being-token`);
+    expect(gateway.speakerPreferences(current.endpoint)).toEqual(DEFAULT_VOICE_PREFERENCES);
+    expect((await probe()).status).toBe(401);
+    const legacy = new NativeHistory(opts.directory, current.endpoint, [scene]);
+    legacy.set('voice-speaker', { ...DEFAULT_VOICE_PREFERENCES, provider: 'sophon' });
+    legacy.db.close();
+    await expect(gateway.start()).rejects.toThrow('API Key');
+    expect(sessions).toHaveLength(0);
+    current = connection;
+    await gateway.syncBinding();
+    expect(gateway.speakerPreferences(connection.endpoint)).toEqual(configured);
+    expect((await probe()).status).toBe(200);
+    await gateway.start();
+    expect(storage.decryptString).toHaveBeenCalled();
+    expect(sessions[0]).toMatchObject({ path: '/sophon/v1/realtime', auth: 'Bearer ' + sophonKey, key: undefined, type: 'session.update' });
+    expect(JSON.parse(sessions[0].payload).session.instructions).toContain('"being_name":"小溪"');
+    expect(sessions[0].payload).not.toMatch(/secret-being-token|secret-doubao-key|secret-sophon-fixture|jupiter_bigtts/);
+    expect(() => gateway.speakerPreferences(connection.endpoint, { provider: 'doubao' })).toThrow('请先结束');
+    gateway.disconnect();
+    await gateway.start('dictation');
+    expect(sessions[1]).toMatchObject({ path: '/doubao', auth: undefined, key: 'secret-doubao-key', type: 'session.create' });
+    expect(sessions[1].payload).not.toContain(sophonKey);
+    gateway.disconnect();
+    expect(gateway.speakerPreferences(connection.endpoint, { provider: 'doubao' })).toEqual({ ...DEFAULT_VOICE_PREFERENCES, sophonKeyConfigured: true });
+    await gateway.start();
+    expect(sessions[2]).toMatchObject({ path: '/doubao', auth: undefined, key: 'secret-doubao-key', type: 'session.create' });
+    expect(sessions[2].payload).not.toContain(sophonKey);
+  } finally {
+    await gateway.shutdown();
+    for (const peer of provider.clients) peer.terminate();
+    await new Promise<void>(resolve => provider.close(() => resolve()));
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it('only posts fixed Sophon previews and preserves both the upstream HTTP error and WAV bytes', async () => {
+  const error = '{"reason":"试听限流"}\n';
+  const wav = Buffer.from(await encodeVoiceSample([new Float32Array([0, 0.5, -0.5])]).arrayBuffer());
+  const requests: object[] = [];
+  const server = createServer(async (request, response) => {
+    let body = '';
+    request.setEncoding('utf8');
+    for await (const chunk of request) body += chunk;
+    requests.push({
+      path: request.url, method: request.method, contentType: request.headers['content-type'], body,
+      auth: request.headers.authorization, key: request.headers['x-api-key'],
+      ticket: request.headers['x-voice-access'], endpoint: request.headers['x-portal-being-endpoint'],
+    });
+    if (requests.length === 1) response.writeHead(429, { 'content-type': 'application/problem+json; charset=utf-8' }).end(error);
+    else response.writeHead(200, { 'content-type': 'audio/wav' }).end(wav);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const host = '127.0.0.1:' + (server.address() as { port: number }).port;
+  const connection = parseConnection(`http://${host}/fixture/?token=secret-being-token`);
+  const gateway = new VoiceGateway({
+    ...await options({ PORTAL_DESKTOP_SOPHON_URL: 'ws://' + host + '/v1/realtime', DOUBAO_API_KEY: 'private' }),
+    secretStorage: secretStorage(),
+    binding: () => ({ connection, scene }),
+  });
+  const body = { input: VOICE_PREVIEW_TEXT, voice: 'chelsie_zh', response_format: 'wav' };
+  const preview = (data: object, apiKey?: string) => gateway.previewSpeaker(new Request('beings://desktop/sophon/v1/audio/speech', {
+    method: 'POST', body: JSON.stringify(data),
+    headers: { 'Content-Type': 'application/json', 'X-Portal-Being-Endpoint': connection.endpoint, 'X-Voice-Access': 'ticket' },
+  }), apiKey);
+  try {
+    expect((await preview(body)).status).toBe(401);
+    expect((await preview({ ...body, input: '伪造文本' }, sophonKey)).status).toBe(400);
+    expect((await preview({ ...body, voice: 'other' }, sophonKey)).status).toBe(400);
+    expect((await preview({ ...body, speed: 1 }, sophonKey)).status).toBe(400);
+    expect(requests).toHaveLength(0);
+    const failure = await preview(body, sophonKey);
+    expect(failure.status).toBe(429);
+    expect(failure.headers.get('content-type')).toBe('application/problem+json; charset=utf-8');
+    expect(await failure.text()).toBe(error);
+    const success = await preview(body, sophonKey);
+    expect(success.status).toBe(200);
+    expect(success.headers.get('content-type')).toBe('audio/wav');
+    expect(Buffer.from(await success.arrayBuffer())).toEqual(wav);
+    expect(gateway.speakerPreferences(connection.endpoint)).toEqual(DEFAULT_VOICE_PREFERENCES);
+    const expected = { path: '/sophon/v1/audio/speech', method: 'POST', contentType: 'application/json', body: JSON.stringify(body),
+      auth: 'Bearer ' + sophonKey, key: undefined, ticket: undefined, endpoint: undefined };
+    expect(requests).toEqual([expected, expected]);
+  } finally {
+    await gateway.shutdown();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it('uses the selected Sophon voice for both Live and queued task speech and applies playback adjustments locally', async () => {
+  const server = createServer((request, response) => {
+    if (request.url === '/sophon/v1/health' && request.headers.authorization === 'Bearer ' + sophonKey) response.end('ok\n');
+    else response.writeHead(204).end();
+  });
+  const provider = new WebSocketServer({ server });
+  const connections: object[] = [], outputs: object[] = [], speech: object[] = [], events: VoiceEvent[] = [];
+  const pcm = Buffer.from([0xff, 0x7f, 0, 0x80]);
+  provider.on('connection', (peer, request) => {
+    connections.push({ path: request.url, auth: request.headers.authorization, key: request.headers['x-api-key'] });
+    peer.on('message', raw => {
+      const event = JSON.parse(raw.toString());
+      if (request.url === '/sophon/v1/realtime' && event.type === 'session.update') {
+        outputs.push(event.session.audio.output);
+        peer.send('{"type":"session.updated"}');
+      } else if (request.url === '/sophon/v1/audio/speech/stream') {
+        speech.push(event);
+        if (event.type === 'input.done') {
+          peer.send(pcm);
+          peer.send('{"type":"session.done"}');
+        }
+      }
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const host = '127.0.0.1:' + (server.address() as { port: number }).port;
+  const connection = parseConnection(`http://${host}/fixture/?token=secret-being-token`);
+  const opts = await options({ PORTAL_DESKTOP_SOPHON_URL: 'ws://' + host + '/v1/realtime' });
+  opts.secretStorage = secretStorage();
+  const store = new NativeHistory(opts.directory, connection.endpoint, [scene]);
+  const scope = createHash('sha256').update(connection.token).digest('hex');
+  store.set('native-voice-tasks:' + scope + ':' + scene.scene_id, [{
+    id: 'inventory', turnId: 'turn', scene, objective: '核对库存', message: '核对库存', createdAt: Date.now(),
+    status: 'completed', notificationStatus: 'queued', result: '库存核对完成', activity: [],
+  }]);
+  store.db.close();
+  const gateway = new VoiceGateway({ ...opts, binding: () => ({ connection, scene }), emit: event => events.push(event) });
+  try {
+    const probe = await gateway.previewSpeaker(new Request('beings://desktop/sophon/v1/health', {
+      headers: { 'X-Portal-Being-Endpoint': connection.endpoint, 'X-Voice-Access': 'probe-ticket' },
+    }), sophonKey);
+    expect(probe.status).toBe(200);
+    const preset = 'v_icl_uranus_zh_male_chunhoudiyin_tob';
+    gateway.speakerPreferences(connection.endpoint, {
+      provider: 'sophon', sophon: { selectedId: preset, speed: -15, loudness: 25 },
+    }, 'probe-ticket');
+    await gateway.start();
+    await vi.waitFor(() => expect(events.some(event => event.type === 'response.done')).toBe(true));
+    expect(connections).toEqual([
+      { path: '/sophon/v1/realtime', auth: 'Bearer ' + sophonKey, key: undefined },
+      { path: '/sophon/v1/audio/speech/stream', auth: 'Bearer ' + sophonKey, key: undefined },
+    ]);
+    expect(outputs[0]).toEqual({ format: { type: 'audio/pcm', rate: 24000 }, voice: preset });
+    expect(speech).toEqual([
+      { type: 'session.config', voice: preset, response_format: 'pcm', split_granularity: 'none' },
+      { type: 'input.text', text: '库存核对完成' },
+      { type: 'input.done' },
+    ]);
+    expect(events.find(event => event.type === 'audio.delta')).toMatchObject({
+      origin: 'announcement', taskIds: ['inventory'], sampleRate: 24000, audio: pcm.toString('base64'), speed: -15, loudness: 25,
+    });
+  } finally {
+    await gateway.shutdown();
+    for (const peer of provider.clients) peer.terminate();
+    await new Promise<void>(resolve => provider.close(() => resolve()));
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it('keeps the opening profile on the same Sophon call, syncs the typed exchange and speaks only its summary', async () => {
+  const question = '选第二个，周五交。';
+  const summary = '青石方案周五交付。';
+  const answer = '摘要：' + summary + '\n\n' + '核对交付范围与验收标准。'.repeat(40) + '最终清单。';
+  const posts: string[] = [], paths: string[] = [], speech: string[] = [];
+  const updates: object[] = [], events: VoiceEvent[] = [];
+  const server = createServer(async (request, response) => {
+    if (request.method !== 'POST') { response.writeHead(204).end(); return; }
+    let body = '';
+    request.setEncoding('utf8');
+    for await (const chunk of request) body += chunk;
+    posts.push(JSON.parse(body).message);
+    response.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(
+      'event: content_block_delta\ndata: ' + JSON.stringify({ delta: { text: answer } }) +
+      '\n\nevent: message_stop\ndata: {}\n\n');
+  });
+  const provider = new WebSocketServer({ server });
+  provider.on('connection', (peer, request) => {
+    paths.push(request.url!);
+    peer.on('message', raw => {
+      const event = JSON.parse(raw.toString());
+      if (event.type === 'session.update') {
+        const context = event.session.instructions.match(/<runtime_context>(\{[^\n]*\})<\/runtime_context>/);
+        updates.push(JSON.parse(context[1]));
+        peer.send('{"type":"session.updated"}');
+      } else if (event.type === 'session.config') {
+        expect(event.voice).toBe('v_zh_female_peiqi_uranus_bigtts');
+      } else if (event.type === 'input.text') speech.push(event.text);
+      else if (event.type === 'input.done') {
+        peer.send(Buffer.from([0, 0]));
+        peer.send('{"type":"session.done"}');
+      }
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const host = '127.0.0.1:' + (server.address() as { port: number }).port;
+  const connection = parseConnection(`http://${host}/fixture/?token=secret-being-token`);
+  const opts = await options({ PORTAL_DESKTOP_SOPHON_URL: 'ws://' + host + '/v1/realtime' });
+  const storage = secretStorage();
+  const store = new NativeHistory(opts.directory, connection.endpoint, [scene]);
+  const scope = createHash('sha256').update(connection.token).digest('hex') + ':';
+  const memory = { role: '阅读搭档', user_address: '阿远', speaking_style: '简洁', preferences: [], agreements: [] };
+  store.set('voice-speaker', { ...DEFAULT_VOICE_PREFERENCES, provider: 'sophon' });
+  store.set(scope + 'sophon-api-key', storage.encryptString(sophonKey).toString('base64'));
+  store.set(scope + 'voice-opening-memory', storage.encryptString(JSON.stringify({ at: Date.now(), memory })).toString('base64'));
+  store.db.close();
+  const gateway = new VoiceGateway({ ...opts, secretStorage: storage,
+    binding: () => ({ connection, scene, beingName: '清河' }), emit: event => events.push(event) });
+  try {
+    await gateway.start();
+    expect(updates).toMatchObject([{ being_name: '清河', being_memory: memory }]);
+    const response = await gateway.fetchChat(connection.endpoint + '/api/chat/stream', {
+      method: 'POST', body: JSON.stringify({ message: question, ...scene }),
+    });
+    expect(await response.text()).toContain(JSON.stringify(answer));
+    await vi.waitFor(() => expect(events.some(event => event.type === 'response.done')).toBe(true));
+    const reply = events.find(event => event.type === 'response.done')!;
+    gateway.send({ type: 'playback.ended', responseId: reply.responseId });
+    expect(updates).toHaveLength(2);
+    expect(updates[1]).toMatchObject({ being_name: '清河', being_memory: memory, recent_messages: [
+      { role: 'user', content: question }, { role: 'assistant', content: answer.slice(0, 400) },
+    ] });
+    expect(paths).toEqual(['/sophon/v1/realtime', '/sophon/v1/audio/speech/stream']);
+    expect(posts).toEqual([question]);
+    expect(speech).toEqual([summary]);
+    expect(events.filter(event => event.type === 'voice.ready')).toHaveLength(1);
+    expect(events.filter(event => event.type === 'transcript.final')).toMatchObject([{ origin: 'text', content: summary }]);
+    expect(await (await gateway.request('/api/history')).json()).toMatchObject({ messages: [
+      { role: 'user', content: question }, { role: 'assistant', content: answer },
+    ] });
+  } finally {
+    await gateway.shutdown();
+    for (const peer of provider.clients) peer.terminate();
+    await new Promise<void>(resolve => provider.close(() => resolve()));
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
 
 it('isolates a speaker preview from dictation and rejects mismatched accounts and unsupported session bodies before dialing', async () => {
   const provider = new WebSocketServer({ host: '127.0.0.1', port: 0 });
@@ -111,7 +432,8 @@ it('opens with the paired Being’s saved memory across scenes and restarts, wit
   const opts = await options({ PORTAL_DESKTOP_VOICE_PROVIDER_URL: 'ws://' + host, DOUBAO_API_KEY: 'fixture' });
   const endpoint = 'http://' + host + '/fixture/?token=';
   let paired = parseConnection(endpoint + 'first-fixture'), selected = scene;
-  opts.binding = () => ({ connection: paired, scene: selected });
+  let beingName: string | undefined = '清河';
+  opts.binding = () => ({ connection: paired, scene: selected, beingName });
   const encrypt = vi.fn((value: string) => Buffer.from(value).reverse());
   const decrypt = vi.fn((value: Buffer) => Buffer.from(value).reverse().toString());
   opts.secretStorage = { isEncryptionAvailable: () => true, encryptString: encrypt, decryptString: decrypt };
@@ -120,7 +442,7 @@ it('opens with the paired Being’s saved memory across scenes and restarts, wit
     await gateway.ensure();
     await vi.waitFor(() => expect(encrypt).toHaveBeenCalledOnce(), { timeout: 9_000 });
     await gateway.start();
-    expect(openings[0]).toMatchObject({ scene, being_memory: { user_address: '阿远' } });
+    expect(openings[0]).toMatchObject({ scene, being_name: '清河', being_memory: { user_address: '阿远' } });
     expect(await (await gateway.request('/api/history')).json()).toMatchObject({ messages: [] });
 
     gateway.disconnect();
@@ -135,8 +457,10 @@ it('opens with the paired Being’s saved memory across scenes and restarts, wit
     expect(openings[2].being_memory?.user_address).toBe('阿远');
     gateway.disconnect();
     paired = parseConnection(endpoint + 'second-fixture');
+    beingName = undefined;
     await gateway.syncBinding();
     await gateway.start();
+    expect(openings[3]).toMatchObject({ being_name: 'Being' });
     expect(openings[3].being_memory).toBeUndefined();
     expect(exports).toHaveLength(1);
   } finally {
@@ -147,6 +471,59 @@ it('opens with the paired Being’s saved memory across scenes and restarts, wit
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
 }, 15_000);
+
+it('keeps a single result when a typed follow-up is accepted into a running voice task stream', async () => {
+  const result = '青石，周四交付三项。';
+  const endpointPath = '/fixture/api/chat/stream';
+  let submitted = 0;
+  const server = createServer((request, response) => {
+    if (request.method === 'POST' && request.url?.startsWith(endpointPath)) {
+      submitted++;
+      response.writeHead(202).end();
+      return;
+    }
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      stream_id: 'shared', scene_id: scene.scene_id, finished: submitted > 0,
+      events: submitted ? [
+        { seq: 1, event: 'content_block_delta', data: { delta: { text: result } } },
+        { seq: 2, event: 'message_stop', data: {} },
+      ] : [],
+    }));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const connection = parseConnection(`http://127.0.0.1:${(server.address() as { port: number }).port}/fixture/?token=fixture-token`);
+  const opts = await options({});
+  const store = new NativeHistory(opts.directory, connection.endpoint, [scene]);
+  const scope = createHash('sha256').update(connection.token).digest('hex');
+  store.set('native-voice-tasks:' + scope + ':' + scene.scene_id, [{
+    id: 'checklist', turnId: 'turn', scene, objective: '整理青石清单', message: '整理青石清单', createdAt: Date.now(),
+    status: 'running', submitted: true, streamId: 'shared', result: '', activity: [],
+  }]);
+  store.db.close();
+  const gateway = new VoiceGateway({ ...opts, binding: () => ({ connection, scene }) });
+  try {
+    await gateway.ensure();
+    const context = gateway.voiceContext(connection.endpoint, scene.scene_id);
+    expect(context?.suffix).toContain('整理青石清单');
+    const response = await gateway.fetchChat(connection.endpoint + '/api/chat/stream', {
+      method: 'POST', body: JSON.stringify({ ...scene, message: '只列三项' + context!.suffix }),
+      voiceContext: context,
+    });
+    expect(response.status).toBe(202);
+    const read = async () => (await (await gateway.request('/api/history')).json()).messages;
+    await vi.waitFor(async () => expect(await read()).toContainEqual(expect.objectContaining({ source: 'agent-result' })), { timeout: 2500 });
+    await vi.waitFor(async () => {
+      const active = await gateway.fetchChat(connection.endpoint + '/api/stream/active');
+      expect((await active.json()).finished).toBe(true);
+    });
+    expect((await read()).map((row: { content: string }) => row.content)).toEqual(['只列三项', result]);
+    expect(submitted).toBe(1);
+  } finally {
+    await gateway.shutdown();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
 
 it('sends a scene’s tracked task at dial time and its subsequent Being result to the same call', async () => {
   let finishTask!: () => void;
@@ -311,7 +688,7 @@ it.each([401, 429, 503])('handles HTTP %i from the realtime handshake', async st
 
 it('migrates old voice settings and sends the selected preset, speed and loudness across calls and reconnects', async () => {
   const outputs: { voice: string; speed: number; loudness: number }[] = [];
-  const defaultOutput = { format: { type: 'pcm', rate: 24000 }, voice: DEFAULT_CALL_VOICE, speed: 0, loudness: 0 };
+  const defaultOutput = { format: { type: 'pcm', rate: 24000 }, voice: 'zh_female_vv_uranus_bigtts', speed: 0, loudness: 0 };
   const server = createServer((_request, response) => response.writeHead(204).end());
   const provider = new WebSocketServer({ server });
   provider.on('connection', peer => peer.on('message', raw => {
@@ -331,8 +708,8 @@ it('migrates old voice settings and sends the selected preset, speed and loudnes
   const custom = 'S_my_test_voice';
   const firstHistory = new NativeHistory(opts.directory, first.endpoint, [scene]);
   const secondHistory = new NativeHistory(opts.directory, second.endpoint, [scene]);
-  const preset = 'ICL_uranus_zh_male_jijiazhineng_tob';
-  const otherPreset = VOICE_PRESETS[0].id;
+  const preset = 'zh_male_shenyeboke_uranus_bigtts';
+  const otherPreset = VOICE_PRESETS[1].id;
   firstHistory.set('voice-speaker', { selectedId: custom, customId: custom });
   secondHistory.set('voice-speaker', { selectedId: otherPreset, customId: custom });
   let voice = new VoiceGateway(opts);

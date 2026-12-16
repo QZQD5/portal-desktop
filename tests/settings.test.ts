@@ -31,7 +31,9 @@ it('persists credentials encrypted, reloads and preserves them on workspace-only
     expect(reopened.connection?.relaySecret).toBe('relay-secret');
     expect(reopened.settings.allowExec).toBe(true);
     expect(reopened.settings.kitsEnabled).toBe(true);
+    const activeConnection = reopened.connection;
     await reopened.save({ ...reopened.settings, portalName: 'new-name' });
+    expect(reopened.connection).toBe(activeConnection);
     expect(reopened.connection?.token).toBe('private-test-credential');
     expect(reopened.settings).toMatchObject({ being: 'alice', endpoint: 'https://echo.example/alice', portalName: 'new-name' });
     expect(reopened.connection).toMatchObject({ relaySecret: 'relay-secret', link: 'https://echo.example/alice/?token=private-test-credential' });

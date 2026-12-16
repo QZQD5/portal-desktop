@@ -58,6 +58,7 @@ def test_bad_audio_cannot_reach_browser(raw):
 
 
 def test_session_matches_upstream_shape():
+    assert session_config(Settings(), "prompt", [])["audio"]["output"]["voice"] == "zh_female_vv_uranus_bigtts"
     s = session_config(
         Settings(),
         "prompt",

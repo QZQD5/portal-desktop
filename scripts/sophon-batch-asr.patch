@@ -1,0 +1,118 @@
+--- a/live/sophon_live_v2/gateway.py
++++ b/live/sophon_live_v2/gateway.py
+@@ -139,20 +139,49 @@
+         self.proc = transformers.AutoProcessor.from_pretrained(path)
+         self.model = transformers.AutoModelForMultimodalLM.from_pretrained(path, torch_dtype=torch.bfloat16).to(device).eval()
+         self.device = device
++        self.pending = deque()
++        self.worker = None
+ 
+-    def __call__(self, a16k: np.ndarray) -> str:
++    async def transcribe(self, audio: np.ndarray) -> str:
++        result = asyncio.get_running_loop().create_future()
++        self.pending.append((audio, result))
++        if self.worker is None or self.worker.done():
++            self.worker = asyncio.create_task(self._drain())
++        return await result
++
++    async def _drain(self):
++        # One worker owns the GPU model. Each caller keeps its own result.
++        await asyncio.sleep(0.008)
++        while self.pending:
++            batch = [self.pending.popleft() for _ in range(min(8, len(self.pending)))]
++            audio, results = zip(*batch)
++            try:
++                texts = await asyncio.to_thread(self, list(audio))
++                if len(texts) != len(batch):
++                    raise RuntimeError("ASR returned an unexpected number of transcripts")
++            except Exception as error:
++                for result in results:
++                    if not result.cancelled():
++                        result.set_exception(error)
++                continue
++            for result, text in zip(results, texts):
++                if not result.cancelled():
++                    result.set_result(text)
++
++    def __call__(self, audio: list[np.ndarray]) -> list[str]:
+         with self.torch.inference_mode():
+-            inp = self.proc.apply_transcription_request(audio=a16k).to(self.device, self.torch.bfloat16)
++            inp = self.proc.apply_transcription_request(audio=audio).to(self.device, self.torch.bfloat16)
+             o = self.model.generate(**inp, max_new_tokens=200)
+-            return self.proc.decode(o[:, inp["input_ids"].shape[1]:], return_format="transcription_only")[0].strip()
++            texts = self.proc.decode(o[:, inp["input_ids"].shape[1]:], return_format="transcription_only")
++            return [text.strip() for text in texts]
+ 
+ 
+ BARGE_MS = int(os.environ.get("SOPHON_LIVE_BARGE_MS", "200"))          # user voiced this long while Sophon is talking -> stop playback
+ BARGE_MIN_RMS = float(os.environ.get("SOPHON_LIVE_BARGE_RMS", "0.015"))
+ 
+ class LiveSession:
+-    def __init__(self, ws, args, asr, asr_lock):
+-        self.ws, self.args, self.asr, self.asr_lock = ws, args, asr, asr_lock
++    def __init__(self, ws, args, asr):
++        self.ws, self.args, self.asr = ws, args, asr
+         self.id = "sess_" + uuid.uuid4().hex[:24]
+         self.rate = 16000
+         self.lang = "zh"
+@@ -476,8 +505,7 @@
+ 
+     async def _asr(self, a, start, end) -> None:
+         try:
+-            async with self.asr_lock:
+-                text = await asyncio.to_thread(self.asr, a)
++            text = await self.asr.transcribe(a)
+         except Exception:  # noqa: BLE001
+             log.exception("asr failed"); return
+         pieces = split_pieces(text)
+@@ -641,8 +669,7 @@
+     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+     asr = ASR(args.asr) if args.asr else None
+     if asr is not None:
+-        asr(np.zeros(16000, np.float32))                         # warm up
+-    asr_lock = asyncio.Lock()
++        asr([np.zeros(16000, np.float32)])                         # warm up
+ 
+     page_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "index.html")
+     kf = os.environ.get("SOPHON_LIVE_REALTIME_KEYS_FILE", "")
+@@ -682,7 +709,7 @@
+         from urllib.parse import parse_qs, urlparse
+         u = urlparse(ws.request.path)
+         if u.path == "/v1/realtime":                             # OpenAI Realtime face
+-            s = RealtimeSession(ws, args, asr, asr_lock, resample, (parse_qs(u.query).get("model") or ["sophon-realtime"])[0])
++            s = RealtimeSession(ws, args, asr, resample, (parse_qs(u.query).get("model") or ["sophon-realtime"])[0])
+             await s.open()
+             try:
+                 async for raw in ws:
+@@ -700,7 +727,7 @@
+             finally:
+                 await s.close()
+             return
+-        s = LiveSession(ws, args, asr, asr_lock)
++        s = LiveSession(ws, args, asr)
+         try:
+             async for raw in ws:
+                 if isinstance(raw, bytes):
+--- a/live/sophon_live_v2/realtime.py
++++ b/live/sophon_live_v2/realtime.py
+@@ -171,8 +171,8 @@
+ 
+ 
+ class RealtimeSession:
+-    def __init__(self, ws, args, asr, asr_lock, resample, model: str):
+-        self.ws, self.args, self.asr, self.asr_lock, self.resample = ws, args, asr, asr_lock, resample
++    def __init__(self, ws, args, asr, resample, model: str):
++        self.ws, self.args, self.asr, self.resample = ws, args, asr, resample
+         self.id = _id("sess"); self.model = model or "sophon-realtime"
+         self.cfg = {"type": "realtime", "object": "realtime.session", "id": self.id, "model": self.model, "output_modalities": ["audio"],
+                     "instructions": "", "tools": [], "tool_choice": "auto",
+@@ -440,8 +440,7 @@
+             log.info("realtime %s: asr skipped (%.2fs)", self.id, a.size / 16000)
+             return
+         try:
+-            async with self.asr_lock:
+-                text = await asyncio.to_thread(self.asr, a)
++            text = await self.asr.transcribe(a)
+         except Exception:  # noqa: BLE001
+             log.exception("asr"); return
+         log.info("realtime %s: asr %.1fs -> %r", self.id, a.size / 16000, (text or "")[:200])

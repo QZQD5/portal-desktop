@@ -1,0 +1,19 @@
+--- a/live/sophon_live_v2/realtime.py
++++ b/live/sophon_live_v2/realtime.py
+@@ -180,3 +180,3 @@
+                                         "turn_detection": {"type": "server_vad", "threshold": 0.5, "prefix_padding_ms": 300, "silence_duration_ms": 500}},
+-                              "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "alloy", "speed": 1.0}}}
++                              "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": DEFAULT_VOICE, "speed": 1.0}}}
+         self.in_fmt = ("pcm", 24000); self.out_fmt = ("pcm", 24000)
+@@ -249,3 +249,3 @@
+             try:
+-                await self.engine.start(instructions=self._sys(), voice=DEFAULT_VOICE, lang=self.lang, tools=tools, history=[])
++                await self.engine.start(instructions=self._sys(), voice=self.cfg["audio"]["output"]["voice"], lang=self.lang, tools=tools, history=[])
+             except Exception as e:  # noqa: BLE001
+--- a/live/sophon_live_v2/adapter_v2.py
++++ b/live/sophon_live_v2/adapter_v2.py
+@@ -15,3 +15,3 @@
+         self.ws = await websockets.connect(self.url, max_size=None, compression=None, open_timeout=15)
+-        self.cfg = {"instructions": instructions, "extra_body": {"language": lang, "tools": tools}}
++        self.cfg = {"voice": voice, "instructions": instructions, "extra_body": {"language": lang, "tools": tools}}
+         while True:

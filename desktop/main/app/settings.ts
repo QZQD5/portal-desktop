@@ -117,6 +117,7 @@ export class SettingsStore {
     if (!this.connectionAllowed) throw new Error('请先登录已关联此 Being 的 Home 账号。');
     const connection = input.connectionLink?.trim() ? parseConnection(input.connectionLink) : this.connection;
     if (!connection) throw new Error('请先输入 Being 链接。');
-    return { ...connection };
+    // Keep connection-scoped state such as the current Being name on settings-only saves.
+    return connection;
   }
 }

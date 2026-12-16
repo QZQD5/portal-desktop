@@ -70,6 +70,45 @@ describe('connection and credential boundary', () => {
     enabled = true;
     expect(await read()).toEqual({ sbs_enabled: true });
   });
+  it('learns the current Being name from successful status responses without changing the wire response', async () => {
+    const raw = '{ "being_name": "  小舟 ", "name": "旧名" }\n';
+    const responses = [
+      new Response(raw, { status: 200, headers: { 'Content-Type': 'application/json; charset=UTF-8' } }),
+      Response.json({ being_name: '其他人' }, { status: 403 }),
+      Response.json({ being_name: '  ', name: '秋水' }),
+      Response.json({ being_name: connection.being, name: 't_ABC' }),
+    ];
+    const proxy = new ChatProxy(() => connection, async () => responses.shift()!);
+    const read = () => proxy.handle(new Request('beings://chat/api/status'));
+    const response = await read();
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-type')).toBe('application/json; charset=UTF-8');
+    expect(await response.text()).toBe(raw);
+    expect(proxy.beingName).toBe('小舟');
+    const denied = await read();
+    expect(denied.status).toBe(403);
+    expect(await denied.json()).toEqual({ being_name: '其他人' });
+    expect(proxy.beingName).toBe('小舟');
+    await read();
+    expect(proxy.beingName).toBe('秋水');
+    await read();
+    expect(proxy.beingName).toBeUndefined();
+    expect(responses).toHaveLength(0);
+  });
+  it('keeps late status responses scoped to the original connection even on the same endpoint', async () => {
+    let current = connection;
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { finish = resolve; });
+    const proxy = new ChatProxy(() => current, async () => current === connection ? pending : Response.json({ name: '新名字' }));
+    const read = () => proxy.handle(new Request('beings://chat/api/status'));
+    const previous = read();
+    current = parseConnection('https://echo.example/alice/?token=new-token');
+    expect(proxy.beingName).toBeUndefined();
+    await read();
+    finish(Response.json({ being_name: '旧名字' }));
+    await previous;
+    expect(proxy.beingName).toBe('新名字');
+  });
   it('cancels upstream requests when switching connections', async () => {
     let signal: AbortSignal | undefined;
     const proxy = new ChatProxy(() => connection, async (_url, options) => {

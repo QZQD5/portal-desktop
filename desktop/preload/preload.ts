@@ -55,8 +55,8 @@ const api: DesktopAPI = {
     start: mode => ipcRenderer.invoke('beings:voice-start', mode),
     ...(nativeVoice && {
       finishDictation: () => ipcRenderer.invoke('beings:voice-finish-dictation'),
-      speakerPreferences: (endpoint: string, update?: VoiceSpeakerUpdate) => ipcRenderer.invoke('beings:voice-speaker-preferences', endpoint, update),
-      speakerPreviewAccess: (endpoint: string) => ipcRenderer.invoke('beings:voice-speaker-preview-access', endpoint),
+      speakerPreferences: (endpoint: string, update?: VoiceSpeakerUpdate, access?: string) => ipcRenderer.invoke('beings:voice-speaker-preferences', endpoint, update, access),
+      speakerPreviewAccess: (endpoint: string, sophonApiKey?: string) => ipcRenderer.invoke('beings:voice-speaker-preview-access', endpoint, sophonApiKey),
       releaseSpeakerPreview: (key: string) => ipcRenderer.invoke('beings:voice-speaker-preview-release', key),
     }),
     stop: () => ipcRenderer.invoke('beings:voice-stop'),

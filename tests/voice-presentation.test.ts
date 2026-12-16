@@ -106,6 +106,22 @@ it('streams Being output immediately, replaces replay snapshots, and never creat
   expect((projected[0] as Message).streaming).toBe(true);
 });
 
+it.each(['stream', 'snapshot'])('keeps the full task %s in one bubble during and after a shortened announcement', source => {
+  const f = fixture();
+  const result = '摘要：青石还有一项待确认。\n\n| 事项 | 进度 |\n| 日期 | 待确认 |';
+  if (source === 'stream') f.receive({ type: 'task.output.delta', taskId: 'job', content: result });
+  else f.receive({ type: 'task.snapshot', tasks: [{ id: 'job', status: 'completed', notificationStatus: 'queued', result }] });
+  const speech = { role: 'assistant', responseId: 'short', origin: 'announcement', taskIds: ['job'] };
+  f.receive({ type: 'transcript.delta', ...speech, content: '青石还有' });
+  expect(f.value().messages).toMatchObject([{ key: 'agent:job', text: result }]);
+  f.receive({ type: 'transcript.final', ...speech, content: '青石还有一项待确认。' });
+  expect(voiceMessages([], f.state())).toMatchObject([{ text: result }]);
+  f.stream.clear();
+  f.stream.tick(1);
+  expect(voiceMessages([f.message('agent:job', result)], f.state())).toMatchObject([{ text: result, streaming: false }]);
+  expect(f.value().messages).toMatchObject([{ text: result, streaming: false }]);
+});
+
 it('releases buffered results as text on interruption and ignores voice visibility when disconnected', () => {
   const f = fixture();
   f.receive({ type: 'response.started', responseId: 'config', origin: 'model' });

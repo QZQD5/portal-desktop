@@ -196,6 +196,16 @@ function serviceFixture() {
     mismatch: () => { heart = { ...heart, heart_being_id: 'other' }; } };
 }
 describe('Home operation and account lifecycle', () => {
+  it('exposes a fallback Being name only for the currently matched connection', async () => {
+    const f = serviceFixture();
+    await f.service.refresh();
+    expect(f.service.matchedBeingName).toBe('Willow');
+    f.setConnection();
+    expect(f.service.matchedBeingName).toBeUndefined();
+    await f.service.refresh();
+    expect(f.service.state.beingName).toBe('Willow');
+    expect(f.service.matchedBeingName).toBeUndefined();
+  });
   it('keeps a verified desktop link through viewer closure and revokes it when the Heart changes', async () => {
     const f = serviceFixture();
     f.viewer.close.mockImplementation(() => { f.service.update({ viewer: 'closed' }); });

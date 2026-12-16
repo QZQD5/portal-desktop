@@ -36,6 +36,7 @@
 
 ## 设计与历史资料
 
+- [Being 语音与文字连续交互推进计划](design/BEING-CONVERSATION-CONTINUITY.md) 覆盖跨输入续聊、统一答复、记忆与任务的分阶段验收。
 - [交互优化与 UI skills](design/UI-SKILLS-AND-INTERACTION.md)：Muse / Grok 交互参考、性能改动与技能选型。
 - [智能 UI 设计](design/INTELLIGENT-UI-DESIGN.md)：设计取舍、演进与验收目标。
 - [目标插件设计](design/GOALS-PLUGIN-DESIGN.md)：通用宿主与独立插件的分工。

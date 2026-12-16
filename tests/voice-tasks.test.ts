@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { pendingCallMemoryKey, VoiceTasks } from '../desktop/shared/voice-tasks';
+import { pendingCallMemoryKey, voiceReplyText, VoiceTasks } from '../desktop/shared/voice-tasks';
 import type { VoiceToolCall } from '../desktop/shared/voice-realtime';
 import type { ChatScene } from '../desktop/shared/types';
 
@@ -55,6 +55,78 @@ const fixture = (request: (path: string, init: RequestInit) => Promise<Response>
   return { options, speak, emit, post };
 };
 afterEach(() => vi.useRealTimers());
+
+it('keeps qualifications in plain answers, while code and private values stay out of speech', () => {
+  expect(voiceReplyText('还剩 **6 GB**，不能同时运行两个项目。')).toBe('还剩 6 GB，不能同时运行两个项目。');
+  expect(voiceReplyText('摘要：可以。\n\n但仅限周四。')).toContain('但仅限周四。');
+  expect(voiceReplyText('可以。\n\n但仅限以下条件。' + '详细条件'.repeat(40))).toContain('但仅限以下条件。');
+  expect(voiceReplyText('2**3**2')).not.toContain('232');
+  expect(voiceReplyText('```ts\nconsole.log(42)\n```')).not.toContain('console');
+  expect(voiceReplyText('具体操作见[说明](https://example.com/guide)')).toBe('具体操作见说明');
+  expect(voiceReplyText('错误信息'.repeat(40), true)).toContain('没能完成');
+  expect(voiceReplyText('验证码是 123456')).not.toContain('123456');
+});
+
+it('speaks forecast table values with their labels and keeps negative temperatures', () => {
+  const forecast = '| 日期 | 天气 | 气温 |\n| --- | --- | --- |\n| 今天 | 雨夹雪 | -2~3℃ |\n| 明天 | 多云 | 1~8℃ |';
+  const speech = voiceReplyText(forecast);
+  expect(speech).toMatch(/今天.*雨夹雪.*气温.*-2至3℃.*明天.*多云.*1至8℃/);
+  expect(speech).not.toMatch(/聊天里|\||---/);
+  expect(voiceReplyText('今天 8~17℃，明天 10~20℃。')).toBe('今天 8至17℃，明天 10至20℃。');
+  expect(voiceReplyText('**气温：**`12～17℃`，下午有雨。https://example.org/data')).toBe('气温：12～17℃，下午有雨。');
+});
+
+it('speaks a long answer without a summary at a sentence boundary without reading URLs', () => {
+  const forecast = '明天小雨，最高温度 17°C。出门记得带伞。';
+  const spoken = voiceReplyText(forecast + '早晚温差较大，建议穿外套。'.repeat(25) + '\n来源：https://example.org');
+  expect(spoken.startsWith(forecast)).toBe(true);
+  expect(spoken.endsWith('。')).toBe(true);
+  expect(spoken.length).toBeLessThanOrEqual(240);
+  expect(spoken).not.toMatch(/https|聊天里/);
+});
+
+it('announces the actual forecast once when the Being returns a list and sources instead of a labelled summary', async () => {
+  const result = '### 杭州今天\n\n- **天气**：小雨转阴\n- **气温**：12～17℃\n- 降雨概率：60%\n\n下午出门记得带伞。[1](https://example.org/rain)\n\n来源：[气象台](https://example.org/weather)';
+  const f = fixture(async (_path, init) => init.method === 'POST'
+    ? sse(content(result), frame('message_stop', {})) : idle());
+  const tasks = new VoiceTasks(f.options);
+  try {
+    tasks.resume();
+    const { task_id } = await tasks.run(tool('spawn_thinking', { objective: '杭州今天天气怎么样？' })) as { task_id: string };
+    await vi.waitFor(() => expect(f.speak).toHaveBeenCalledOnce());
+    const [speech, ids] = f.speak.mock.calls[0];
+    expect(speech).toMatch(/杭州今天.*小雨转阴.*12～17℃.*60%.*带伞/);
+    expect(speech).not.toMatch(/聊天里|来源|气象台|https|#|\*|\[1\]/);
+    expect(ids).toEqual([task_id]);
+    expect(f.options.load()).toMatchObject([{ result }]);
+  } finally { tasks.dispose(); }
+});
+
+it('speaks one complete summary with its limitations and keeps the original for display, status and replay', async () => {
+  const summary = '青石已整理两项。第三项还没定，周四能确认吗？';
+  const result = '**摘要：**' + summary + '\n\n| 任务 | 截止时间 |' + '\n| 待整理事项 | 周四 |'.repeat(12);
+  const f = fixture(async (_path, init) => init.method === 'POST'
+    ? sse(content(result), frame('message_stop', {})) : idle());
+  const onHistoryAccepted = vi.fn();
+  const tasks = new VoiceTasks({ ...f.options, onHistoryAccepted,
+    history: () => [{ role: 'user', content: '代号青石', seq: 13 }] });
+  try {
+    tasks.resume();
+    const { task_id } = await tasks.run(tool('spawn_thinking', { objective: '整理青石' })) as { task_id: string };
+    await vi.waitFor(() => expect(f.speak).toHaveBeenCalledExactlyOnceWith(summary, [task_id]));
+    expect(JSON.parse(String(f.post.mock.calls[1][1].body)).message).toContain('必要限制和待确认的问题');
+    expect(onHistoryAccepted).toHaveBeenCalledExactlyOnceWith([13]);
+    expect(f.emit).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'task.completed', task: expect.objectContaining({ result }),
+    }));
+    expect(await tasks.run(tool('get_agent_task_status', { task_id }))).toMatchObject({ tasks: [{ result }] });
+    tasks.playback({ type: 'playback.cancelled', taskIds: [task_id] });
+    tasks.suspend();
+    tasks.resume();
+    expect(f.speak).toHaveBeenCalledTimes(1);
+    expect(f.options.load()).toMatchObject([{ notificationStatus: 'interrupted', result }]);
+  } finally { tasks.dispose(); }
+});
 
 it('shares compact current-scene progress and looks up confirmed results by task ID', async () => {
   const f = fixture(async () => idle(), [
@@ -472,6 +544,58 @@ it('finds a completed mobile callback from a verified child receipt when no desk
   } finally {
     tasks.dispose();
   }
+});
+
+it('corrects the only typed request captured at speech onset and accepts only a 202 splice receipt', async () => {
+  const f = fixture(async () => idle());
+  const text = { scene_id: 'room', stream_id: 'text', status: 'running', order: 3, objective: '列出清单' };
+  const updateText = vi.fn(async () => new Response(null, { status: 202 }));
+  const tasks = new VoiceTasks({ ...f.options, textWork: () => text, updateText });
+  try {
+    const scope = tasks.cancellableIds();
+    const correct = () => tasks.run(tool('update_agent_task', { objective: '只列三项' }, scope));
+    expect(await correct()).toEqual({ status: 'accepted', task_id: 'text' });
+    expect(updateText).toHaveBeenCalledExactlyOnceWith('text', 3, '只列三项');
+    updateText.mockResolvedValueOnce(new Response('新流不算修正成功', { status: 200 }));
+    expect(await correct()).toMatchObject({ status: 'error' });
+    text.order++;
+    expect(await correct()).toMatchObject({ status: 'error' });
+    expect(await tasks.run(tool('update_agent_task', { task_id: 'text', objective: '改到周四' }, scope)))
+      .toMatchObject({ status: 'error' });
+    text.scene_id = 'other';
+    expect(await tasks.run(tool('update_agent_task', { objective: '改到周四' }, tasks.cancellableIds())))
+      .toMatchObject({ status: 'error' });
+    expect(updateText).toHaveBeenCalledTimes(2);
+    expect(f.post).not.toHaveBeenCalled();
+    expect(f.options.load()).toEqual([]);
+  } finally { tasks.dispose(); }
+});
+
+it('reports, corrects and cancels typed work by the same ID while another voice task is active', async () => {
+  const f = fixture(async () => idle(), [record('scheduled')]);
+  const text = { scene_id: 'room', stream_id: 'text', status: 'running', order: 4, objective: '列出清单' };
+  const updateText = vi.fn(async () => new Response(null, { status: 202 }));
+  const stopText = vi.fn(async () => idle());
+  const tasks = new VoiceTasks({ ...f.options, textWork: () => text, updateText, stopText });
+  try {
+    const scope = tasks.cancellableIds();
+    expect(await tasks.run(tool('get_agent_task_status', { list_all: true })))
+      .toMatchObject({ active_count: 2, textWork: text, tasks: [{ id: 'job' }] });
+    expect(await tasks.run(tool('get_agent_task_status', { task_id: 'text' })))
+      .toMatchObject({ active_count: 1, textWork: text, tasks: [] });
+    expect(await tasks.run(tool('get_agent_task_status', { task_id: 'job' })))
+      .toMatchObject({ active_count: 1, textWork: undefined, tasks: [{ id: 'job' }] });
+    const correct = (args: object) => tasks.run(tool('update_agent_task', { objective: '只列三项', ...args }, scope));
+    expect(await correct({})).toMatchObject({ status: 'error' });
+    expect(await correct({ task_id: 'other' })).toMatchObject({ status: 'error' });
+    expect(await correct({ task_id: 'text', stream_id: 'job' })).toMatchObject({ status: 'error' });
+    expect(await correct({ task_id: 'text' })).toEqual({ status: 'accepted', task_id: 'text' });
+    expect(updateText).toHaveBeenCalledExactlyOnceWith('text', 4, '只列三项');
+    expect(await tasks.run(tool('cancel_agent_task', { task_id: 'text' }, scope))).toMatchObject({ status: 'cancelled' });
+    expect(stopText).toHaveBeenCalledExactlyOnceWith('text', 4);
+    expect(f.options.load()).toMatchObject([{ id: 'job', objective: '做事', status: 'scheduled' }]);
+    expect(f.post).not.toHaveBeenCalled();
+  } finally { tasks.dispose(); }
 });
 
 it('requires actual child stop receipts and never stops another scene or a newly spliced text message', async () => {

@@ -6,10 +6,12 @@ import { handleImageGeneration, imageGenerationRoute } from './image-generations
 import type { Connection } from './connection';
 import { submittedWorkSplits, type SubmittedWorkSplit } from '../../shared/work-split';
 import type { ChatScene, PreparedChatScene } from '../../shared/types';
+import { townDisplayName } from '../../shared/town-identity';
 import { workCommandHint, workPageHint } from '../../shared/work';
 import { stripScenePortalNotice, withScenePortalNotice } from '../../shared/scene-portal-context';
 
-export interface ChatGatewayRequest extends RequestInit { portalRequestId?: string }
+export interface VoiceContext { suffix: string; seqs: number[] }
+export interface ChatGatewayRequest extends RequestInit { portalRequestId?: string; voiceContext?: VoiceContext }
 
 const routes: Record<string, string[]> = {
   '/health': ['GET'], '/api/status': ['GET'], '/api/history': ['GET'],
@@ -42,16 +44,22 @@ export function upstreamRequest(request: Request, connection: Connection) {
 
 export class ChatProxy {
   localHistory?: (path: string, init: RequestInit) => Promise<Response>;
+  voiceContext?: (endpoint: string, sceneId: string) => VoiceContext | undefined;
   onWorkSplit?: (endpoint: string, sceneId: string, split: SubmittedWorkSplit) => Promise<string>;
   onAttachmentUploaded?: (token:string, endpoint:string, id:string, checksum:string) => Promise<void>;
   private requests = new Set<AbortController>();
+  private readonly beingNames = new WeakMap<Connection, string>();
   private lastWorkSource?: { endpoint: string; reference: string; source: { sceneId: string; seq: number } };
   private noticeSequence = 0;
   private portalRevision = 0;
   private acceptedNotice?: { key: string; sequence: number };
-  private prepared = new Map<string, { key: string; sequence: number; includePortalNotice: boolean; plainWork?: boolean }>();
+  private prepared = new Map<string, { key: string; sequence: number; includePortalNotice: boolean; plainWork?: boolean; voice?: VoiceContext }>();
   constructor(private getConnection: () => Connection | null, private fetchUpstream: typeof fetch, private scene?: ChatScene | (() => ChatScene | undefined), private resolveScene?: (id: string) => ChatScene | undefined, private notifyScenePortal = false) {}
   setFetchUpstream(fetcher: typeof fetch) { this.fetchUpstream = fetcher; }
+  get beingName() {
+    const connection = this.getConnection();
+    return connection ? this.beingNames.get(connection) : undefined;
+  }
   abortAll() { for (const controller of this.requests) controller.abort(); this.requests.clear(); this.prepared.clear(); }
   portalStateChanged() { this.portalRevision++; }
   prepareScene(endpoint: string, sceneId: string, requestId: string) {
@@ -68,15 +76,21 @@ export class ChatProxy {
   }
   async prepareChatScene(endpoint: string, sceneId: string, requestId: string, text?: string): Promise<PreparedChatScene | null> {
     const capture = this.prepareScene(endpoint, sceneId, requestId);
-    if (!capture || typeof text !== 'string' || !text.includes('[/客户端斜杠功能上下文]')) return capture;
+    if (!capture || typeof text !== 'string') return capture;
     const prepared = this.prepared.get(requestId)!;
-    const work = await this.prepareWorkMessage(endpoint, sceneId, text);
-    if (this.prepared.get(requestId) !== prepared) return null;
-    if (work.plainWork) {
-      prepared.plainWork = true;
-      prepared.includePortalNotice = false;
+    let message: string | undefined;
+    if (text.includes('[/客户端斜杠功能上下文]')) {
+      const work = await this.prepareWorkMessage(endpoint, sceneId, text);
+      if (this.prepared.get(requestId) !== prepared) return null;
+      if (work.plainWork) {
+        prepared.plainWork = true;
+        prepared.includePortalNotice = false;
+      }
+      message = work.text;
     }
-    return { scene: capture.scene, includePortalNotice: prepared.includePortalNotice, message: work.text };
+    prepared.voice = this.voiceContext?.(endpoint, sceneId);
+    if (prepared.voice) message = (message ?? text) + prepared.voice.suffix;
+    return message === undefined ? capture : { scene: capture.scene, includePortalNotice: prepared.includePortalNotice, message };
   }
   private async prepareWorkMessage(endpoint: string, sceneId: string, text: string) {
     if (this.onWorkSplit) {
@@ -221,6 +235,7 @@ export class ChatProxy {
     // Header timeout only. Long-running chat streams must remain open.
     const timeout = setTimeout(abort, 30_000);
     let notice: { key: string; sequence: number } | undefined;
+    let voiceContext: VoiceContext | undefined;
     try {
       let body: ArrayBuffer | string | undefined = ['POST', 'PATCH'].includes(request.method) ? await request.arrayBuffer() : undefined;
       if (body && ['/api/llm/config', '/api/llm/keys'].includes(local.pathname)) {
@@ -251,9 +266,11 @@ export class ChatProxy {
         if (localId) {
           const prepared = this.prepared.get(localId);
           this.prepared.delete(localId);
+          voiceContext = prepared?.voice;
           const text = typeof message.message === 'string' ? stripScenePortalNotice(message.message) : undefined;
           const expected = text !== undefined && scene && prepared?.includePortalNotice ? withScenePortalNotice(text, scene) : text;
           if (!prepared || prepared.key !== key || text === undefined || message.message !== expected ||
+              (voiceContext && !text.endsWith(voiceContext.suffix)) ||
               message.scene_id !== scene?.scene_id || JSON.stringify(message.scene_meta) !== JSON.stringify(scene?.scene_meta) ||
               Object.hasOwn(message, 'client_request_id')) {
             clearTimeout(timeout); cleanup();
@@ -276,6 +293,7 @@ export class ChatProxy {
         method: request.method, headers: upstream.headers, redirect: 'error', credentials: 'omit', cache: 'no-store',
         // Passed to the in-process gateway, never included in HTTP headers or body.
         ...(localId && { portalRequestId: localId }),
+        ...(voiceContext && { voiceContext }),
         body,
         signal: controller.signal,
       });
@@ -286,6 +304,12 @@ export class ChatProxy {
       const headers = new Headers({ 'Cache-Control': 'no-store', 'Content-Type': response.headers.get('content-type') || 'application/json' });
       if (!response.body || response.status === 204 || response.status === 304) {
         cleanup(); return new Response(null, { status: response.status, headers });
+      }
+      if (response.ok && local.pathname === '/api/status') {
+        const status = await response.clone().json().catch(() => null);
+        const name = townDisplayName(status?.being_name, connection.being) || townDisplayName(status?.name, connection.being);
+        if (name) this.beingNames.set(connection, name);
+        else this.beingNames.delete(connection);
       }
       const reader = response.body.getReader();
       return new Response(new ReadableStream({

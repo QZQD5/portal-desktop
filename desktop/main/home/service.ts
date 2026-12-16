@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Connection } from '../chat/connection';
+import { townDisplayName } from '../../shared/town-identity';
 import { matchesHomeHeart, type HomeAction, type HomeBeingConnectionState, type HomeComputer, type HomeHeart, type HomeOperation, type HomeState } from '../../shared/home';
 import type { HomeClient } from './client';
 import { HomeError, ticketURL } from './protocol';
@@ -34,6 +35,11 @@ export class HomeService {
   constructor(private client: HomeClient, private viewer: Viewer, private connection: () => Connection | null,
     private publish: (state: HomeState) => void, private closeWebTools?: () => void,
     private directLoom = () => false) {}
+  get matchedBeingName() {
+    const connection = this.connection();
+    if (!connection || connection !== this.context || this.state.binding !== 'matched' || this.desktopAccess !== 'linked') return;
+    return townDisplayName(this.state.beingName, connection.being);
+  }
   private get desktopAccess() {
     const automatic = this.automatic?.session === this.client.sessionVersion ? this.automatic : undefined;
     if (this.client.authenticated && automatic?.usable && this.connection()?.homeAccountId === this.client.accountId) return 'linked' as const;

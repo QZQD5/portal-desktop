@@ -3,6 +3,7 @@ import { isVoiceWork, type VoiceEvent, type VoicePresentation, type VoiceWork } 
 interface Speech {
   key: string;
   text: string;
+  hasTaskBody?: boolean;
   at: number;
   responseId?: string;
   shown: number;
@@ -83,6 +84,7 @@ export class VoicePresentationStream {
       const row = this.message('agent:' + event.taskId);
       // Recovery replays cumulative snapshots from the same stream; do not rewind visible text.
       if (!row.text.startsWith(event.content)) row.text = event.content;
+      row.hasTaskBody = true;
     }
     if ((event.type === 'transcript.delta' || event.type === 'transcript.final') && event.role === 'assistant' &&
         event.origin !== 'text' && typeof event.content === 'string') {
@@ -91,7 +93,9 @@ export class VoicePresentationStream {
       const key = task ? 'agent:' + task : id ? 'voice:' + id : '';
       if (key) {
         const row = this.message(key);
-        row.text = event.type === 'transcript.final' || event.replace === true ? event.content : row.text + event.content;
+        // The announcement may be a spoken summary. Its audio still belongs to the full result.
+        if (event.origin !== 'announcement' || !row.hasTaskBody)
+          row.text = event.type === 'transcript.final' || event.replace === true ? event.content : row.text + event.content;
         if (id) {
           // A delayed announcement must not restart typing in an already released bubble.
           if (row.responseId !== id) { row.audio = []; row.audioDone = false; }
@@ -147,7 +151,15 @@ export class VoicePresentationStream {
         continue;
       }
       // Text tasks already have a bubble owned by the chat stream.
-      if ((task.notificationStatus === 'queued' || task.notificationStatus === 'pending') && !task.chatStreamId) this.message(key);
+      if ((task.notificationStatus === 'queued' || task.notificationStatus === 'pending') && !task.chatStreamId) {
+        const row = this.message(key);
+        // Restored results and child callbacks can arrive without streaming deltas.
+        const body = task.status === 'failed' ? task.error : task.result;
+        if (typeof body === 'string' && body) {
+          row.text = body;
+          row.hasTaskBody = true;
+        }
+      }
       if (task.notificationStatus === 'delivered' || task.notificationStatus === 'interrupted' || task.status === 'cancelled') {
         const row = this.messages.get(key);
         if (row) this.complete(row);

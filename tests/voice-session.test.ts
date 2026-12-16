@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { VoiceSession } from '../desktop/renderer/voice/session';
+import { createSophonAudio } from '../desktop/renderer/voice/sophon-audio';
 import type { VoiceEvent } from '../desktop/shared/voice';
 
 vi.mock('../desktop/renderer/voice/microphone-capture.js', () => ({
@@ -32,6 +33,27 @@ async function fixture(sampleRate = 24000) {
   const chunk = (id = 'result', data = audio) => receive({ type: 'audio.delta', responseId: id, sampleRate: 24000, audio: data });
   return { session, api, event, context, sources, receive, chunk };
 }
+
+it.each([-50, 15, 100])('plays Sophon at speed %+i with the same pitch and gain across PCM boundaries', async speed => {
+  const f = await fixture(48000);
+  const pcm = Int16Array.from({ length: 24000 }, (_, i) => Math.round(8192 * Math.sin(i * Math.PI / 60)));
+  const expected = createSophonAudio(speed, 50)(Float32Array.from(pcm, value => value / 32768), true);
+  expect(expected.length).toBe(Math.round(24000 / (1 + speed / 100)));
+  // A 200 Hz tone stays near 200 Hz even when speaking twice as fast.
+  const crossings = expected.filter((value, i) => value > 0 && expected[i - 1] <= 0).length;
+  expect(Math.abs(crossings * 24000 / expected.length - 200)).toBeLessThan(8);
+  expect(Math.max(...expected)).toBeCloseTo(0.375, 3);
+  for (let i = 0; i < pcm.length; i += 480) {
+    const audio = Buffer.from(pcm.buffer, i * 2, 960).toString('base64');
+    f.receive({ type: 'audio.delta', responseId: 'r', audio, speed, loudness: 50 });
+  }
+  expect(f.sources.length).toBeGreaterThan(0);
+  f.receive({ type: 'audio.done', responseId: 'r' });
+  const samples = f.sources.flatMap(source => [...source.buffer.samples]);
+  expect(samples.length).toBe(2 * expected.length);
+  expect(expected.every((value, i) => value === samples[2 * i])).toBe(true);
+  await f.session.stop();
+});
 
 it('plays a fast burst of two minutes of speech completely and acknowledges it once', async () => {
   const f = await fixture();
