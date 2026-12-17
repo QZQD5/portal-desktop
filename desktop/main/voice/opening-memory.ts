@@ -1,14 +1,55 @@
 import { randomUUID } from 'node:crypto';
 import { ChatEventDecoder } from '../../shared/chat-sse';
+import { getLocale } from '../../shared/i18n';
 import { sensitiveVoiceText } from '../../shared/voice-utilities';
 import type { VoiceProfile } from '../../shared/voice';
 
 export interface OpeningMemory extends VoiceProfile {
   preferences: string[];
   agreements: string[];
+  greetings?: { language: string; lines: string[] };
 }
 
-function readExport(text: string, id: string): OpeningMemory | undefined {
+export function greetingKey(text: string) {
+  return text.toLowerCase().replace(/[^\p{L}\p{M}]/gu, '');
+}
+
+// These lines go directly to speech synthesis. Drop a bad line without losing the profile.
+function greetingLines(value: unknown, language: string, userAddress: string) {
+  const lines: string[] = [];
+  if (!Array.isArray(value)) return lines;
+  const name = userAddress.trim().toLowerCase();
+  const letter = language === 'zh' ? /\p{Script=Han}/u : language === 'en' ? /[a-z]/i : /\p{L}/u;
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== 'string' || /[^\p{L}\p{M} .,!?'’…~。，？！～、—-]/u.test(item)) continue;
+    const line = item.trim();
+    if (
+      !letter.test(line) ||
+      line.startsWith('-') ||
+      [...line].length > (language === 'zh' ? 28 : 60) ||
+      sensitiveVoiceText.test(line) ||
+      /\p{L}\.\p{L}/u.test(line)
+    )
+      continue;
+    if (
+      name.length > 1 &&
+      line
+        .toLowerCase()
+        .split(/[^\p{L}\p{M}]+/u)
+        .includes(name)
+    )
+      continue;
+    const key = greetingKey(line);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    lines.push(line);
+    if (lines.length === 6) break;
+  }
+  return lines;
+}
+
+function readExport(text: string, id: string, language: string): OpeningMemory | undefined {
   const json = text.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1');
   let value;
   try {
@@ -29,8 +70,18 @@ function readExport(text: string, id: string): OpeningMemory | undefined {
     short(speaking_style) &&
     list(preferences) &&
     list(agreements)
-  )
-    return { role, user_address, relationship, speaking_style, preferences, agreements };
+  ) {
+    const lines = greetingLines(value.greetings, language, user_address);
+    return {
+      role,
+      user_address,
+      relationship,
+      speaking_style,
+      preferences,
+      agreements,
+      ...(lines.length && { greetings: { language, lines } }),
+    };
+  }
 }
 
 /** 'busy' and 'unavailable' both precede submission to Heart. */
@@ -56,6 +107,7 @@ export async function exportOpeningMemory(
   signal.throwIfAborted();
   const id = randomUUID();
   const scene = 'voice-opening-' + id;
+  const language = getLocale();
   // i18n-ignore: Model instructions for the voice opening profile export.
   const message =
     '为同一用户下一次语音通话准备开场背景。只读取，勿写入记忆或执行任务。' +
@@ -71,10 +123,19 @@ export async function exportOpeningMemory(
       speaking_style: '',
       preferences: [],
       agreements: [],
+      greetings: [],
     }) +
     '。role 是你的简短身份，user_address 是用户明确希望你使用的称呼，relationship 是双方确认的关系，' +
     'speaking_style 是说话风格，preferences 和 agreements 分别是仍有效的用户偏好和双方约定。未知项按上述格式留空，' +
-    '每个字符串最多 160 字，每个列表最多 6 项。原样保留 export_id。';
+    '资料中每个字符串最多 160 字，每个列表最多 6 项。原样保留 export_id。' +
+    '另在 greetings 里，按你自己的说话风格和已经确认的双方关系，自由写 4 条不同的接电话开场白。' +
+    (language === 'zh'
+      ? '用中文，每条最多 28 字。'
+      : language === 'en'
+        ? '用英文，每条最多 60 个字符。'
+        : '使用语言代码 ' + language + ' 对应的语言，每条最多 60 个字符。') +
+    '让语气和句式有变化，像自然接起电话，不必每句都提问。每条是可直接朗读的单行口语，勿加编号、标记、旁白或链接。' +
+    '不要写称呼，称呼由客户端处理。不提时间、具体个人信息、历史话题或任务，不臆想用户的处境、来意和双方的经历。';
   const response = await request('/api/chat/stream', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -117,7 +178,7 @@ export async function exportOpeningMemory(
           if (text.length > 8192) return;
         }
         if (frame.event === 'message_stop') {
-          const memory = readExport(text, id);
+          const memory = readExport(text, id, language);
           if (memory) return memory;
           text = '';
         }

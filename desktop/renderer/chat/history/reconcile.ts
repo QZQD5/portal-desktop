@@ -117,6 +117,8 @@ export function historyIdentity(message: HistoryMessage, scene = messageScene(me
         : undefined,
     historySeq: Number(message.seq) || undefined,
     voiceKey: message.voiceKey,
+    voiceSessionId: message.sessionId,
+    ...(message.voiceCall && { voiceCall: message.voiceCall }),
     voicePending: message.voicePending,
     connectorRecords: message.connectorRecords,
     timestamp: formatHistoryTime(message.at),
@@ -459,6 +461,7 @@ export function createHistoryReconciler(
       message.proactive = history.proactive;
     if (history.historySeq) message.historySeq = history.historySeq;
     if (history.voiceKey) message.voiceKey = history.voiceKey;
+    if (history.voiceSessionId) message.voiceSessionId = history.voiceSessionId;
     if (history.voicePending !== undefined) message.voicePending = history.voicePending;
     if (history.connectorRecords) {
       const records = new Map<string, ChatConnectorRecord>();

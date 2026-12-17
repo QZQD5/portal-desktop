@@ -30,7 +30,8 @@
     background 0.18s,
     transform 0.18s;
 }
-.dictation-trigger {
+.dictation-trigger,
+.composer-voice:is([data-state='stopped'], [data-state='error']) .voice-trigger {
   color: var(--text-dim, #686e76);
 }
 .voice-trigger:hover,

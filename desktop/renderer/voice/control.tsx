@@ -1,4 +1,5 @@
 import { useLocale } from '../shared/hooks/use-locale';
+import { Phone } from 'lucide-react';
 import { t as commonText } from '../shared/locales/common';
 import { t } from '../locales/voice';
 import type { VoiceAction, VoiceState } from '../../shared/voice';
@@ -46,6 +47,7 @@ export function VoiceControl({
   command(action: VoiceAction): void;
 }) {
   useLocale();
+  if (state.call) return null;
   const ready = state.state === 'ready';
   const connecting = state.state === 'connecting';
   const level =
@@ -164,30 +166,33 @@ export function VoiceControl({
         aria-pressed={ready && !state.muted}
         onClick={() => command(connecting ? 'stop' : ready ? 'mute' : 'start')}
       >
-        {/* Original WebUI audio-lines icon (Lucide ISC; see LICENSE.txt). */}
-        <svg
-          className="voice-wave"
-          width="20"
-          height="20"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.7"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
-        >
-          <circle cx="12" cy="12" r="11" fill="currentColor" stroke="none" />
-          <g transform="translate(4 4) scale(.667)" stroke="#4b5563" strokeWidth="2">
-            <path d="M2 10v3" />
-            <path d="M6 6v11" />
-            <path d="M10 3v18" stroke="#3979c3" />
-            <path d="M14 8v7" />
-            <path d="M18 5v13" />
-            <path d="M22 10v3" />
-          </g>
-          {state.muted && <path d="M5 5 19 19" stroke="#4b5563" />}
-        </svg>
+        {!connecting && !ready ? (
+          <Phone size={18} strokeWidth={1.8} aria-hidden="true" />
+        ) : (
+          <svg
+            className="voice-wave"
+            width="20"
+            height="20"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.7"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <circle cx="12" cy="12" r="11" fill="currentColor" stroke="none" />
+            <g transform="translate(4 4) scale(.667)" stroke="#4b5563" strokeWidth="2">
+              <path d="M2 10v3" />
+              <path d="M6 6v11" />
+              <path d="M10 3v18" stroke="#3979c3" />
+              <path d="M14 8v7" />
+              <path d="M18 5v13" />
+              <path d="M22 10v3" />
+            </g>
+            {state.muted && <path d="M5 5 19 19" stroke="#4b5563" />}
+          </svg>
+        )}
       </button>
     </div>
   );
@@ -201,6 +206,7 @@ export function VoiceActivity({
   command(action: VoiceAction): void;
 }) {
   useLocale();
+  if (state.call) return null;
   const active = state.state === 'ready' || state.state === 'connecting';
   if (state.dictation || (!active && !state.error)) return null;
   const capture = state.microphone ?? 'ready';

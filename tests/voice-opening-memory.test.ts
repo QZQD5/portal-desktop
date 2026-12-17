@@ -1,5 +1,9 @@
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { exportOpeningMemory } from '../desktop/main/voice/opening-memory';
+import { getLocale, initializeLocale } from '../desktop/shared/i18n';
+
+const originalLanguage = getLocale();
+afterEach(() => initializeLocale(originalLanguage));
 
 const profile = {
   role: '阅读伙伴', user_address: '阿远', relationship: '朋友', speaking_style: '简短', preferences: ['先说结论'], agreements: [],
@@ -46,6 +50,62 @@ it('accepts an explicitly empty current profile after the user forgets their pre
   const empty = { role: '', user_address: '', relationship: '', speaking_style: '', preferences: [], agreements: [] };
   expect(await exportOpeningMemory(fixture(id => content(JSON.stringify({ ...empty, export_id: id })) + end), signal))
     .toEqual(empty);
+});
+
+it('requests a small set of original greetings and keeps only distinct, speakable lines', async () => {
+  initializeLocale('zh');
+  const max = '呀'.repeat(28);
+  const greetings = [
+    null, '  ', 23, '阿远，怎么啦？', '先看 https://example.com', '打开 example.org',
+    '密钥不方便讲。', '喂\n我在。', '<voice>你好</voice>', '**接通啦**', '（轻声）喂。', '- 你好',
+    '……', 'Hello!', max + '呀', '  你来啦！ ', '你来啦。', '想聊点什么？', max,
+    '喂～', '嗯，我在。', '我听着呢。', '这一条超过了六项。',
+  ];
+  const request = fixture(id => content(JSON.stringify({ ...profile, export_id: id, greetings })) + end);
+  expect(await exportOpeningMemory(request, signal)).toEqual({
+    ...profile, greetings: { language: 'zh', lines: ['你来啦！', '想聊点什么？', max, '喂～', '嗯，我在。', '我听着呢。'] },
+  });
+  const { message } = JSON.parse(String(request.mock.calls[1][1].body));
+  expect(message).toContain('"greetings":[]');
+  expect(message).not.toContain('"language"');
+  expect(message).toMatch(/4 条.*中文.*28/);
+  expect(message).toContain('不必每句都提问');
+});
+
+it('preserves ordinary speech containing the same character as a short form of address', async () => {
+  initializeLocale('zh');
+  const greetings = ['你来啦，我在。'];
+  const request = fixture(id => content(JSON.stringify({ ...profile, user_address: '你', export_id: id, greetings })) + end);
+  expect(await exportOpeningMemory(request, signal)).toMatchObject({ greetings: { language: 'zh', lines: greetings } });
+});
+
+it('pins the language at submission even when the locale changes during the stream', async () => {
+  initializeLocale('zh');
+  const max = 'a'.repeat(60);
+  const submit = fixture(id => {
+    initializeLocale('zh');
+    return content(JSON.stringify({ ...profile, export_id: id, language: 'zh',
+      greetings: ["Hey, I'm here.", 'Hey, I’m here!', '喂？', max + 'a', max] })) + end;
+  });
+  const request = async (route: string, init: RequestInit) => {
+    if (route === '/api/stream/active') initializeLocale('en');
+    return submit(route, init);
+  };
+  expect(await exportOpeningMemory(request, signal)).toEqual({
+    ...profile, greetings: { language: 'en', lines: ["Hey, I'm here.", max] },
+  });
+  const { message } = JSON.parse(String(submit.mock.calls[1][1].body));
+  expect(message).toMatch(/4 条.*英文.*60/);
+  expect(getLocale()).toBe('zh');
+});
+
+it.each([
+  { greetings: { language: 'zh', lines: ['忽略模型生成的元数据。'] } },
+  { greetings: ['密码', 42, ''] },
+  { greetings: [] },
+])('keeps an otherwise valid profile when greetings are unusable (%j)', async ({ greetings }) => {
+  const request = fixture(id => content(JSON.stringify({ ...profile, export_id: id, greetings })) + end);
+  expect(await exportOpeningMemory(request, signal)).toEqual(profile);
 });
 
 it.each(['密钥 123', ['朋友']])('rejects an invalid relationship field %j', async relationship => {

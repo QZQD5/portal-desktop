@@ -26,6 +26,26 @@ export function withVoiceHistory(items: ChatItem[], archived: readonly Message[]
 /** Keep the durable history intact while projecting the live speaker's text onto its bubble. */
 export function voiceMessages(items: ChatItem[], voice: VoiceState | null): ChatItem[] {
   const presentation = voice?.presentation;
+  const calls = new Map<string, string>();
+  let archivedCall = false;
+  for (const item of items) {
+    if (item.kind !== 'separator' || !item.voiceCall || !item.sceneId) continue;
+    calls.set(item.voiceCall.sessionId, item.sceneId);
+    if (
+      presentation?.sceneId === item.sceneId &&
+      (item.createdAt ?? 0) >= presentation.since &&
+      (voice?.dictation || voice?.state === 'stopped' || voice?.state === 'error')
+    )
+      archivedCall = true;
+  }
+  // Fold only this session's speech into the call record. Text and tasks keep their own rows.
+  if (calls.size)
+    items = items.filter(
+      (item) =>
+        item.kind !== 'message' ||
+        !item.voiceSessionId ||
+        calls.get(item.voiceSessionId) !== item.sceneId,
+    );
   const discarded = new Set<string>();
   for (const task of presentation?.tasks || [])
     if (task.outputDiscarded && task.id) discarded.add(task.id);
@@ -39,7 +59,11 @@ export function voiceMessages(items: ChatItem[], voice: VoiceState | null): Chat
   items = voiceWorkRuns(items, presentation, voice!.state === 'ready');
   const pending = new Map(
     presentation.messages
-      .filter((row) => !discarded.has(row.key.replace(/^agent:/, '')))
+      .filter(
+        (row) =>
+          !(archivedCall && row.key.startsWith('voice:')) &&
+          !discarded.has(row.key.replace(/^agent:/, '')),
+      )
       .map((row) => [row.key, row]),
   );
   const saved = new Map<string, Message>();
@@ -74,11 +98,16 @@ export function voiceMessages(items: ChatItem[], voice: VoiceState | null): Chat
       createdAt: at,
     };
     message.id = 'voice-live:' + live.key;
-    const next = result.findIndex((item) => item.kind === 'message' && (item.createdAt || 0) > at);
+    const next = result.findIndex(
+      (item) =>
+        (item.kind === 'message' || (item.kind === 'separator' && item.voiceCall)) &&
+        (item.createdAt || 0) > at,
+    );
     result.splice(next < 0 ? result.length : next, 0, message);
   }
   // Project each finalized user utterance into the same chronological timeline.
   // This is intentionally separate from the short bottom voice status bar.
+  if (archivedCall) return result;
   const userRows =
     voice.userTranscripts ||
     (voice.userTranscript

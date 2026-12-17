@@ -7,6 +7,7 @@ import {
   voiceSessionRequest,
   type VoiceCallTranscriptRow,
   type VoiceEvent,
+  type VoiceGreeting,
   type VoiceHistoryMessage as HistoryMessage,
   type VoiceSpeakerPreferences,
 } from './voice';
@@ -45,6 +46,7 @@ export interface RealtimeVoiceOptions {
   tools?: readonly VoiceTool[];
   runTool?(call: VoiceToolCall): Promise<unknown>;
   dictation?: boolean;
+  greeting?(): VoiceGreeting;
   outputPreferences?: VoiceSpeakerPreferences;
   synthesize?(text: string, signal: AbortSignal, audio: (pcm: string) => void): Promise<void>;
   history?(): readonly HistoryMessage[] | Promise<readonly HistoryMessage[]>;
@@ -156,6 +158,8 @@ export class RealtimeVoice {
   private reportedCalls = new Set<string>();
   private calls = new Map<string, Promise<unknown>>();
   private announcements: Announcement[] = [];
+  private pendingGreeting?: RealtimeVoiceOptions['greeting'];
+  private greetingPlayback?: VoiceCallTranscriptRow;
   private requested?: Announcement;
   private speech?: AbortController;
   private recent?: HistoryMessage[];
@@ -191,8 +195,10 @@ export class RealtimeVoice {
       this.running = true;
       this.startDeadline = Date.now() + handshakeTimeout;
       if (this.options.dictation) this.dictation = { segments: new Map() };
-      else if (this.options.onCallMemory)
-        this.callTranscript = { id: crypto.randomUUID(), rows: [] };
+      else {
+        this.pendingGreeting = this.options.greeting;
+        if (this.options.onCallMemory) this.callTranscript = { id: crypto.randomUUID(), rows: [] };
+      }
       this.options.emit({ type: 'desktop.voice', state: 'connecting' });
       this.open();
     }
@@ -496,7 +502,8 @@ export class RealtimeVoice {
           ? !sensitiveVoiceText.test(row.content)
           : row.playbackStarted && row.playbackStatus === 'cancelled',
       );
-      if (rows.length) this.options.onCallMemory?.(transcript.id, rows);
+      if (rows.some((row) => row.source !== 'client'))
+        this.options.onCallMemory?.(transcript.id, rows);
     }
   }
 
@@ -520,6 +527,7 @@ export class RealtimeVoice {
   ) {
     if (!row) return;
     row.playbackStatus = status;
+    if (row === this.greetingPlayback && status !== 'started') this.greetingPlayback = undefined;
     if (playedMs !== undefined) row.playedMs = playedMs;
     if (status === 'started' || status === 'ended' || playedMs) row.playbackStarted = true;
     if (reason) row.playbackReason = reason;
@@ -568,6 +576,7 @@ export class RealtimeVoice {
       case 'input.unmute':
         this.muted = event.type === 'input.mute';
         if (this.muted) {
+          this.pendingGreeting = undefined;
           this.pendingAudio = [];
           this.pendingBytes = 0;
           this.awaitingTranscript = false;
@@ -641,15 +650,25 @@ export class RealtimeVoice {
           if (!activity) this.dictation.pendingAudio = 'unknown';
           else if (activity.started) this.dictation.pendingAudio = 'speech';
         } else if (activity) {
+          // Four quiet Silero frames (~128 ms) confirm a working mic and give the caller first turn.
+          if (activity.speaking || activity.started) this.pendingGreeting = undefined;
+          if (this.pendingGreeting && activity.quietFrames >= 4 && this.idle) {
+            const { text, speechSource } = this.pendingGreeting();
+            this.greetingPlayback = this.speak(text, [], 'announcement', { speechSource });
+          }
           if (activity.speaking) this.lastSpeechAt = Date.now();
           if (!activity.speaking) this.barged = false;
           const playing = !!this.requested || !!this.active || this.playing.size > 0;
-          if ((activity.started && !playing) || (activity.barge && playing && !this.barged)) {
+          const interrupt =
+            playing &&
+            !this.barged &&
+            (activity.barge || (activity.started && !!this.greetingPlayback));
+          if ((activity.started && !playing) || interrupt) {
             if (this.turn.final) this.turn = newTurn();
             this.turn.targets ??= this.options.captureTargets?.();
             if (!this.sophon) this.watchTranscription();
           }
-          if (activity.barge && playing && !this.barged) {
+          if (interrupt) {
             this.barged = true;
             this.interrupt(true, 'speech_interruption');
           }
@@ -701,6 +720,7 @@ export class RealtimeVoice {
   }
 
   private clearPlayback(reason: string) {
+    if (this.joined || reason !== 'disconnected') this.pendingGreeting = undefined;
     this.speech?.abort();
     this.speech = undefined;
     const requested = this.requested;
@@ -753,14 +773,18 @@ export class RealtimeVoice {
     }: { textSeq?: number; speechSource?: VoiceCallTranscriptRow['speechSource'] } = {},
   ) {
     if (!this.running || this.dictation || !text.trim()) return;
+    this.pendingGreeting = undefined;
+    const client =
+      speechSource === 'client' ||
+      speechSource === 'client-greeting' ||
+      speechSource === 'being-greeting';
     const row: VoiceCallTranscriptRow = {
       role: 'assistant',
       content: text.trim(),
       spokenText: text.trim(),
       playbackStatus: 'not_started',
       playbackStarted: false,
-      source:
-        speechSource === 'client' ? 'client' : origin === 'text' ? 'text-being' : 'agent-result',
+      source: client ? 'client' : origin === 'text' ? 'text-being' : 'agent-result',
       speechSource,
       replyId: textSeq
         ? 'text:' + textSeq
@@ -770,6 +794,7 @@ export class RealtimeVoice {
     };
     this.announcements.push({ text: row.content, taskIds, origin, row });
     this.playNext();
+    return row;
   }
 
   // A typed correction or withdrawal can precede hangup even when its answer is still pending.
@@ -897,8 +922,9 @@ export class RealtimeVoice {
           },
           (error) => {
             if (controller.signal.aborted) return;
+            const greeting = this.greetingPlayback;
             this.interrupt(false, 'synthesis_failed');
-            this.options.emit({ type: 'error', message: error.message });
+            if (!greeting) this.options.emit({ type: 'error', message: error.message });
             this.playNext();
           },
         );
@@ -908,6 +934,12 @@ export class RealtimeVoice {
   private watchResponse(timeout: number) {
     clearTimeout(this.responseTimer);
     this.responseTimer = setTimeout(() => {
+      if (this.greetingPlayback) {
+        // An optional greeting must not force an otherwise usable call to reconnect.
+        this.interrupt(true, 'synthesis_failed');
+        this.playNext();
+        return;
+      }
       // The model may choose silence. Only a requested TTS or a reply already underway can stall.
       if (this.responsePending) {
         this.responsePending = false;
@@ -1166,6 +1198,7 @@ export class RealtimeVoice {
   }
 
   private transcription(kind: string, event: VoiceEvent) {
+    this.pendingGreeting = undefined;
     const itemId = stringValue(event.item_id);
     let turn = itemId ? this.turns.get(itemId) : this.turn;
     if (!turn || (!itemId && turn.final && kind.endsWith('started'))) {

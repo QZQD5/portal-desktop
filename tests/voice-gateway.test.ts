@@ -311,26 +311,39 @@ it('keeps the opening profile on the same Sophon call, syncs the typed exchange 
   const scope = createHash('sha256').update(connection.token).digest('hex') + ':';
   const memory = { role: '阅读搭档', user_address: '阿远', relationship: '同事', speaking_style: '简洁',
     preferences: ['开场偏好'], agreements: ['旧约定'] };
+  const greetings = { language: 'zh', lines: ['嗯哼，我在。', '嗨，慢慢说呀。'] };
   store.set('voice-speaker', { ...DEFAULT_VOICE_PREFERENCES, provider: 'sophon' });
   store.set(scope + 'sophon-api-key', storage.encryptString(sophonKey).toString('base64'));
-  store.set(scope + 'voice-opening-memory', storage.encryptString(JSON.stringify({ at: Date.now(), memory })).toString('base64'));
+  store.set(scope + 'voice-opening-memory', storage.encryptString(JSON.stringify({
+    at: Date.now(), memory: { ...memory, greetings },
+  })).toString('base64'));
   store.db.close();
   const gateway = new VoiceGateway({ ...opts, secretStorage: storage,
     binding: () => ({ connection, scene, beingName: '清河' }), emit: event => events.push(event) });
   try {
     await gateway.start();
     expect(updates).toMatchObject([{ being_name: '清河', being_memory: memory }]);
+    expect(JSON.stringify(updates)).not.toContain('greetings');
     const opening = gateway.voiceContext(connection.endpoint, scene.scene_id)!.suffix;
     expect(opening).toContain('当前正在语音通话');
     expect(opening).toContain('"user_address":"阿远"');
     expect(opening).toContain('"relationship":"同事"');
-    expect(opening).not.toMatch(/开场偏好|旧约定/);
+    expect(opening).not.toMatch(/开场偏好|旧约定|嗯哼|慢慢说/);
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0);
+    gateway.send({ type: 'input_audio_buffer.append', audio: 'AAA=',
+      localActivity: { started: false, speaking: false, barge: false, quietFrames: 4 } });
+    random.mockRestore();
+    await vi.waitFor(() => expect(events.some(event => event.type === 'response.done')).toBe(true));
+    const hello = events.find(event => event.type === 'response.done')!;
+    expect(speech).toEqual([greetings.lines[0]]);
+    expect(posts).toEqual([]);
+    gateway.send({ type: 'playback.ended', responseId: hello.responseId, playedMs: 920 });
     const response = await gateway.fetchChat(connection.endpoint + '/api/chat/stream', {
       method: 'POST', body: JSON.stringify({ message: question, ...scene }),
     });
     expect(await response.text()).toContain(JSON.stringify(answer));
-    await vi.waitFor(() => expect(events.some(event => event.type === 'response.done')).toBe(true));
-    const reply = events.find(event => event.type === 'response.done')!;
+    await vi.waitFor(() => expect(events.some(event => event.type === 'response.done' && event.origin === 'text')).toBe(true));
+    const reply = events.find(event => event.type === 'response.done' && event.origin === 'text')!;
     gateway.send({ type: 'playback.started', responseId: reply.responseId });
     const playing = gateway.voiceContext(connection.endpoint, scene.scene_id)!;
     expect(playing.suffix).toContain('"playbackStatus":"started"');
@@ -346,11 +359,14 @@ it('keeps the opening profile on the same Sophon call, syncs the typed exchange 
     expect(updates[1]).toMatchObject({ being_name: '清河', being_memory: memory, recent_messages: [
       { role: 'user', content: question }, { role: 'assistant', content: answer.slice(0, 400) },
     ] });
-    expect(paths).toEqual(['/sophon/v1/realtime', '/sophon/v1/audio/speech/stream']);
+    expect(paths).toEqual(['/sophon/v1/realtime', '/sophon/v1/audio/speech/stream', '/sophon/v1/audio/speech/stream']);
     expect(posts).toEqual([question]);
-    expect(speech).toEqual([summary]);
+    expect(speech).toEqual([greetings.lines[0], summary]);
+    expect(JSON.stringify(updates)).not.toContain(greetings.lines[1]);
     expect(events.filter(event => event.type === 'voice.ready')).toHaveLength(1);
-    expect(events.filter(event => event.type === 'transcript.final')).toMatchObject([{ origin: 'text', content: summary }]);
+    expect(events.filter(event => event.type === 'transcript.final')).toMatchObject([
+      { origin: 'announcement', content: greetings.lines[0] }, { origin: 'text', content: summary },
+    ]);
     expect(await (await gateway.request('/api/history')).json()).toMatchObject({ messages: [
       { role: 'user', content: question }, { role: 'assistant', content: answer },
     ] });
@@ -426,6 +442,8 @@ it('preserves the preview provider’s failed HTTP handshake, including the raw 
 
 it('opens with the paired Being’s saved memory across scenes and restarts, without exporting a chat bubble', async () => {
   const exports: string[] = [];
+  const greetings = ['嗯哼，来啦？', '诶，想说点啥呀？'];
+  const speech: string[] = [], ended: string[] = [];
   const server = createServer(async (request, response) => {
     if (request.method !== 'POST') { response.writeHead(204).end(); return; }
     let body = '';
@@ -434,7 +452,7 @@ it('opens with the paired Being’s saved memory across scenes and restarts, wit
     const id = scene_id.slice('voice-opening-'.length);
     if (!scene_id.startsWith('voice-opening-') || !message.includes(id)) { response.writeHead(400).end(); return; }
     exports.push(scene_id);
-    const profile = { export_id: id, role: '阅读搭档', user_address: '阿远', speaking_style: '', preferences: [], agreements: [] };
+    const profile = { export_id: id, role: '阅读搭档', user_address: '阿远', speaking_style: '', preferences: [], agreements: [], greetings };
     response.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(
       'event: content_block_delta\ndata: ' + JSON.stringify({ delta: { text: JSON.stringify(profile) } }) +
       '\n\nevent: message_stop\ndata: {}\n\n');
@@ -443,6 +461,11 @@ it('opens with the paired Being’s saved memory across scenes and restarts, wit
   const openings: { scene: { scene_id: string }; being_memory?: { user_address: string } }[] = [];
   provider.on('connection', peer => peer.on('message', raw => {
     const event = JSON.parse(raw.toString());
+    if (event.type === 'speech_text_buffer.commit') {
+      const response_id = 'hello-' + speech.push(event.text);
+      peer.send(JSON.stringify({ type: 'response.output_audio.delta', response_id, audio: 'AAAAAA==' }));
+      peer.send(JSON.stringify({ type: 'response.output_audio.done', response_id }));
+    }
     if (event.type !== 'session.create') return;
     const context = event.session.instructions.match(/<runtime_context>(\{[^\n]*\})<\/runtime_context>/);
     openings.push(JSON.parse(context[1]));
@@ -455,27 +478,41 @@ it('opens with the paired Being’s saved memory across scenes and restarts, wit
   let paired = parseConnection(endpoint + 'first-fixture'), selected = scene;
   let beingName: string | undefined = '清河';
   opts.binding = () => ({ connection: paired, scene: selected, beingName });
+  opts.emit = event => { if (event.type === 'response.done') ended.push(String(event.responseId)); };
   const encrypt = vi.fn((value: string) => Buffer.from(value).reverse());
   const decrypt = vi.fn((value: Buffer) => Buffer.from(value).reverse().toString());
   opts.secretStorage = { isEncryptionAvailable: () => true, encryptString: encrypt, decryptString: decrypt };
   let gateway = new VoiceGateway(opts);
+  const listen = async () => {
+    const before = speech.length;
+    gateway.send({ type: 'input_audio_buffer.append', audio: 'AAA=',
+      localActivity: { started: false, speaking: false, barge: false, quietFrames: 4 } });
+    await vi.waitFor(() => expect(ended).toHaveLength(before + 1));
+    gateway.send({ type: 'playback.ended', responseId: ended[before], playedMs: 670 });
+    return speech[before];
+  };
   try {
     await gateway.ensure();
     await vi.waitFor(() => expect(encrypt).toHaveBeenCalledOnce(), { timeout: 9_000 });
     await gateway.start();
     expect(openings[0]).toMatchObject({ scene, being_name: '清河', being_memory: { user_address: '阿远' } });
+    const candidates = [...greetings, '喂，阿远，怎么啦？'];
+    const first = await listen();
+    expect(candidates).toContain(first);
     expect(await (await gateway.request('/api/history')).json()).toMatchObject({ messages: [] });
 
     gateway.disconnect();
     selected = { ...scene, scene_id: 'another-scene' };
     await gateway.start();
     expect(openings[1]).toMatchObject({ scene: selected, being_memory: { user_address: '阿远' } });
+    expect(candidates.filter(line => line !== first)).toContain(await listen());
     await gateway.shutdown();
 
     gateway = new VoiceGateway(opts);
     await gateway.start();
     expect(decrypt).toHaveBeenCalledOnce();
     expect(openings[2].being_memory?.user_address).toBe('阿远');
+    expect(candidates).toContain(await listen());
     gateway.disconnect();
     paired = parseConnection(endpoint + 'second-fixture');
     beingName = undefined;
@@ -483,6 +520,8 @@ it('opens with the paired Being’s saved memory across scenes and restarts, wit
     await gateway.start();
     expect(openings[3]).toMatchObject({ being_name: 'Being' });
     expect(openings[3].being_memory).toBeUndefined();
+    expect([...candidates, '喂，又接上啦。', '嗯，还在呢。']).not.toContain(await listen());
+    expect(JSON.stringify(openings)).not.toMatch(/greetings|嗯哼|想说点啥/);
     expect(exports).toHaveLength(1);
   } finally {
     await gateway.shutdown();
@@ -644,7 +683,8 @@ it('isolates chat history and Doubao context across Home accounts sharing a Bein
     await gateway.syncBinding();
     await gateway.start();
     await vi.waitFor(() => expect(contexts).toHaveLength(3));
-    expect(await history()).toMatchObject([exchange[0], { ...exchange[1], playbackStatus: 'cancelled' }]);
+    expect(await history()).toMatchObject([exchange[0], { ...exchange[1], playbackStatus: 'cancelled' },
+      { role: 'system', type: 'marker', voiceCall: { sessionId: expect.any(String), durationMs: expect.any(Number) } }]);
     for (const { content } of exchange) expect(contexts[2]).toContain(content);
   } finally {
     await gateway.shutdown();

@@ -63,6 +63,7 @@ export interface DesktopRequests {
   'beings:chat-session': Desktop['changeChatSession'];
   'beings:prepare-chat-scene': Desktop['prepareChatScene'];
   'beings:voice-start': Voice['start'];
+  'beings:voice-call-window': Voice['callWindow'];
   'beings:voice-stop': Voice['stop'];
   'beings:voice-send': Voice['send'];
   'beings:voice-finish-dictation': Voice['finishDictation'];

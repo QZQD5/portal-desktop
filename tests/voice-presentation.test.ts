@@ -5,8 +5,21 @@ import { VoiceActivity, VoiceControl } from '../desktop/renderer/voice/control';
 import { VoicePresentationStream } from '../desktop/renderer/voice/presentation';
 import { voiceMessages } from '../desktop/renderer/chat/models/voice-messages';
 import { normalizeHistoryRows } from '../desktop/renderer/chat/history/history-cache';
-import { isVoiceState, type VoicePresentation, type VoiceState } from '../desktop/shared/voice';
+import { formatCallDuration, isVoiceState, type VoicePresentation, type VoiceState } from '../desktop/shared/voice';
 import type { Message } from '../desktop/renderer/chat/models/chat';
+
+it('reserves phone controls for the desktop call surface and validates the call clock', () => {
+  const state: VoiceState = { state: 'connecting', muted: false, error: '', transcript: '', task: '',
+    call: { speaking: false } };
+  expect(isVoiceState(state)).toBe(true);
+  expect(isVoiceState({ ...state, call: { speaking: 'true' } })).toBe(false);
+  expect(isVoiceState({ ...state, call: { speaking: true, connectedAt: Infinity } })).toBe(false);
+  expect(isVoiceState({ ...state, dictation: 'recording' })).toBe(false);
+  expect(isVoiceState({ ...state, state: 'stopped' })).toBe(false);
+  expect(renderToStaticMarkup(createElement(VoiceActivity, { state, command() {} }))).toBe('');
+  expect(renderToStaticMarkup(createElement(VoiceControl, { state, command() {} }))).toBe('');
+  expect([0, 61999, 3600000, 3723001].map(formatCallDuration)).toEqual(['00:00', '01:01', '1:00:00', '1:02:03']);
+});
 
 it('shows when capture pauses for pending audio and restores normal call controls on recovery', () => {
   const state: VoiceState = { state: 'ready', muted: false, microphone: 'backpressure', inputLevel: 0.8,

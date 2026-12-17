@@ -268,6 +268,41 @@ it('retains a correction across redial and delivers the final interruption after
   expect(gateway.voiceContext(endpoint, sceneId)).toBeUndefined();
 });
 
+it('persists one local call marker and reads only that call’s confirmed speech in conversation order', async () => {
+  const upstream = vi.fn();
+  const { gateway, get } = fixture(upstream);
+  const { endpoint } = connection;
+  const record = (id: string, row: object) => gateway.recordVoice('voice:call:' + id, {
+    scene_id: scene.scene_id, sessionId: 'call', role: 'assistant', content: id, turnId: 'turn',
+    source: 'voice-assistant', voiceKey: 'voice:' + id, ...row,
+  }, endpoint);
+  record('answer', { playbackStatus: 'cancelled' });
+  record('question', { role: 'user', source: 'voice-user', voiceKey: 'user:turn' });
+  record('draft', { unconfirmed: true });
+  record('typed', { source: 'text-being' });
+  record('work', { source: 'agent-result' });
+  record('other-scene', { scene_id: 'other' });
+  record('other-call', { sessionId: 'next' });
+  const before = gateway.recentVoiceContext(endpoint, scene.scene_id);
+  const context = gateway.voiceContext(endpoint, scene.scene_id);
+  const start = Date.now() - 62000;
+  gateway.recordCall(endpoint, scene, 'call', start);
+  gateway.recordCall(endpoint, scene, 'call', start);
+  expect(gateway.recentVoiceContext(endpoint, scene.scene_id)).toEqual(before);
+  expect(gateway.voiceContext(endpoint, scene.scene_id)).toEqual(context);
+  gateway.dispose();
+  const { messages } = await (await get('local-history?scene=scene-1&limit=1')).json();
+  expect(messages).toMatchObject([{ role: 'system', type: 'marker', content: '', voiceCall: { sessionId: 'call' } }]);
+  expect(messages[0].voiceCall.durationMs).toBeGreaterThanOrEqual(62000);
+  expect((await (await get('local-history?scene=scene-1')).json()).messages.filter((row: { voiceCall?: unknown }) => row.voiceCall)).toHaveLength(1);
+  expect((await (await get('local-history?scene=scene-1&voice_call=call')).json()).messages).toEqual([
+    { seq: 2, role: 'user', content: 'question', interrupted: false },
+    { seq: 1, role: 'assistant', content: 'answer', interrupted: true },
+  ]);
+  expect(await (await get('local-history?scene=other&voice_call=next')).json()).toEqual({ messages: [] });
+  expect(upstream).not.toHaveBeenCalled();
+});
+
 it('keeps only playback facts for a cut-off draft until the matching handoff is accepted', () => {
   const { gateway } = fixture(vi.fn());
   gateway.ensure();

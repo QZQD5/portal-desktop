@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { RealtimeVoice, voiceToolCatalog, type VoiceWireHandlers, type RealtimeVoiceOptions } from '../desktop/shared/voice-realtime';
 import type { VoiceCallTranscriptRow, VoiceEvent, VoiceHistoryMessage } from '../desktop/shared/voice';
 
-function opening(seedHistory = false, dictation = false, taskContext?: RealtimeVoiceOptions['taskContext']) {
+function opening(seedHistory = false, dictation = false, taskContext?: RealtimeVoiceOptions['taskContext'], greeting?: RealtimeVoiceOptions['greeting']) {
   const connections: VoiceWireHandlers[] = [];
   const wire: VoiceEvent[] = [],
     events: VoiceEvent[] = [];
@@ -23,6 +23,7 @@ function opening(seedHistory = false, dictation = false, taskContext?: RealtimeV
   };
   const voice = new RealtimeVoice({
     dictation,
+    greeting,
     taskContext,
     connect(handlers) {
       connections.push(handlers);
@@ -39,8 +40,8 @@ function opening(seedHistory = false, dictation = false, taskContext?: RealtimeV
   return { voice, wire, events, receive, connections, runTool, socket, joined, onCallMemory, history };
 }
 
-async function call(seedHistory = false, dictation = false) {
-  const c = opening(seedHistory, dictation);
+async function call(seedHistory = false, dictation = false, greeting?: RealtimeVoiceOptions['greeting']) {
+  const c = opening(seedHistory, dictation, undefined, greeting);
   c.connections[0].open();
   c.receive({ type: 'session.created' });
   await c.joined;
@@ -50,6 +51,108 @@ async function call(seedHistory = false, dictation = false) {
 afterEach(() => vi.useRealTimers());
 
 const asr = 'conversation.item.input_audio_transcription.';
+
+const greeting = '喂？我在呢。';
+const localGreeting = () => ({ text: greeting, speechSource: 'client-greeting' } as const);
+const quiet = { type: 'input_audio_buffer.append', audio: 'AAA=',
+  localActivity: { started: false, speaking: false, barge: false, quietFrames: 4 } };
+const onset = { ...quiet, localActivity: { started: true, speaking: true, barge: false, quietFrames: 0 } };
+
+it.each(['being-greeting', 'client-greeting'] as const)('plays %s once on a quiet microphone and yields to the caller, without a fake turn', async speechSource => {
+  const select = vi.fn(() => ({ text: greeting, speechSource }));
+  const c = await call(true, false, select);
+  const speech = () => c.wire.filter(e => e.type === 'speech_text_buffer.commit');
+  expect(speech()).toEqual([]);
+  c.voice.send({ ...quiet, localActivity: { ...quiet.localActivity, quietFrames: 1 } });
+  expect(select).not.toHaveBeenCalled();
+  expect(speech()).toEqual([]);
+  c.voice.send(quiet);
+  c.voice.send(quiet);
+  expect(speech()).toMatchObject([{ text: greeting }]);
+  c.receive({ type: 'response.output_audio.started', response_id: 'hello' });
+  c.receive({ type: 'response.output_audio.delta', response_id: 'hello', audio: 'AAAAAA==' });
+  c.voice.send({ type: 'playback.started', responseId: 'hello' });
+  c.voice.send(onset);
+  expect(c.wire.slice(-2).map(e => e.type)).toEqual(['response.cancel', 'input_audio_buffer.append']);
+  c.voice.send({ type: 'playback.cancelled', responseId: 'hello', playedMs: 135 });
+  c.receive({ type: 'response.output_audio.done', response_id: 'hello' });
+  c.receive({ type: asr + 'completed', item_id: 'u', text: '先听我说。' });
+  c.receive({ type: 'response.output_text.done', response_id: 'r', text: '好。' });
+  c.receive({ type: 'response.done', response_id: 'r' });
+  c.voice.send(quiet);
+  c.voice.stop();
+  expect(speech()).toHaveLength(1);
+  expect(select).toHaveBeenCalledOnce();
+  expect(c.onCallMemory.mock.calls[0][1]).toMatchObject([
+    { role: 'assistant', source: 'client', speechSource, content: greeting, spokenText: greeting,
+      playbackStatus: 'cancelled', playbackReason: 'speech_interruption', playedMs: 135 },
+    { role: 'user', content: '先听我说。' },
+    { role: 'assistant', content: '好。' },
+  ]);
+});
+
+it.each(['dictation', 'speech', 'typing', 'queued result', 'reconnect'])('skips the opening on %s', async scenario => {
+  vi.useFakeTimers();
+  const select = vi.fn(localGreeting);
+  const c = await call(false, scenario === 'dictation', select);
+  if (scenario === 'speech') c.voice.send(onset);
+  if (scenario === 'typing') c.voice.send({ type: 'response.cancel', reason: 'text_interruption' });
+  if (scenario === 'queued result') {
+    c.voice.speak('库存核对完了。', ['job']);
+    c.receive({ type: 'response.output_audio.delta', response_id: 'job', audio: 'AAAAAA==' });
+    c.receive({ type: 'response.output_audio.done', response_id: 'job' });
+    c.voice.send({ type: 'playback.ended', responseId: 'job' });
+  }
+  if (scenario === 'reconnect') {
+    c.connections[0].close(1006);
+    await vi.advanceTimersByTimeAsync(500);
+    c.connections[1].open();
+    c.receive({ type: 'session.created' });
+    await vi.advanceTimersByTimeAsync(0);
+  }
+  c.voice.send(quiet);
+  c.voice.stop();
+  expect(select).not.toHaveBeenCalled();
+  expect(c.wire.some(e => e.type === 'speech_text_buffer.commit' && e.text === greeting)).toBe(false);
+});
+
+it.each(['being-greeting', 'client-greeting'] as const)('does not send a memory review for a lone %s', async speechSource => {
+  const c = await call(false, false, () => ({ text: greeting, speechSource }));
+  c.voice.send(quiet);
+  c.receive({ type: 'response.output_audio.delta', response_id: 'hello', audio: 'AAAAAA==' });
+  c.receive({ type: 'response.output_audio.done', response_id: 'hello' });
+  c.voice.send({ type: 'playback.ended', responseId: 'hello', playedMs: 790 });
+  expect(c.events.find(e => e.type === 'transcript.final')).toMatchObject({
+    origin: 'announcement', content: greeting, taskIds: [],
+  });
+  c.voice.stop();
+  expect(c.onCallMemory).not.toHaveBeenCalled();
+});
+
+it('keeps listening if a greeting request times out and never plays it over the first reply', async () => {
+  vi.useFakeTimers();
+  const c = await call(false, false, localGreeting);
+  c.voice.send(quiet);
+  await vi.advanceTimersByTimeAsync(16000);
+  expect(c.connections).toHaveLength(1);
+  expect(c.wire.at(-1)).toMatchObject({ type: 'response.cancel' });
+  c.receive({ type: asr + 'completed', item_id: 'first', text: '你在吗？' });
+  c.receive({ type: 'response.output_text.done', response_id: 'reply', text: '在。' });
+  c.receive({ type: 'response.done', response_id: 'reply' });
+  expect(c.events.filter(e => e.type === 'transcript.final').map(e => e.content)).toEqual(['你在吗？', '在。']);
+  c.voice.stop();
+});
+
+it('skips the greeting if the caller starts typing before the handshake completes', async () => {
+  const c = opening(false, false, undefined, localGreeting);
+  c.voice.send({ type: 'response.cancel', reason: 'text_interruption' });
+  c.connections[0].open();
+  c.receive({ type: 'session.created' });
+  await c.joined;
+  c.voice.send(quiet);
+  c.voice.stop();
+  expect(c.wire.some(e => e.type === 'speech_text_buffer.commit')).toBe(false);
+});
 
 it('seeds the task snapshot on each socket and silently reconciles changes during the handshake', async () => {
   vi.useFakeTimers();

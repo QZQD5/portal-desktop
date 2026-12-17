@@ -55,6 +55,7 @@ export interface Message extends MessageScene {
   createdAt?: number;
   historySeq?: number;
   voiceKey?: string;
+  voiceSessionId?: string;
   voicePending?: boolean;
   historyContentError?: boolean;
   persistedFrom?: 'final' | 'act_talk' | 'partial';
@@ -104,6 +105,7 @@ export type ChatItem =
       historySeq?: number;
       createdAt?: number;
       marker?: boolean;
+      voiceCall?: import('../../../shared/chat/history').VoiceCallRecord;
       yielded?: boolean;
       handoffMarker?: boolean;
       stopMarker?: boolean;

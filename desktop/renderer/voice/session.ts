@@ -15,6 +15,7 @@ import { VoicePresentationStream } from './presentation';
 import { MicrophoneInputLevel } from './input-level';
 import { ActivityDetector } from './activity';
 import { createSophonAudio } from './sophon-audio';
+import type { CallTones } from './call-tones';
 
 interface Playback {
   sources: Map<AudioBufferSourceNode, number>;
@@ -32,6 +33,7 @@ export class VoiceSession {
   private follow?: ReturnType<typeof createPlaybackOutputFollow>;
   private unsubscribe?: () => void;
   private playing = new Map<string, Playback>();
+  private speaking = false;
   // The local Gateway still delivers cloud audio with network jitter.
   private queue = createPcmPlaybackQueue({
     remote: true,
@@ -54,6 +56,7 @@ export class VoiceSession {
     private event: (event: VoiceEvent) => void,
     sceneId = '',
     readonly mode?: 'dictation',
+    private callTones?: CallTones,
   ) {
     this.presentation = new VoicePresentationStream(sceneId, (presentation) =>
       this.event({ type: 'desktop.presentation', presentation }),
@@ -62,8 +65,10 @@ export class VoiceSession {
 
   async start() {
     const generation = ++this.generation;
+    this.callTones?.cancel();
     this.context = new AudioContext();
     try {
+      if (!this.mode) this.callTones?.ring(this.context);
       // The provider may finish its handshake while the local audio runtime is still loading.
       let upstreamReady: VoiceEvent | undefined;
       this.unsubscribe = this.api.onEvent((event) => {
@@ -80,17 +85,22 @@ export class VoiceSession {
         this.mode ? this.api.start(this.mode) : this.api.start(),
       ]);
       if (generation !== this.generation) return;
+      this.callTones?.cancel();
       this.ready = true;
       if (!this.mode) this.presentation.tick(this.context.currentTime);
       this.presentationTimer = setInterval(() => {
         if (!this.mode) {
           const now = this.context?.currentTime || 0;
+          let speaking = false;
           // A suspended output device can leave the audio clock behind the wall clock.
           for (const [id, item] of this.playing) {
-            if (item.started) continue;
             const at = item.sources.values().next().value;
-            if (at !== undefined && now > at) this.started(id, item);
+            if (at !== undefined && now > at) {
+              this.started(id, item);
+              speaking = true;
+            }
           }
+          this.publishPlayback(speaking && this.context?.state === 'running');
           this.presentation.tick(now);
         }
         this.publishInputLevel(this.inputLevel.read());
@@ -281,11 +291,19 @@ export class VoiceSession {
     item.started = true;
     this.receipt('playback.started', id);
   }
+  private publishPlayback(speaking: boolean) {
+    if (!this.callTones || this.speaking === speaking) return;
+    this.speaking = speaking;
+    this.event({ type: 'desktop.playback', speaking });
+  }
   private finish(id: string, item: Playback) {
     if (this.playing.get(id) !== item || !item.done || item.sources.size) return;
     this.playing.delete(id);
     this.receipt('playback.ended', id, item.playedSeconds);
-    if (!this.playing.size) this.queue.reset();
+    if (!this.playing.size) {
+      this.publishPlayback(false);
+      this.queue.reset();
+    }
     this.presentation.ended(id);
     this.presentation.tick(this.context?.currentTime || 0);
   }
@@ -410,6 +428,7 @@ export class VoiceSession {
     const items = [...this.playing];
     const now = this.context?.currentTime ?? 0;
     this.playing.clear();
+    this.publishPlayback(false);
     this.nextTime = 0;
     this.queuedBytes = 0;
     for (const [id, item] of items) {
@@ -460,8 +479,9 @@ export class VoiceSession {
     this.capture?.stop();
     return this.api.finishDictation();
   }
-  async stop() {
+  async stop(hangUp = false) {
     if (!this.context) return;
+    const connected = this.ready && !this.mode;
     clearInterval(this.presentationTimer);
     this.resetInputLevel();
     this.generation++;
@@ -476,6 +496,11 @@ export class VoiceSession {
     this.unsubscribe = undefined;
     const context = this.context;
     this.context = undefined;
-    await Promise.all([context?.close().catch(() => {}), this.api.stop()]);
+    this.callTones?.cancel();
+    const close =
+      connected && hangUp && this.callTones
+        ? this.callTones.hangUp(context)
+        : context.close().catch(() => {});
+    await Promise.all([close, this.api.stop()]);
   }
 }

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { VoiceAPI, VoiceAction, VoiceState, VoicePresentation } from '../../shared/voice';
 import { publicErrorMessage } from '../../shared/errors';
 import { VoiceSession } from './session';
+import { CallTones } from './call-tones';
 
 const idle: VoiceState = {
   state: 'stopped',
@@ -20,7 +21,9 @@ export function useVoice(
   enabled: boolean,
   sceneId = '',
   onDictated?: (text: string, sceneId: string) => void,
+  desktopCall = false,
 ) {
+  const [tones] = useState(() => new CallTones());
   const session = useRef<VoiceSession | undefined>(undefined);
   const finishing = useRef<VoiceSession | undefined>(undefined);
   const dictated = useRef(onDictated);
@@ -33,19 +36,22 @@ export function useVoice(
   // state. The API/session can be recreated while the chat timeline remains
   // mounted, and closing the call must not erase the last presentation.
   const lastPresentation = useRef<VoicePresentation | undefined>(undefined);
+  const presentationScope = useRef(scope);
   const [state, setState] = useState(idle);
   useEffect(() => {
-    setState((value) => ({
-      ...idle,
-      presentation: value.presentation || lastPresentation.current,
-    }));
+    if (presentationScope.current !== scope) {
+      lastPresentation.current = undefined;
+      presentationScope.current = scope;
+    }
+    setState({ ...idle, presentation: lastPresentation.current });
     return () => {
       generation.current += 1;
       const current = session.current;
       session.current = undefined;
+      tones.cancel();
       void current?.stop().catch(() => {});
     };
-  }, [api, scope]);
+  }, [api, scope, tones]);
   const command = useCallback(
     (action: VoiceAction) => {
       if (!api) {
@@ -61,6 +67,7 @@ export function useVoice(
           ...idle,
           state: 'connecting',
           microphone: 'starting',
+          ...(desktopCall && !mode && { call: { speaking: false } }),
           ...(mode && { dictation: 'recording', presentation: lastPresentation.current }),
         });
         let unconfirmedStop: string | undefined;
@@ -68,6 +75,37 @@ export function useVoice(
           api,
           (event) => {
             if (session.current !== current) return;
+            if (event.type === 'desktop.playback') {
+              setState((value) =>
+                value.call
+                  ? {
+                      ...value,
+                      call: { ...value.call, speaking: event.speaking === true },
+                    }
+                  : value,
+              );
+            }
+            if (
+              desktopCall &&
+              !mode &&
+              (event.type === 'response.started' || event.type === 'playback.clear')
+            )
+              setState((value) => (value.transcript ? { ...value, transcript: '' } : value));
+            if (
+              desktopCall &&
+              !mode &&
+              event.role === 'assistant' &&
+              (event.type === 'transcript.delta' || event.type === 'transcript.final')
+            ) {
+              const content = String(event.content || '');
+              setState((value) => ({
+                ...value,
+                transcript: (event.type === 'transcript.final' || event.replace === true
+                  ? content
+                  : value.transcript + content
+                ).slice(-6000),
+              }));
+            }
             if (event.type === 'desktop.microphone') {
               const microphone = event.state as VoiceState['microphone'];
               setState((value) => ({ ...value, microphone }));
@@ -82,6 +120,8 @@ export function useVoice(
               setState((value) => ({ ...value, presentation }));
             }
             if (event.type === 'desktop.voice') {
+              const connectedAt =
+                typeof event.connectedAt === 'number' ? event.connectedAt : Date.now();
               if (event.state === 'stopped' || event.state === 'error') {
                 session.current = undefined;
                 void current.stop().catch(() => {});
@@ -90,6 +130,15 @@ export function useVoice(
                 setState((value) => ({
                   ...value,
                   state: event.state as VoiceState['state'],
+                  call:
+                    value.call && (event.state === 'ready' || event.state === 'connecting')
+                      ? {
+                          speaking: false,
+                          connectedAt:
+                            value.call.connectedAt ??
+                            (event.state === 'ready' ? connectedAt : undefined),
+                        }
+                      : undefined,
                   inputLevel: 0,
                   dictation:
                     event.state === 'stopped' || event.state === 'error'
@@ -175,6 +224,7 @@ export function useVoice(
           },
           sceneId,
           mode,
+          desktopCall ? tones : undefined,
         );
         session.current = current;
         void current.start().catch((error) => {
@@ -183,6 +233,7 @@ export function useVoice(
           setState((value) => ({
             ...value,
             state: 'error',
+            call: undefined,
             dictation: undefined,
             inputLevel: 0,
             error: publicErrorMessage(error, t('connectionFailed')),
@@ -223,14 +274,14 @@ export function useVoice(
           ...idle,
           presentation: value.presentation || lastPresentation.current,
         }));
-        void current?.stop().catch(() => {});
+        void current?.stop(true).catch(() => {});
       } else if (session.current?.mode === 'dictation') return;
       else if (action === 'mute') {
         session.current?.mute(!state.muted);
         setState((value) => ({ ...value, muted: !value.muted, inputLevel: 0 }));
       } else if (action === 'interrupt') session.current?.interrupt();
     },
-    [api, dictationAvailable, state.muted, sceneId],
+    [api, dictationAvailable, state.muted, sceneId, desktopCall, tones],
   );
   const visibleState = useMemo(
     () => (api || state.presentation ? { ...state, dictationAvailable } : null),

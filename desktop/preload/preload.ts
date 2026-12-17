@@ -118,6 +118,7 @@ const api: DesktopAPI = {
     localActivity: nativeVoice,
     start: (mode) => invoke('beings:voice-start', mode),
     ...(nativeVoice && {
+      callWindow: (action) => invoke('beings:voice-call-window', action),
       finishDictation: () => invoke('beings:voice-finish-dictation'),
       speakerPreferences: (endpoint, update, access) =>
         invoke('beings:voice-speaker-preferences', endpoint, update, access),

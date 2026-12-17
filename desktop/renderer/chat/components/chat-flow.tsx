@@ -72,6 +72,7 @@ export function ChatFlow({
 }: ChatFlowProps) {
   const { state, runtime } = rows.view;
   const { visibleItems } = groupedMessages;
+  const hasCall = visibleItems.some((item) => item.kind === 'separator' && item.voiceCall);
   return (
     <>
       <div
@@ -109,6 +110,7 @@ export function ChatFlow({
         {!state.historyLoading &&
           !state.historyRefreshing &&
           state.historyLoadFailed &&
+          !hasCall &&
           !visibleItems.some(
             (item) => item.kind === 'message' && item.historySeq && item.text.trim(),
           ) && (
@@ -126,6 +128,7 @@ export function ChatFlow({
         {!state.historyLoading &&
           !state.historyRefreshing &&
           !state.historyLoadFailed &&
+          !hasCall &&
           !visibleItems.some((item) => item.kind === 'message') &&
           !state.thinking && (
             <div className="chat-scope-empty" role="status">

@@ -31,6 +31,7 @@ import { WorkspaceNavigation, BeingInfo } from './components/workspace-navigatio
 import { PanelResizeHandle, usePanelWidth } from '../shared/components/panel-resize';
 import { UIExamplesPlace } from './components/ui-examples-place';
 import { Topbar } from './components/topbar';
+import { VoiceCall } from './components/voice-call';
 import { SceneRibbon, Companion } from './components/workspace';
 import { Browser } from '../browser/page';
 import { Portal } from '../portal/page';
@@ -63,7 +64,7 @@ export function App({ model }: { model: AppModel }) {
   const chatPanel = useRef<HTMLElement>(null);
   const [chatWidth, setChatWidth] = usePanelWidth('chat', 640);
   usePointerFocus();
-  useChatBridge(app, panel, host);
+  const voice = useChatBridge(app, panel, host);
   useEffect(() => {
     if (!app.chatSource || app.chatLoading) return;
     app.post({
@@ -364,6 +365,15 @@ export function App({ model }: { model: AppModel }) {
                   <Browser model={app} />
                 </div>
               </main>
+              {voice.state?.call && (
+                <VoiceCall
+                  state={voice.state}
+                  name={app.beingDisplayName}
+                  beingId={app.snapshot?.settings.being || ''}
+                  command={voice.command}
+                  callWindow={app.api.voice?.callWindow}
+                />
+              )}
               {!app.settingsRoute && <Diagnostics model={app} />}
               <ChatSearch model={app} />
               <PluginCommands model={app.plugins} />

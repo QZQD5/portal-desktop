@@ -1,4 +1,5 @@
 import { t } from '../locales/app';
+import { requestCallWindow } from './call-window';
 import { localeRuntime } from '../../shared/i18n';
 import { sendDesktopEvent } from './events';
 import { registerConfirmationIpc } from './confirmation';
@@ -617,6 +618,9 @@ export function createDesktopApplication(options: DesktopOptions) {
       return voice!.start(mode);
     });
     handle('beings:voice-finish-dictation', () => voice!.finishDictation());
+    handle('beings:voice-call-window', (action) => {
+      if (voice!.inCall) return requestCallWindow(lifecycle.window, action);
+    });
     handle('beings:voice-speaker-preferences', (endpoint, update, access) =>
       voice!.speakerPreferences(endpoint, update, access),
     );

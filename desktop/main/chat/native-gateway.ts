@@ -6,6 +6,7 @@ import { ChatEventDecoder } from '../../shared/chat-sse';
 import { stripScenePortalNotice } from '../../shared/chat/portal-context';
 import { sensitiveVoiceText } from '../../shared/voice-utilities';
 import type { ChatScene } from '../../shared/chat/scenes';
+import type { VoiceCallLine, VoiceCallRecord } from '../../shared/chat/history';
 import {
   DEFAULT_SOPHON_VOICE,
   DEFAULT_VOICE_PREFERENCES,
@@ -305,6 +306,23 @@ export class NativeChatGateway {
     return seq;
   }
 
+  recordCall(endpoint: string, scene: ChatScene, sessionId: string, connectedAt: number) {
+    // The transcript stays on the original rows. The marker owns no speech or model context.
+    const voiceCall: VoiceCallRecord = {
+      sessionId,
+      durationMs: Math.max(0, Date.now() - connectedAt),
+    };
+    this.voiceRuntime(endpoint)?.history.put('voice-call:' + sessionId, {
+      scene_id: scene.scene_id,
+      scene_label: scene.scene_meta.scene_label,
+      role: 'system',
+      type: 'marker',
+      source: 'client',
+      content: '',
+      voiceCall,
+    });
+  }
+
   recordPlayback(endpoint: string, scene: string, sessionId: string, row: VoiceCallTranscriptRow) {
     if (!row.replyId) return;
     const runtime = this.voiceRuntime(endpoint);
@@ -551,7 +569,30 @@ export class NativeChatGateway {
     if (endpoint && this.options.binding()?.connection.endpoint !== endpoint)
       return Promise.resolve(error(t('switchedBeing'), 409));
     const rt = this.bound();
-    return rt.history.handle(new URL(path, 'beings://chat'), {
+    const url = new URL(path, 'beings://chat');
+    const call = url.searchParams.get('voice_call');
+    if (url.pathname === '/api/local-history' && call !== null) {
+      const scene = url.searchParams.get('scene');
+      if (!scene || !call) return Promise.resolve(error('Invalid call record', 400));
+      const rows = rt.history.db
+        .prepare(
+          `SELECT seq,body FROM history WHERE scene=? AND json_extract(body,'$.sessionId')=?
+           AND json_extract(body,'$.source') IN ('voice-user','voice-assistant')
+           AND coalesce(json_extract(body,'$.unconfirmed'),0)=0
+           AND length(json_extract(body,'$.content'))>0 ORDER BY seq`,
+        )
+        .all(scene, call);
+      const messages = conversationRows(rows).map(
+        ({ seq, role, content, playbackStatus }): VoiceCallLine => ({
+          seq,
+          role,
+          content,
+          interrupted: playbackStatus === 'cancelled',
+        }),
+      );
+      return Promise.resolve(Response.json({ messages }));
+    }
+    return rt.history.handle(url, {
       ...init,
       signal: rt.lifetime.signal,
     });

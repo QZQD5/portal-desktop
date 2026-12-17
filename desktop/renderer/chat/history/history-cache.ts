@@ -3,6 +3,7 @@ import type { SceneSummary } from '../services/client-commands';
 import { t } from '../../locales/chat-runtime';
 import { messageScene } from '../models/scenes';
 import type { ChatConnectorRecord } from '../../../shared/chat/connectors';
+import type { VoiceCallRecord } from '../../../shared/chat/history';
 
 // Store and restore all scenes together; only network pages have a display preference.
 // Changing the visible scope never changes the cache cursor.
@@ -17,6 +18,8 @@ export interface HistoryMessage {
   scene_id?: string;
   scene_label?: string;
   voiceKey?: string;
+  sessionId?: string;
+  voiceCall?: VoiceCallRecord;
   voicePending?: boolean;
   connectorRecords?: ChatConnectorRecord[];
   proactive?: boolean;
@@ -44,6 +47,20 @@ export function mergeHistoryRow(
   }
   if (typeof incoming.voicePending === 'boolean') row.voicePending = incoming.voicePending;
   else if (previous?.voicePending !== undefined) row.voicePending = previous.voicePending;
+  const sessionId = incoming.sessionId ?? previous?.sessionId;
+  if (typeof sessionId === 'string' && /^(voice|user):/.test(row.voiceKey || ''))
+    row.sessionId = sessionId;
+  const call = incoming.voiceCall ?? previous?.voiceCall;
+  if (
+    row.role === 'system' &&
+    row.type === 'marker' &&
+    row.scene_id &&
+    typeof call?.sessionId === 'string' &&
+    call.sessionId &&
+    Number.isSafeInteger(call.durationMs) &&
+    call.durationMs >= 0
+  )
+    row.voiceCall = { sessionId: call.sessionId, durationMs: call.durationMs };
   if (previous?.connectorRecords) row.connectorRecords = previous.connectorRecords;
   return row;
 }

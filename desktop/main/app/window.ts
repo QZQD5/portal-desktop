@@ -5,6 +5,7 @@ import path from 'node:path';
 import { CLIENT_NAME, systemIcon } from './branding';
 import { windowPresentation } from './window-presentation';
 import { floatingComposerWindow } from './floating-composer';
+import { floatingCallWindow } from './call-window';
 import { ClientBrowser } from '../browser/browser';
 
 export interface MainWindowOptions {
@@ -56,9 +57,10 @@ export function createMainWindow(options: MainWindowOptions) {
     else window.webContents.openDevTools({ mode: 'detach' });
   });
   const openComposer = floatingComposerWindow(window);
+  const openCall = floatingCallWindow(window);
   window.webContents.setWindowOpenHandler((details) => {
-    const composer = openComposer(details);
-    if (composer) return composer;
+    const popup = openCall(details) ?? openComposer(details);
+    if (popup) return popup;
     options.openExternal(details.url);
     return { action: 'deny' };
   });

@@ -5,6 +5,7 @@ import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
 import type { AppModel } from '../models/app';
 import { validPlaceTarget } from '../../shared/lib/navigation';
 import { isChatSceneActivityMap } from '../../../shared/chat/activity';
+import { chatCacheScope } from '../../../shared/chat/history';
 import { useVoice } from '../../voice/use-voice';
 import { VOICE_ACTIONS, type VoiceAction } from '../../../shared/voice';
 import { dshRuntime } from '../../plugins/dsh/runtime';
@@ -48,7 +49,7 @@ export function useChatBridge(
   const voiceAPI = app.homeOnly ? undefined : app.api.voice;
   const voice = useVoice(
     voiceAPI,
-    `${endpoint}:${sceneId}`,
+    `${chatCacheScope(endpoint || '', app.homeState)}:${sceneId}`,
     Boolean(voiceAPI && endpoint && sceneId),
     sceneId,
     (text, recordedSceneId) => {
@@ -57,6 +58,7 @@ export function useChatBridge(
       if (revision !== null && !app.homeOnly)
         app.post({ type: 'beings:dictation-result', revision, text, sceneId: recordedSceneId });
     },
+    true,
   );
   const voiceRef = useRef(voice);
   voiceRef.current = voice;
@@ -67,7 +69,7 @@ export function useChatBridge(
   useEffect(
     () =>
       voiceAPI?.onEvent((event) => {
-        if (!app.homeOnly && event.type === 'transcript.final')
+        if (!app.homeOnly && (event.type === 'transcript.final' || event.type === 'call.saved'))
           app.post({
             type: 'beings:chat-refresh',
             id: crypto.randomUUID(),
@@ -858,4 +860,5 @@ export function useChatBridge(
     };
     return host?.subscribe(receive);
   }, [app, frame, host]);
+  return voice;
 }

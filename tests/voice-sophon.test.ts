@@ -35,6 +35,23 @@ async function call(options: Partial<RealtimeVoiceOptions> = {}) {
   return { events, wire, receive, done, voice, runTool, onCallMemory };
 }
 
+it('keeps Live usable after a failed automatic greeting without interrupting the caller', async () => {
+  const c = await call({ greeting: () => ({ text: '喂？我在呢。', speechSource: 'being-greeting' }),
+    synthesize: async () => { throw new Error('TTS failed'); } });
+  c.voice.send({ type: 'input_audio_buffer.append', audio: 'AAA=',
+    localActivity: { started: false, speaking: false, barge: false, quietFrames: 4 } });
+  await Promise.resolve();
+  expect(c.events.some(event => event.type === 'error')).toBe(false);
+  expect(c.events.some(event => event.type === 'playback.cancelled' && event.reason === 'synthesis_failed')).toBe(true);
+  c.receive(asr, { item_id: 'u', transcript: '你好' });
+  c.receive('response.created', { response: { id: 'r' } });
+  c.receive('response.output_audio.delta', { response_id: 'r', delta: pcm });
+  c.receive('response.output_audio_transcript.done', { response_id: 'r', transcript: '在呢。' });
+  c.done('r');
+  expect(c.events.filter(event => event.type === 'transcript.final').map(event => event.content)).toEqual(['你好', '在呢。']);
+  c.voice.stop();
+});
+
 it.each(['小满', undefined])('uses the current Being introduction for name and model questions (%s)', async name => {
   const c = await call({
     instructions: voiceInstructions,

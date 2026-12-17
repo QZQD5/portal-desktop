@@ -99,13 +99,17 @@ export function voiceSessionRequest(
     },
   };
 }
+export interface VoiceGreeting {
+  text: string;
+  speechSource: 'being-greeting' | 'client-greeting';
+}
 export interface VoiceAttribution {
   source?:
     'voice-user' | 'voice-assistant' | 'agent-result' | 'text-user' | 'text-being' | 'client';
   provider?: 'doubao' | 'sophon';
   replyId?: string;
   spokenText?: string;
-  speechSource?: 'client' | 'being-summary' | 'client-excerpt';
+  speechSource?: 'client' | 'being-summary' | 'client-excerpt' | VoiceGreeting['speechSource'];
   playbackStatus?: 'not_started' | 'started' | 'ended' | 'cancelled';
   playbackReason?: string;
   playbackStarted?: boolean;
@@ -162,6 +166,7 @@ export function voiceHistorySnapshot(rows: readonly VoiceHistoryMessage[]) {
 export const voiceContextGuide =
   '同一场对话中，voice-user 是用户语音，text-user 是用户打字，voice-assistant 是实时语音模型以你的口吻接话，' +
   'provider 标明实时接话的生成服务，agent-result、text-being 是你的任务和文字答复，client 是客户端提示。来源缺失时勿猜测。' +
+  '接听语由客户端选播，speechSource 为 being-greeting 时由你预写，client-greeting 时为客户端用语。' +
   '同一 replyId 对应同一回复，spokenText 是口播稿，being-summary 是你提供的摘要，client-excerpt 是客户端摘读。' +
   'ended 仅表示设备播完，started 表示播放中，' +
   'not_started 表示尚未开始，cancelled 表示已停止，未确认听完。勿推断用户听到了哪些字，停止播报不等于取消任务。' +
@@ -194,6 +199,12 @@ export const VOICE_ACTIONS = [
   'finish-dictation',
 ] as const;
 export type VoiceAction = (typeof VOICE_ACTIONS)[number];
+export function formatCallDuration(durationMs: number) {
+  const seconds = Math.max(0, Math.floor(durationMs / 1000));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = String(Math.floor(seconds / 60) % 60).padStart(2, '0');
+  return (hours ? hours + ':' : '') + minutes + ':' + String(seconds % 60).padStart(2, '0');
+}
 export interface VoiceWorkEntry {
   type: 'think' | 'tool' | 'tool-result';
   id?: string;
@@ -269,6 +280,7 @@ export interface VoicePresentation {
 }
 export interface VoiceState {
   state: 'stopped' | 'connecting' | 'ready' | 'error';
+  call?: { connectedAt?: number; speaking: boolean };
   muted: boolean;
   dictation?: 'recording' | 'finishing';
   dictationAvailable?: boolean;
@@ -286,6 +298,12 @@ export function isVoiceState(value: unknown): value is VoiceState {
   const data = value as VoiceState;
   return (
     ['stopped', 'connecting', 'ready', 'error'].includes(data.state) &&
+    (data.call === undefined ||
+      (!!data.call &&
+        !data.dictation &&
+        (data.state === 'connecting' || data.state === 'ready') &&
+        typeof data.call.speaking === 'boolean' &&
+        (data.call.connectedAt === undefined || Number.isFinite(data.call.connectedAt)))) &&
     typeof data.muted === 'boolean' &&
     (data.dictation === undefined || ['recording', 'finishing'].includes(data.dictation)) &&
     (data.dictationAvailable === undefined || typeof data.dictationAvailable === 'boolean') &&
@@ -337,6 +355,7 @@ export function isVoiceState(value: unknown): value is VoiceState {
 }
 export interface VoiceAPI {
   localActivity?: boolean;
+  callWindow?(action: 'request' | 'restore'): Promise<string | undefined>;
   speakerPreferences?(
     endpoint: string,
     update?: VoiceSpeakerUpdate,

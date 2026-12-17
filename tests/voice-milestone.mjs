@@ -52,6 +52,7 @@ async function stopManual() {
   }
 }
 const requests = [], speech = [], cancelledResponses = [], stoppedTasks = [], textUpdates = [];
+const ttsByResponse = new Map();
 const taskQuestion = '杭州今天天气怎么样？';
 const taskReply = external ? '任务已经由 Being 完成。' :
   '杭州今天小雨。\n\n- **气温**：12~17℃\n- 下午带伞。\n\n来源：[气象台](https://example.org/weather)';
@@ -83,6 +84,7 @@ const server = createServer(async (request, response) => {
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const endpoint = `http://127.0.0.1:${server.address().port}/fixture`;
 const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+let holdHandshake = false;
 await new Promise(resolve => wss.once('listening', resolve));
 wss.on('connection', ws => {
   let current = '', waiting = false;
@@ -105,7 +107,7 @@ wss.on('connection', ws => {
         if (item.role === 'user' && item.content[0].text === '文字打断') textUpdates.push(event.items.slice(index, index + 2));
       });
     }
-    if (event.type === 'session.create' || event.type === 'session.update') send({ type: event.type === 'session.create' ? 'session.created' : 'session.updated' });
+    if (!holdHandshake && (event.type === 'session.create' || event.type === 'session.update')) send({ type: event.type === 'session.create' ? 'session.created' : 'session.updated' });
     if (event.type === 'input_audio_buffer.append') {
       audioInputs++;
       if (needTurn) {
@@ -134,7 +136,12 @@ wss.on('connection', ws => {
       }
     }
     if (event.type === 'conversation.item.create' && waiting && event.items?.some(item => item.role === 'tool')) { waiting = false; finish('已经交给 Being。'); }
-    if (event.type === 'speech_text_buffer.commit') { current = crypto.randomUUID(); send({ type: 'response.output_audio.started', response_id: current }); finish(event.text); }
+    if (event.type === 'speech_text_buffer.commit') {
+      current = crypto.randomUUID();
+      ttsByResponse.set(current, event.text);
+      send({ type: 'response.output_audio.started', response_id: current });
+      finish(event.text);
+    }
     if (event.type === 'response.cancel' && current) {
       cancelledResponses.push(current);
       send({ type: 'response.canceled', response_id: current });
@@ -150,6 +157,7 @@ await viteBuild({ configFile: 'vite.main.config.ts',
     rollupOptions: { external: builtinModules.flatMap(name => [name, 'node:' + name]) },
     lib: { entry: 'desktop/main/voice/gateway.ts', formats: ['cjs'], fileName: () => 'gateway.cjs' } } });
 await build({ entryPoints: ['desktop/main/app/protocol.ts'], outfile: path.join(root, 'protocol.cjs'), bundle: true, platform: 'node', format: 'cjs', external: ['electron'] });
+await build({ entryPoints: ['desktop/main/app/call-window.ts'], outfile: path.join(root, 'call-window.cjs'), bundle: true, platform: 'node', format: 'cjs', external: ['electron'] });
 await build({ entryPoints: ['desktop/main/chat/proxy.ts'], outfile: path.join(root, 'proxy.cjs'), bundle: true, platform: 'node', format: 'cjs' });
 await build({ entryPoints: ['desktop/preload/preload.ts'],
   outfile: path.join(root, 'text-preload.cjs'), bundle: true, platform: 'node', format: 'cjs', external: ['electron'] });
@@ -161,6 +169,9 @@ import {createChatTransport} from '/desktop/renderer/chat/runtime/transport.ts';
 import {createStreamScheduler} from '/desktop/renderer/chat/runtime/scheduler.ts';
 import {useVoice} from '/desktop/renderer/voice/use-voice.ts';
 import {VoiceActivity,VoiceControl} from '/desktop/renderer/voice/control.tsx';
+import {VoiceCall} from '/desktop/renderer/app/components/voice-call.tsx';
+import {VoiceCallRecord} from '/desktop/renderer/chat/components/voice-call-record.tsx';
+import '/desktop/renderer/app/styles.scss';
 import '/desktop/renderer/voice/_control.scss';
 const lifetime = new AbortController();
 const chat = createChatTransport({
@@ -180,7 +191,18 @@ window.sendText = async (text, id) => {
   });
   window.textResult = await response.text();
 };
-function Fixture(){const voice=useVoice(window.beings.voice,'fixture',true,'fixture-scene',(text,scene)=>{window.dictated={text,scene}});window.voiceState=voice.state;return React.createElement('div',{id:'input-area',style:{position:'absolute',bottom:30,left:60,right:60}},React.createElement('button',{onClick:()=>window.sendText('文字打断','interrupt-once')},'发送文字打断'),React.createElement(VoiceActivity,{state:voice.state,command:voice.command}),React.createElement('div',{id:'input-row',style:{display:'grid',position:'relative'}},React.createElement(VoiceControl,{state:voice.state,command:voice.command})));}
+function Fixture(){
+  const voice=useVoice(window.beings.voice,'fixture',true,'fixture-scene',(text,scene)=>{window.dictated={text,scene}}, !${external});
+  const [call, showCall] = React.useState();
+  window.showCall = showCall;
+  window.voiceState=voice.state;
+  return React.createElement('div',{id:'input-area',style:{position:'absolute',bottom:30,left:60,right:60}},
+    React.createElement('button',{onClick:()=>window.sendText('文字打断','interrupt-once')},'发送文字打断'),
+    call && React.createElement(VoiceCallRecord,{call, endpoint:'${endpoint}',sceneId:'fixture-scene',name:'Alice'}),
+    voice.state?.call && React.createElement(VoiceCall,{...voice,name:'Alice',beingId:'fixture',callWindow:window.beings.voice.callWindow}),
+    React.createElement(VoiceActivity,voice),
+    React.createElement('div',{id:'input-row',style:{display:'grid',position:'relative'}},React.createElement(VoiceControl,voice)));
+}
 createRoot(document.getElementById('root')).render(React.createElement(Fixture));
 </script></html>`);
 const vite = await viteServer({ configFile: false, root: process.cwd(), server: { host: '127.0.0.1', port: 0, hmr:false, watch:null },
@@ -196,6 +218,10 @@ app.whenReady().then(async()=>{
  const voice=new VoiceGateway({directory:app.getPath('userData'),resources:${JSON.stringify(path.resolve('resources'))},packaged:false,
  binding:()=>({connection:{endpoint:'${endpoint}',token:'heart-test-key'},scene:{scene_id:'fixture-scene',scene_meta:{client:'desktop',scene_label:'Fixture'}}}),emit:e=>{if(!w.isDestroyed()) w.webContents.send('beings:voice-event',e)}});
  const chat=new ChatProxy(()=>({endpoint:'${endpoint}',token:'heart-test-key'}),(url,init)=>voice.fetchChat(url,init),()=>({scene_id:'fixture-scene',scene_meta:{client:'desktop',scene_label:'Fixture'}}));
+ const {floatingCallWindow,requestCallWindow}=require('./call-window.cjs');
+ const openCall=floatingCallWindow(w);
+ w.webContents.setWindowOpenHandler(details=>openCall(details)??{action:'deny'});
+ ipcMain.handle('beings:voice-call-window',(_e,action)=>voice.inCall?requestCallWindow(w,action):undefined);
  chat.localHistory = (route, init) => voice.request(route, init);
  if (!${external}) chat.voiceContext = (endpoint, sceneId) => voice.voiceContext(endpoint, sceneId, { interruptForText: true });
  ipcMain.handle('beings:prepare-chat-scene',(_e,...args)=>chat.prepareChatScene(...args));
@@ -232,6 +258,20 @@ try {
     'a15e0fe772930b4ea10cf6e0d3ab01c28433552b525cbbb762138760340e5b05');
   const waitForReply = (text, timeout) => page.waitForFunction(expected =>
     window.voiceState.presentation?.messages.some(row => row.visible && row.text.includes(expected)), text, { timeout });
+  const waitForGreeting = async (eventOffset, speechOffset) => {
+    const played = await page.waitForFunction(from => {
+      const events = window.voiceEvents.slice(from);
+      const ready = events.findIndex(e => e.type === 'voice.ready');
+      if (ready < 0) return;
+      return events.slice(ready + 1).find(e => e.type === 'playback.ended' &&
+        e.origin === 'announcement' && !e.taskIds?.length && e.playedMs > 0 &&
+        window.audioStartsByResponse[e.responseId] > 0)?.responseId;
+    }, eventOffset, { timeout: 10000 });
+    const text = ttsByResponse.get(await played.jsonValue());
+    assert.ok(text?.trim() && [...text].length <= 28, 'Play a short greeting through TTS after answering');
+    assert.deepEqual(speech.slice(speechOffset), [text], 'One greeting before the caller speaks');
+    return text;
+  };
   await page.evaluate(() => {
     window.audioStops = 0; window.audioStarted = 0; window.activeAudio = new Set();
     window.voiceEvents = []; window.audioStartsByResponse = {}; window.startsAtCancel = {};
@@ -270,8 +310,26 @@ try {
     assert.equal(requests.length, 0);
     mode = 'hello';
     console.log('PASS: On first launch native dictation returns a transcript without first placing a call.');
+    holdHandshake = true;
+    const pending = once(wss,'connection',{signal:AbortSignal.timeout(10000)});
+    await page.getByRole('button',{name:'开启语音通话'}).click();
+    const [dial] = await pending;
+    const closed = once(dial,'close',{signal:AbortSignal.timeout(10000)});
+    await page.getByText('正在呼叫…',{exact:true}).waitFor();
+    const dialing = page.getByRole('dialog', {name:'语音通话'});
+    assert.equal(await dialing.locator('time').count(),0);
+    await dialing.screenshot({path:path.join(root,'dialing.png')});
+    await page.getByRole('button',{name:'取消连接'}).click();
+    await closed;
+    holdHandshake = false;
+    assert.equal(await page.evaluate(()=>window.voiceEvents.some(e=>e.type==='call.saved')),false);
+    assert.equal(requests.length,0);
+    console.log('PASS: Cancelling an unanswered call closes the socket without a timer, record or review.');
   }
   const framesBeforeCall = audioInputs;
+  const speechBeforeCall = speech.length;
+  const eventsBeforeCall = await page.evaluate(() => window.voiceEvents.length);
+  const callReadyBefore = await page.evaluate(() => window.voiceEvents.filter(e => e.type==='voice.ready').length);
   await page.evaluate(() => {
     navigator.mediaDevices.getUserMedia = async () => { throw new DOMException('Fixture has no microphone', 'NotFoundError'); };
   });
@@ -279,6 +337,12 @@ try {
   await page.getByText('麦克风暂不可用，正在重试…', { exact: true }).waitFor({ timeout: 60000 });
   await page.getByText('麦克风不可用，请检查输入设备', { exact: true }).waitFor();
   assert.equal(audioInputs, framesBeforeCall);
+  if (!external) {
+    const call = page.getByRole('dialog', { name: '语音通话' });
+    await call.getByText('Alice', { exact: true }).waitFor();
+    assert.equal(await call.getByRole('button', { name: '实时字幕' }).getAttribute('aria-pressed'), 'false');
+    assert.equal(speech.length, speechBeforeCall, 'Wait for a working microphone before greeting');
+  }
   await page.evaluate(() => {
     delete navigator.mediaDevices.getUserMedia;
     navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
@@ -286,17 +350,49 @@ try {
   await page.getByText('正在聆听', { exact: true }).waitFor({ timeout: 60000 });
   if (!external) {
     const [original] = wss.clients;
+    const greeting = await waitForGreeting(eventsBeforeCall, speechBeforeCall);
+    const call = page.getByRole('dialog', {name:'语音通话'});
+    const verifyLayout = () => call.evaluate(dialog => {
+      const title = dialog.querySelector('h2');
+      const box = dialog.getBoundingClientRect();
+      return title.scrollHeight <= title.clientHeight + 1 && box.top >= 0 && box.left >= 0 &&
+        box.bottom <= innerHeight && box.right <= innerWidth && dialog.scrollHeight <= dialog.clientHeight+1;
+    });
+    assert.ok(await verifyLayout(), 'The full name and all controls fit inside the call surface');
+    await call.screenshot({ path:path.join(root,'connected.png') });
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(320,460));
+    await page.waitForFunction(()=>innerWidth===320);
+    assert.ok(await verifyLayout(), 'Narrow call view has room for the full name and controls');
+    await call.screenshot({path:path.join(root,'narrow.png')});
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(900,720));
+    await page.waitForFunction(()=>innerWidth===900);
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await page.getByRole('button', { name: '实时字幕' }).click();
+    await call.getByText('Alice ' + greeting, { exact: true }).waitFor();
+    // The fixture starts hidden. Deliver the same blur event as an app switch.
+    await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+    assert.deepEqual(speech.slice(speechBeforeCall), [greeting]);
+    assert.equal(requests.length,0);
     await app.evaluate(() => { globalThis.blockMicrophone = true; });
     await page.getByText('收音暂缓，正在发送已录音频…', { exact: true }).waitFor({ timeout: 20000 });
     await app.evaluate(() => { globalThis.blockMicrophone = false; });
     await page.getByText('正在聆听', { exact: true }).waitFor();
+    assert.ok(await call.isVisible(), 'Losing focus keeps the expanded call open');
+    assert.ok(await call.getByText('Alice ' + greeting, { exact: true }).isVisible());
+    assert.equal(app.windows().length, 1, 'Losing focus must not create a compact window');
     assert.deepEqual([...wss.clients], [original]);
     console.log('PASS: Microphone backpressure clears on the same live connection.');
   }
   needTurn = true;
   await page.getByText('你：hello', { exact: true }).waitFor();
   await waitForReply('你好，实时语音已经连接。');
-  assert.equal(await page.locator('.voice-panel, .voice-popover').count(), 0);
+  if (!external) {
+    await page.getByRole('dialog').screenshot({ path:path.join(root,'captions.png') });
+    await page.getByRole('button', { name: '实时字幕' }).click();
+    assert.equal(await page.getByText('你：hello', {exact:true}).count(),0);
+    await page.getByRole('button', { name: '实时字幕' }).click();
+  }
   assert.ok(audioInputs > framesBeforeCall, 'AudioWorklet sends microphone PCM');
   await page.waitForFunction(() => window.audioStarted > 0 && window.activeAudio.size === 0);
   const [provider] = wss.clients;
@@ -337,6 +433,18 @@ try {
   const heldStarts = await page.evaluate(id => window.audioStartsByResponse[id], heldResponse);
   assert.ok(heldStarts > 0);
   const chatPost = response => response.url() === chatUrl && response.request().method() === 'POST';
+  let compact;
+  if (!external) {
+    const popup = app.waitForEvent('window', {timeout:10000});
+    await page.keyboard.press('Escape');
+    compact = await popup;
+    await compact.getByRole('button', {name:'返回通话'}).waitFor();
+    assert.equal(await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().some(w=>w.isAlwaysOnTop())), true);
+    await compact.screenshot({path:path.join(root,'compact.png')});
+    assert.equal(await page.getByRole('dialog').count(),0);
+    assert.equal(wss.clients.size,1);
+    console.log('PASS: The call minimizes into a separate, always-on-top Electron surface.');
+  }
   const sent = page.waitForResponse(chatPost);
   await page.getByRole('button', { name: '发送文字打断' }).click();
   const receipt = await sent;
@@ -374,7 +482,31 @@ try {
     console.log('PASS: Network matches upstream and both voice and text carry the other turn on the same call.');
   }
   assert.equal(await page.evaluate(id => window.audioStartsByResponse[id], heldResponse), heldStarts, 'Late audio cannot restart interrupted playback');
-  await page.getByRole('button', { name: '暂停收音', exact: true }).click();
+  await (compact || page).getByRole('button', { name: '暂停收音', exact: true }).click();
+  if (compact) {
+    await compact.getByRole('button', { name: '恢复收音', exact: true }).waitFor();
+    if (process.platform === 'win32') {
+      const panel = await app.evaluate(async ({ BrowserWindow }) => {
+        const windows = BrowserWindow.getAllWindows();
+        const shell = windows.find(w => !w.isAlwaysOnTop());
+        const popup = windows.find(w => w.isAlwaysOnTop());
+        shell.showInactive();
+        popup.focus();
+        shell.focus();
+        const pinned = !popup.isFocused() && popup.isVisible() && popup.isAlwaysOnTop();
+        await new Promise(resolve => {
+          shell.once('minimize', () => resolve());
+          shell.minimize();
+        });
+        return { pinned, minimized: shell.isMinimized(), visible: popup.isVisible() && !popup.isMinimized() };
+      });
+      assert.deepEqual(panel, { pinned: true, minimized: true, visible: true });
+      console.log('PASS: The full call survives focus loss and the pinned panel survives minimizing Desktop.');
+    }
+    await compact.getByRole('button', {name:'返回通话'}).click();
+    await page.getByRole('dialog', {name:'语音通话'}).waitFor();
+    assert.equal(await page.evaluate(() => window.voiceEvents.filter(e=>e.type==='voice.ready').length),callReadyBefore+1);
+  }
   await page.getByRole('button', { name: '恢复收音', exact: true }).waitFor();
   await page.getByRole('button', { name: '打断回复' }).click();
   const screenshot = await app.evaluate(async ({ BrowserWindow }) => {
@@ -410,13 +542,25 @@ try {
     assert.ok(history.messages.some(row => row.source === 'text-user' && row.content === '文字打断'));
     assert.ok(history.messages.some(row => row.source === 'agent-result' && row.replyId === forecast.replyId));
     assert.ok(!history.messages.some(row => row.replyId === 'voice:' + heldResponse));
+    const calls = history.messages.filter(row => row.voiceCall);
+    assert.equal(calls.length,1);
+    assert.ok(calls[0].voiceCall.durationMs > 0);
+    await page.evaluate(call=>window.showCall(call),calls[0].voiceCall);
+    const record=page.locator('details[data-voice-call]');
+    await record.locator('summary').click();
+    await record.getByText('你好，实时语音已经连接。', { exact: true }).waitFor();
+    assert.ok(!(await record.innerText()).includes('正在播报长回复'));
+    await record.locator('summary').click();
+    console.log('PASS: Hangup creates one expandable local record without unconfirmed speech.');
     console.log('PASS: Hanging up sends both sides of the call to the original Being for memory review.');
     const offset = await page.evaluate(() => window.voiceEvents.length);
+    const speechBeforeSecondCall = speech.length;
     await page.getByRole('button', { name: '开启语音通话' }).click();
     await page.getByText('正在聆听', { exact: true }).waitFor();
+    const previousGreeting = await waitForGreeting(offset, speechBeforeSecondCall);
     mode = taskQuestion; needTurn = true;
     const playingTask = await page.waitForFunction(from => {
-      const event = window.voiceEvents.slice(from).find(e => e.type === 'response.started' && e.origin === 'announcement');
+      const event = window.voiceEvents.slice(from).find(e => e.type === 'response.started' && e.origin === 'announcement' && e.taskIds?.length);
       if (event && [...window.activeAudio].some(source => source.voiceResponseId === event.responseId))
         return { taskId: event.taskIds[0], responseId: event.responseId };
     }, offset);
@@ -441,11 +585,20 @@ try {
     assert.ok(startsAtCancel > 0, 'The task was audibly in progress before the new turn');
 
     const readyCount = await page.evaluate(() => window.voiceEvents.filter(e => e.type === 'voice.ready').length);
+    const since = await page.evaluate(() => window.voiceState.call.connectedAt);
     [...wss.clients][0].terminate();
     await page.waitForFunction(count => window.voiceEvents.filter(e => e.type === 'voice.ready').length > count, readyCount);
+    assert.equal(await page.evaluate(() => window.voiceState.call.connectedAt), since);
     await page.getByRole('button', { name: '结束语音通话', exact: true }).click();
+    const eventsBeforeRedial = await page.evaluate(() => window.voiceEvents.length);
+    const speechBeforeRedial = speech.length;
     await page.getByRole('button', { name: '开启语音通话' }).click();
     await page.getByText('正在聆听', { exact: true }).waitFor();
+    const newGreeting = await waitForGreeting(eventsBeforeRedial, speechBeforeRedial);
+    assert.notEqual(newGreeting, previousGreeting, 'A quick redial gets a different greeting');
+    assert.ok(await page.evaluate(previous => window.voiceState.call.connectedAt > previous, since));
+    await page.getByRole('button', {name:'实时字幕'}).click();
+    await page.getByRole('dialog').getByText('Alice ' + newGreeting, { exact: true }).waitFor();
     const beforeNewTurn = await page.evaluate(() => window.voiceEvents.length);
     mode = '新的问题'; needTurn = true;
     await page.getByText('你：新的问题', { exact: true }).waitFor();

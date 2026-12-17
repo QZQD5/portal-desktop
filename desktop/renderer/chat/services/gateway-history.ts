@@ -167,8 +167,9 @@ export class GatewayHistory extends HistoryCache {
     }
   }
 
-  context(sceneId: string, limit = 50) {
-    return this.readScene(sceneId, Math.min(50, limit));
+  async context(sceneId: string, limit = 50) {
+    const messages = await this.readScene(sceneId, Math.min(50, limit));
+    return messages.filter((message) => !message.voiceCall);
   }
   async scenes(): Promise<SceneSummary[]> {
     await this.migrate();

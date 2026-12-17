@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sceneItems } from "../../desktop/renderer/chat/models/scenes";
-import { replyBubbles } from "../../desktop/renderer/chat/models/reply-bubbles";
+import { historyTargetBubble, replyBubbles } from "../../desktop/renderer/chat/models/reply-bubbles";
 import { ChatState, type Message } from "../../desktop/renderer/chat/models/chat";
 import { createChatRuntime } from "../support/scene-runtime";
 import { voiceMessages } from "../../desktop/renderer/chat/models/voice-messages";
@@ -537,6 +537,45 @@ describe("stream progress and persisted replies", () => {
         { historySeq: 10, text: "过程落库", persistedFrom: from, interim: true },
         { historySeq: 11, text: "终稿落库", persistedFrom: "final" },
       ]);
+    } finally { f.runtime.dispose(); }
+  });
+
+  it.each(['initial', 'refresh'])('collapses only the completed call’s own speech on %s', async phase => {
+    const f = fixture(), now = Date.now(), scene_id = 'desktop-test';
+    const meta = { scene_id, at: new Date(now).toISOString() };
+    const speech = { ...meta, sessionId: 'call-1', role: 'assistant', content: '语音回复', voiceKey: 'voice:response' };
+    const voiceCall = { sessionId: 'call-1', durationMs: 65000 };
+    const marker = { ...meta, seq: 6, role: 'system', type: 'marker', content: '', voiceCall };
+    f.history.push(
+      { ...meta, seq: 1, content: '问题', role: 'user', voiceKey: 'user:turn', sessionId: 'call-1' },
+      { ...speech, seq: 2 },
+      { ...meta, seq: 3, content: '问题', role: 'user', at: new Date(now - 300).toISOString() },
+      { ...meta, seq: 4, content: '任务结果', role: 'assistant', voiceKey: 'agent:job', at: new Date(now - 200).toISOString() },
+      { ...speech, seq: 5, sessionId: 'other', voiceKey: 'voice:other' },
+    );
+    try {
+      if (phase === 'initial') f.history.push(marker);
+      await f.runtime.start();
+      if (phase === 'refresh') {
+        f.history.push(marker);
+        await f.runtime.refreshHistory();
+      }
+      const rows = voiceMessages(f.state.items, {
+        state: 'stopped', muted: false, error: '', transcript: '', task: '',
+        presentation: { since: now - 65000, sceneId: scene_id, messages: [
+          { key: 'voice:response', text: '旧口播', at: now, visible: true, streaming: false },
+          { key: 'voice:draft', text: '半句话', at: now, visible: true, streaming: true },
+          { key: 'agent:job', text: '任务口播', at: now - 200, visible: true, streaming: false },
+        ] },
+      });
+      expect(rows).toMatchObject([
+        { kind: 'message', historySeq: 3, text: '问题' },
+        { kind: 'message', historySeq: 4, text: '任务结果' },
+        { kind: 'message', historySeq: 5, text: '语音回复' },
+        { kind: 'separator', historySeq: 6, voiceCall },
+      ]);
+      expect(voiceMessages(f.state.items, null).map(item => item.kind !== 'run' && item.historySeq)).toEqual([3,4,5,6]);
+      expect(historyTargetBubble(f.state.items, rows, 1)).toBe(rows[3]);
     } finally { f.runtime.dispose(); }
   });
 

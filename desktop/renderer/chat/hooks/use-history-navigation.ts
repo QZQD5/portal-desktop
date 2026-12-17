@@ -66,6 +66,10 @@ export function useHistoryNavigation(
       historyWindow.reveal(message.id);
       return;
     }
+    if (message.kind === 'separator') {
+      const call = target.querySelector('details');
+      if (call) call.open = true;
+    }
     target.scrollIntoView({ block: 'center', behavior: 'instant' });
     setHighlighted(message.id);
     pendingReveal.current = null;

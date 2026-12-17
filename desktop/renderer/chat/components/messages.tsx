@@ -40,6 +40,7 @@ import { CopyMessage } from '../../shared/components/copy-message';
 
 import { ChatActivity, HistoricalSubagentActivity } from '../../shared/components/chat-activity';
 import { ChatStatusRow } from '../../shared/components/chat-status-row';
+import { VoiceCallRecord } from './voice-call-record';
 
 import { composerWorkReferences } from '../services/composer-command-context';
 import type { ChatBridge } from '../services/bridge';
@@ -347,6 +348,24 @@ export function ChatMessages({
         <time className="message-time-divider" dateTime={new Date(groupTime).toISOString()}>
           {messageTimeLabel(groupTime)}
         </time>
+      );
+    if (item.kind === 'separator' && item.voiceCall && item.sceneId)
+      return (
+        <div
+          key={item.id}
+          ref={(element) => {
+            if (element) messageElements.current.set(item.id, element);
+            else messageElements.current.delete(item.id);
+          }}
+        >
+          <VoiceCallRecord
+            endpoint={historyEndpoint}
+            sceneId={item.sceneId}
+            call={item.voiceCall}
+            at={item.createdAt}
+            name={state.name}
+          />
+        </div>
       );
     if (item.kind === 'separator' && item.stopMarker)
       return <ChatStatusRow key={item.id} title={activityText('stopped')} tone="stopped" />;

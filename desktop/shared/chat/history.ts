@@ -1,5 +1,17 @@
 import type { HomeState } from '../home/api';
 
+export interface VoiceCallRecord {
+  sessionId: string;
+  durationMs: number;
+}
+
+export interface VoiceCallLine {
+  seq: number;
+  role: 'user' | 'assistant';
+  content: string;
+  interrupted: boolean;
+}
+
 export const DEFAULT_CHAT_HISTORY_LIMIT = 100;
 export const MAX_CHAT_HISTORY_LIMIT = 1000;
 export const CHAT_HISTORY_LIMIT_KEY = 'beings:chat-history-limit';

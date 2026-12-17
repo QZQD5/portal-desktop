@@ -102,14 +102,19 @@ export function placeReplyActivity(items: ChatItem[]): ChatItem[] {
 }
 
 /** A durable fragment may be displayed inside a combined reply bubble. */
-export function historyTargetBubble(
-  items: ChatItem[],
-  timeline: ChatItem[],
-  seq: number,
-): Message | undefined {
+export function historyTargetBubble(items: ChatItem[], timeline: ChatItem[], seq: number) {
   const source = items.find(
     (item): item is Message => item.kind === 'message' && item.historySeq === seq,
   );
+  if (source?.voiceSessionId) {
+    const call = timeline.find(
+      (item) =>
+        item.kind === 'separator' &&
+        item.voiceCall?.sessionId === source.voiceSessionId &&
+        item.sceneId === source.sceneId,
+    );
+    if (call) return call;
+  }
   return (
     source &&
     timeline.find(
