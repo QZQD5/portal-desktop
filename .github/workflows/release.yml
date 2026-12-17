@@ -21,6 +21,7 @@ jobs:
       commit: ${{ steps.source.outputs.commit }}
       publish: ${{ steps.source.outputs.publish }}
       test_suffix: ${{ steps.source.outputs.test_suffix }}
+      targets: ${{ steps.validate.outputs.targets }}
     steps:
       - name: Resolve the tag and original commit
         id: source
@@ -33,9 +34,13 @@ jobs:
           tag=$GITHUB_REF_NAME
           commit=$GITHUB_SHA
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
-            gh run view "$SOURCE_RUN" --json headBranch,headSha,workflowName,event,jobs > "$RUNNER_TEMP/source.json"
-            jq -e '.event == "push" and .workflowName == "Build paired client release" and any(.jobs[]; .name == "preflight" and .conclusion == "success")' "$RUNNER_TEMP/source.json" >/dev/null
+            [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]] || exit 1
+            workflow_id=$(gh api "repos/$GH_REPO/actions/workflows/release.yml" --jq .id)
+            gh run view "$SOURCE_RUN" --json headBranch,headSha,workflowDatabaseId,event,jobs > "$RUNNER_TEMP/source.json"
+            jq -e --argjson workflow "$workflow_id" '
+              .workflowDatabaseId == $workflow and .event == "push" and
+              any(.jobs[]; .name == "preflight" and .conclusion == "success")
+            ' "$RUNNER_TEMP/source.json" >/dev/null
             tag=$(jq -r .headBranch "$RUNNER_TEMP/source.json")
             commit=$(jq -r .headSha "$RUNNER_TEMP/source.json")
           fi
@@ -49,10 +54,12 @@ jobs:
             echo '::error title=Invalid version tag::Use vX.Y.Z for a release or X.Y.Z-test[.N] for a test build.'
             exit 1
           fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
-          echo "publish=$publish" >> "$GITHUB_OUTPUT"
-          echo "test_suffix=$test_suffix" >> "$GITHUB_OUTPUT"
+          {
+            echo "tag=$tag"
+            echo "commit=$commit"
+            echo "publish=$publish"
+            echo "test_suffix=$test_suffix"
+          } >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           ref: refs/tags/${{ steps.source.outputs.tag }}
@@ -61,6 +68,7 @@ jobs:
         with:
           node-version: '22'
       - name: Validate the version and refuse published or moved tags
+        id: validate
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -89,18 +97,24 @@ jobs:
             echo "::error title=Duplicate release::$VERSION_TAG already has a GitHub Release; publish a new version instead"
             exit 1
           fi
-  build:
+          jq -r '"targets=\(tojson)"' scripts/release-targets.json >> "$GITHUB_OUTPUT"
+  checks:
     needs: preflight
+    uses: ./.github/workflows/checks.yml
+    with:
+      ref: ${{ needs.preflight.outputs.commit }}
+  build:
+    name: build (${{ matrix.target }})
+    needs: [preflight, checks]
     defaults:
       run:
         working-directory: client
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, macos-15-intel, windows-latest]
-    # Keep the original job/artifact IDs used by staging and publication retries.
-    runs-on: ${{ matrix.os == 'macos-14' && 'macos-15' || matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 120 || matrix.os == 'macos-15-intel' && 60 || 45 }}
+        include: ${{ fromJSON(needs.preflight.outputs.targets) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
     env:
       PORTAL_DESKTOP_UPDATE_REPOSITORY: ${{ vars.PORTAL_DESKTOP_UPDATE_REPOSITORY || github.repository }}
     steps:
@@ -110,11 +124,14 @@ jobs:
           path: client
           persist-credentials: false
           submodules: recursive
+      - uses: pnpm/action-setup@v5
+        with:
+          package_json_file: client/package.json
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: npm
-          cache-dependency-path: client/package-lock.json
+          cache: pnpm
+          cache-dependency-path: client/pnpm-lock.yaml
       - uses: dtolnay/rust-toolchain@stable
       - name: Import Apple Developer ID certificate (same secrets as Heart Portal)
         if: runner.os == 'macOS'
@@ -139,7 +156,7 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           echo "PORTAL_DESKTOP_MAC_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
-      - run: npm ci
+      - run: pnpm install --frozen-lockfile
       - name: Cache patched Windows Node build
         id: task-node-cache
         if: runner.os == 'Windows'
@@ -149,8 +166,8 @@ jobs:
             client/output/node-*/node.exe
             client/output/node-*/node.sha256
           key: windows-task-node-${{ hashFiles('client/scripts/portal-runtime/lock.json', 'client/scripts/portal-runtime/libuv-appcontainer.patch', 'client/scripts/portal-runtime/build-windows-node.mjs') }}
-      - run: npm run typecheck
-      - run: npm run make
+      - run: pnpm run typecheck
+      - run: pnpm run make
         env:
           PORTAL_DESKTOP_TEST_SUFFIX: ${{ needs.preflight.outputs.test_suffix }}
       - name: Save completed Windows Node build
@@ -163,18 +180,19 @@ jobs:
           key: ${{ steps.task-node-cache.outputs.cache-primary-key }}
       - name: Verify isolated Windows Python and Node task workflows
         if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          node tests/windows-sandbox-cancellation-native.mjs
+          node tests/windows/windows-sandbox-cancellation-native.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm run test:portal-permissions
-      - run: npm test
-      - run: npm run test:work-fallback
-      - run: npm run test:work-plugin-install
+          node tests/portal/portal-permissions-native.mjs
+      - run: pnpm test
+      - run: node tests/work/work-electron.mjs --work-fallback
+      - run: node tests/work/work-plugin-install-electron.mjs
       - name: Verify native Windows credential and task registration
         if: runner.os == 'Windows'
         env:
           PORTAL_DESKTOP_NATIVE_UPGRADE_TESTS: '1'
-        run: npx vitest run tests/background-native.test.ts
+        run: pnpm exec vitest run tests/portal/background-native.test.ts
       - run: cargo test --manifest-path heart-portal/Cargo.toml --locked -- --test-threads=1
         env:
           HEART_PORTAL_RUNTIME_DIR: ${{ github.workspace }}/client/resources/portal-runtime
@@ -182,25 +200,29 @@ jobs:
         if: runner.os == 'Windows'
         env:
           PORTAL_DESKTOP_NATIVE_UPGRADE_TESTS: '1'
-        run: npx vitest run tests/runtime-update-native.test.ts
+        run: pnpm exec vitest run tests/updates/runtime-update-native.test.ts
       - name: Verify packaged resources, PDF image decoders and cloud computer frame
-        run: node tests/packaged-resources.mjs
+        run: node tests/updates/packaged-resources.mjs
       - name: Verify packaged Node runtime and plugin host without system Node
-        run: npm run test:packaged-runtime
+        run: node tests/updates/packaged-runtime.mjs
       - name: Verify subagent with the bundled Portal runtime
         if: runner.os == 'macOS'
-        run: npm run test:subagent-runtime
+        run: |
+          pnpm run test:subagent-runtime
+          pnpm run test:subagent-runtime --work-default-directory
       - name: Verify cloud viewer resources inside ASAR
         if: runner.os == 'macOS'
-        run: node tests/home-viewer-electron.mjs --packaged
+        run: node tests/home/home-viewer-electron.mjs --packaged
       - name: Verify interrupted upgrade recovery and installer retry
-        run: node tests/update-recovery-electron.mjs
+        run: node tests/updates/update-recovery-electron.mjs
       - name: Verify signed macOS DMG installation and Release ZIP upgrade preflight
         if: runner.os == 'macOS'
-        run: npm run test:macos-package
+        env:
+          PORTAL_DESKTOP_MAC_PACKAGE_TESTS: '1'
+        run: pnpm test tests/updates/macos-package.test.ts
       - name: Verify signed macOS client replacement and relaunch
         if: runner.os == 'macOS'
-        run: npm run test:macos-upgrade
+        run: node tests/updates/macos-upgrade-e2e.mjs
       - name: Clean up Apple signing material
         if: runner.os == 'macOS' && always()
         run: |
@@ -217,7 +239,7 @@ jobs:
         shell: powershell
         env:
           PORTAL_DESKTOP_REQUIRE_HISTORICAL_BASELINE: ${{ needs.preflight.outputs.publish == 'true' && '1' || '0' }}
-        run: npm run test:windows-upgrade
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-windows-upgrade.ps1
       - name: Upload Windows installer diagnostics
         if: runner.os == 'Windows' && always()
         uses: actions/upload-artifact@v4
@@ -230,7 +252,7 @@ jobs:
         uses: actions/upload-artifact@v4
         if: needs.preflight.outputs.publish == 'true'
         with:
-          name: portal-desktop-${{ matrix.os }}
+          name: portal-desktop-${{ matrix.target }}
           path: |
             client/out/make/
             client/resources/runtime-bundle.json
@@ -255,6 +277,7 @@ jobs:
   publish:
     needs: [preflight, build]
     if: needs.preflight.outputs.publish == 'true'
+    concurrency: paired-release-${{ needs.preflight.outputs.tag }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -270,20 +293,31 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+          pattern: portal-desktop-*
       - name: Validate all three platform packages and stage checksums
-        run: node scripts/stage-release.mjs artifacts release "$(node -p 'require("./package.json").version')"
-      - name: Publish the complete paired release
+        run: node scripts/stage-release.mjs artifacts release "$(node -p 'require("./package.json").version')" target
+      - name: Prepare the draft and publish when complete
         env:
           RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+          WINDOWS_REVIEWER: ${{ vars.PORTAL_DESKTOP_WINDOWS_RELEASE_USER_ID }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "$RELEASE_TAG" --verify-tag --draft --title "Portal Desktop $RELEASE_TAG" --notes-file desktop/RELEASE_NOTES.md
+          set -euo pipefail
+          if [[ -n "$WINDOWS_REVIEWER" ]] && gh release view "$RELEASE_TAG" --json isDraft,isPrerelease > draft.json; then
+            jq -e '.isDraft and (.isPrerelease | not)' draft.json >/dev/null
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --draft --title "Portal Desktop $RELEASE_TAG" --notes-file desktop/RELEASE_NOTES.md
+          fi
+          if [[ -n "$WINDOWS_REVIEWER" ]]; then
+            echo "Draft ready for reviewed Windows packages. Build run $GITHUB_RUN_ID." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           gh release upload "$RELEASE_TAG" release/*
           gh release edit "$RELEASE_TAG" --draft=false --latest
   changelog:
     needs: [preflight, build, publish]
-    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.preflight.outputs.publish == 'false' || needs.publish.result == 'success') }}
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.preflight.outputs.publish == 'false' || (needs.publish.result == 'success' && vars.PORTAL_DESKTOP_WINDOWS_RELEASE_USER_ID == '')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

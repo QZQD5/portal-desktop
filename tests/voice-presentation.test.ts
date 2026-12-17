@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { VoiceActivity, VoiceControl } from '../desktop/renderer/voice/control';
 import { VoicePresentationStream } from '../desktop/renderer/voice/presentation';
 import { voiceMessages } from '../desktop/renderer/chat/models/voice-messages';
-import { normalizeHistoryRows } from '../desktop/renderer/chat/services/history-cache';
+import { normalizeHistoryRows } from '../desktop/renderer/chat/history/history-cache';
 import { isVoiceState, type VoicePresentation, type VoiceState } from '../desktop/shared/voice';
 import type { Message } from '../desktop/renderer/chat/models/chat';
 

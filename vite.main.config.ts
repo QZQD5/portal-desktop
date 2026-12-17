@@ -3,10 +3,12 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { voiceInstructions } from './scripts/voice-instructions';
 import { useDevHome } from './scripts/home-environment.mjs';
+import { viteLicenses } from './scripts/third-party-licenses.mjs';
 let revision = 'local';
 try { revision = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim(); } catch { /* Source archive. */ }
 
 export default defineConfig(({ command }) => ({
+  plugins: [viteLicenses('MAIN-LICENSES.txt')],
   define: {
     PORTAL_VOICE_INSTRUCTIONS: JSON.stringify(voiceInstructions),
     PORTAL_DESKTOP_HOME_DEV: JSON.stringify(useDevHome(command === 'serve')),

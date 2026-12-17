@@ -3,7 +3,7 @@ import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 export async function runWorkPluginTakeover({ page, bookModel, callWork, tasks, details, network, output, projectDirectory }) {
-  const chat = page.frameLocator('#chat-frame');
+  const chat = page.locator('#chat-frame');
   const plugin = page.frameLocator('iframe.plugin-frame');
   const rail = page.locator('#rail-work-trigger');
   const entry = id => plugin.locator(`[data-entry="${id}"]`);
@@ -30,7 +30,7 @@ export async function runWorkPluginTakeover({ page, bookModel, callWork, tasks, 
   await page.evaluate(() => window.workApp.closePlace());
   await page.locator('iframe.plugin-frame').waitFor({ state: 'detached' });
 
-  const source = '/work 准备事项接管验收';
+  const source = '/work /doc 准备事项接管验收';
   let item;
   bookModel.respond = async request => {
     const sourceRef = /事项消息标识 ([0-9a-f-]{36})/.exec(request)?.[1];
@@ -53,18 +53,23 @@ export async function runWorkPluginTakeover({ page, bookModel, callWork, tasks, 
   };
   await send('这个任务现在做到哪里？');
   await chat.getByText('已读取右侧任务。', { exact: true }).waitFor();
-  assert(contextText.includes('@work ' + item.id));
-  await chat.locator('body').evaluate(() => {
+  assert(contextText.includes('task.get id=' + item.id));
+  await page.evaluate(() => {
     window.workContexts = [];
-    window.addEventListener('message', event => {
-      if (event.data?.type === 'beings:work-view') window.workContexts.push(event.data.href);
-    });
+    const send = window.workApp.post;
+    window.workApp.post = message => {
+      if (message.type === 'beings:work-view') window.workContexts.push(message.href);
+      send(message);
+    };
   });
   const splitToggle = page.locator('#toggle-split-chat');
   await splitToggle.click();
-  const chatFrame = page.frames().find(frame => frame.url().startsWith('beings://chat/'));
+  const chatFrame = page.mainFrame();
   await chatFrame.waitForFunction(() => window.workContexts.at(-1) === '');
   await splitToggle.click();
+  // The chat frame loses the Work reference when hidden. Wait for the current
+  // item to be restored before navigating back through the resized plugin.
+  await chatFrame.waitForFunction(id => window.workContexts.at(-1) === `beings://work/${id}#read`, item.id);
   const sourceResponse = page.waitForResponse(row => row.url() === `beings://desktop/api/work/items/${item.id}?view=source`);
   await entry(item.id).getByRole('button', { name: '返回来源消息' }).click();
   assert.deepEqual(await (await sourceResponse).json(), { sceneId: 'scene-main', seq: 1 });
@@ -91,8 +96,16 @@ export async function runWorkPluginTakeover({ page, bookModel, callWork, tasks, 
   await page.frameLocator('iframe[title="HTML 文件预览"]').getByRole('heading', { name: '事项归档预览' }).waitFor();
   await page.screenshot({ path: path.join(output, 'work-plugin-takeover.png'), animations: 'disabled' });
   await page.getByRole('button', { name: '关闭文件预览', exact: true }).click();
+  await page.locator('iframe[title="HTML 文件预览"]').waitFor({ state: 'detached' });
 
-  await nav.getByRole('button', { name: '导入 / 同步', exact: true }).click();
+  // Closing the preview resizes the plugin frame. Use keyboard navigation
+  // while its pointer coordinates are changing and verify the actual read.
+  const [catalog] = await Promise.all([
+    page.waitForResponse(row => row.url().endsWith('/api/work/imports?view=overview') && row.request().method() === 'GET'),
+    nav.getByRole('button', { name: '导入 / 同步', exact: true }).press('Enter'),
+  ]);
+  assert.equal(catalog.status(), 200);
+  assert((await catalog.json()).sessions.some(session => session.id === 'agent_codex_history'));
   await plugin.getByRole('checkbox', { name: /长会话性能检查/ }).check();
   const importResponse = page.waitForResponse(row => row.url().includes('/api/work/imports?view=overview') && row.request().method() === 'PATCH');
   await plugin.getByRole('button', { name: '同步所选内容', exact: true }).click();
@@ -117,7 +130,8 @@ export async function runWorkPluginTakeover({ page, bookModel, callWork, tasks, 
   await send('/work 查看内置事项');
   await page.getByRole('region', { name: '任务列表', exact: true }).waitFor();
   await link.click();
-  await chat.getByRole('button', { name: '在事项中打开', exact: true }).click();
+  await chat.getByRole('dialog', { name: '任务小窗' }).getByRole('button', { name: '打开交付与验收' }).click();
+  await page.waitForFunction(id => window.workApp.work.deliveryResultId === id, runId);
   await page.getByRole('heading', { name: item.title, exact: true }).first().waitFor();
   await enable(true);
   await entry(item.id).getByRole('button', { name: '返回来源消息' }).waitFor();

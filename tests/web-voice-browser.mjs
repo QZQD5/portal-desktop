@@ -12,7 +12,9 @@ const local = { host: "127.0.0.1", port: 0 };
 let dev, packaged, browser, origin;
 try {
   if (process.argv.includes("--dev")) {
-    dev = await (await createServer({ configFile: "vite.web.config.mjs", server: local })).listen();
+    dev = await (await createServer({
+      configFile: "vite.web.config.mjs", server: { ...local, hmr: false, watch: null },
+    })).listen();
     origin = `http://127.0.0.1:${dev.httpServer.address().port}`;
   } else {
     packaged = spawn(process.execPath, ["out/web/server.mjs"], {
@@ -26,7 +28,7 @@ try {
   }
   browser = await chromium.launch({ channel: "chrome", headless: true,
     args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"] });
-  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
+  const page = await browser.newPage({ locale: "zh-CN", viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
     permissions: ["microphone"] });
   const failures = [];
   page.on("console", msg => { if (msg.type() === "error") failures.push(msg.text()); });
@@ -103,7 +105,7 @@ try {
   const waitForHangup = () => Promise.race([disconnected,
     delay(10000, undefined, { ref: false }).then(() => { throw new Error("Foreground call failed to close"); })]);
   await dictate.waitFor();
-  const chat = page.frames().find(child => new URL(child.url()).pathname.endsWith("/chat.html"));
+  const chat = page.frames().find(child => new URL(child.url()).pathname.endsWith("/conversation.html"));
   assert.equal(connections, 0, "Dictation is available before any voice session");
   await chat.evaluate(() => { window.fixtureDelayPermission = true; });
   await dictate.click();
@@ -130,6 +132,17 @@ try {
     console.error(await frame.locator("body").innerText(), failures);
     throw error;
   });
+  // A stale message from the host cannot hang up this frame's call. A language
+  // change from another document updates the controls without redialling.
+  await page.evaluate(() => {
+    const chat = document.querySelector('iframe').contentWindow;
+    chat.postMessage({ type: "beings:web-voice-stop", revision: "previous" }, location.origin);
+    localStorage.setItem("town.language", "en");
+  });
+  await frame.getByRole("button", { name: "Pause microphone" }).waitFor();
+  await page.evaluate(() => localStorage.setItem("town.language", "zh"));
+  await frame.getByRole("button", { name: "暂停收音" }).waitFor();
+  assert.equal(connections, 2, "The same call survives a language change");
   const start = Date.now();
   while (audioFrames === framesBeforeCall && Date.now() - start < 12000) await new Promise(resolve => setTimeout(resolve, 100));
   assert.ok(audioFrames > framesBeforeCall, "Microphone PCM reached the provider over the foreground voice connection");

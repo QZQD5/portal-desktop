@@ -19,6 +19,10 @@ export async function runSessionRuns({ app, page, callWork, tasks, details, rece
   await more.click();
   await page.getByRole('dialog', { name: '更多事项操作' }).getByRole('button', { name: '执行记录', exact: true }).click();
   await view.getByRole('button', { name: /整理社区志愿者的联系清单/ }).waitFor();
+  if (!baseline) {
+    const tools = page.getByRole('group', { name: '当前页面工具栏', exact: true }).getByRole('group', { name: '执行记录工具栏', exact: true });
+    assert.equal(await tools.getByRole('button', { name: '搜索会话', exact: true }).count(), 0);
+  }
   const capture = name => page.screenshot({ path: path.join(folder, name + '.png'), animations: 'disabled' });
   await capture(baseline ? 'before-list' : 'after-list');
   await view.getByRole('button', { name: /整理社区志愿者的联系清单/ }).click();
@@ -37,7 +41,9 @@ export async function runSessionRuns({ app, page, callWork, tasks, details, rece
   const bRow = view.getByRole('button', { name: /核对桌面客户端的导出文件/ });
   const back = page.getByRole('button', { name: '返回上一页', exact: true });
   const refresh = page.getByRole('button', { name: '刷新会话状态', exact: true });
-  const search = view.getByRole('searchbox', { name: '搜索会话' });
+  const sidebar = page.getByRole('complementary', { name: '事项导航', exact: true });
+  const search = sidebar.getByRole('searchbox', { name: '搜索事项' });
+  const searchSessions = sidebar.getByRole('region', { name: '匹配执行会话' });
   const refreshStatus = async text => {
     await refresh.click();
     await status.getByText(text, { exact: true }).waitFor();
@@ -48,18 +54,21 @@ export async function runSessionRuns({ app, page, callWork, tasks, details, rece
   await capture('after-session');
 
   await back.click();
+  if (!await sidebar.isVisible()) await page.getByRole('button', { name: '展开事项侧栏', exact: true }).click();
+  await sidebar.getByRole('button', { name: '搜索', exact: true }).click();
   await search.fill('志愿者');
-  await aRow.click();
+  await searchSessions.getByRole('button', { name: '整理社区志愿者的联系清单', exact: true }).click();
   await composer.fill('A 先按服务时段整理。');
-  const chatDraft = page.frameLocator('#chat-frame').locator('#input');
+  const chatDraft = page.locator('#chat-frame').locator('#input');
   await mainChat.click();
   await chatDraft.fill('这是主对话中的独立草稿');
   assert.equal(await composer.innerText(), 'A 先按服务时段整理。');
   await capture('shared-chat-drafts');
   await mainChat.click();
   await back.click();
+  if (!await sidebar.isVisible()) await page.getByRole('button', { name: '展开事项侧栏', exact: true }).click();
   assert.equal(await search.inputValue(), '志愿者');
-  assert.equal(await bRow.count(), 0);
+  assert.equal(await searchSessions.getByRole('button', { name: /核对桌面客户端的导出文件/ }).count(), 0);
   await search.fill('');
   await bRow.click();
   await composer.fill('B 请保留原格式。');
@@ -89,6 +98,19 @@ export async function runSessionRuns({ app, page, callWork, tasks, details, rece
   await capture('stop-confirmation');
   await confirmation.getByRole('button', { name: '继续运行', exact: true }).click();
   assert.equal(writes().length, 1);
+  sessionRunFixture.rejectStop = true;
+  await stop.click();
+  const rejected = page.waitForResponse(response => response.url() === 'beings://desktop/api/subagent/tasks/' + extra.id + '/cancel'
+    && response.request().method() === 'POST');
+  await confirmation.getByRole('button', { name: '确认停止', exact: true }).click();
+  const response = await rejected;
+  assert.equal(response.status(), 409);
+  assert.match(response.headers()['content-type'], /text\/plain/);
+  assert.equal(await response.text(), '本轮暂时无法停止');
+  await view.getByText('等待停止回执', { exact: true }).waitFor({ state: 'hidden' });
+  await status.getByText('执行中', { exact: true }).waitFor();
+  assert.equal(writes().length, 2);
+  sessionRunFixture.rejectStop = false;
   await stop.click();
   await confirmation.getByRole('button', { name: '确认停止', exact: true }).click();
   await view.getByText('等待停止回执', { exact: true }).waitFor();
@@ -99,8 +121,9 @@ export async function runSessionRuns({ app, page, callWork, tasks, details, rece
   Object.assign(extra, { status: 'cancelled', endedAt: Date.now() });
   await refreshStatus('已取消');
   assert.equal(tasks.find(row => row.id === 'sub_active').status, 'running');
-  assert.equal(writes().filter(row => row.path.endsWith('/cancel')).length, 1);
-  console.log('PASS 停止仅发送到目标 Run；收到请求回执后继续核对，B 维持执行');
+  assert.deepEqual(writes().filter(row => row.path.endsWith('/cancel')).map(row => row.path),
+    Array(2).fill('/api/subagent/tasks/' + extra.id + '/cancel'));
+  console.log('PASS 停止被拒后可手动重试，收到请求回执后继续核对，B 维持执行');
 
   await back.click();
   await bRow.click();
@@ -115,7 +138,7 @@ export async function runSessionRuns({ app, page, callWork, tasks, details, rece
   sessionRunFixture.offline = false;
   await refreshStatus('执行中');
   assert.equal(await composer.innerText(), 'B 请保留原格式。');
-  assert.equal(writes().length, 2);
+  assert.equal(writes().length, 3);
   await page.setViewportSize({ width: 1440, height: 860 });
   await back.click();
   await view.getByRole('button', { name: /检查模型连接与响应/ }).click();
@@ -141,8 +164,8 @@ export async function runSessionRuns({ app, page, callWork, tasks, details, rece
   await back.click();
   const before = await callWork('goals');
   const projectsBefore = await callWork('projects');
-  await more.click();
-  await page.getByRole('dialog', { name: '更多事项操作' }).getByRole('button', { name: '新建执行会话', exact: true }).click();
+  await page.getByRole('button', { name: '执行记录操作', exact: true }).click();
+  await page.getByRole('menu', { name: '执行记录操作', exact: true }).getByRole('menuitem', { name: '新建执行会话', exact: true }).click();
   await page.getByRole('heading', { name: '新建执行会话', exact: true }).waitFor();
   await composer.fill('为读书会整理三条讨论问题');
   const launched = page.waitForResponse(response => response.url().endsWith('/api/subagent/tasks') && response.request().method() === 'POST');
@@ -165,8 +188,8 @@ export async function runSessionRuns({ app, page, callWork, tasks, details, rece
   const second = await callWork('run', { item_id: item.id, request_id: 'session-history-second', instruction: '补充志愿分工' });
   assert.notEqual(first.task_id, second.task_id);
   await page.evaluate(id => window.workApp.work.select(id), item.id);
-  await more.click();
-  await page.getByRole('dialog', { name: '更多事项操作' }).getByRole('button', { name: '查看任务的执行会话' }).click();
+  await page.getByRole('button', { name: '任务操作', exact: true }).click();
+  await page.getByRole('menu', { name: '任务操作', exact: true }).getByRole('menuitem', { name: '查看任务的执行会话', exact: true }).click();
   await page.getByRole('button', { name: '返回任务详情', exact: true }).waitFor();
   const sessions = view.getByRole('button', { name: /整理活动资料/ });
   assert.equal(await sessions.count(), 2);

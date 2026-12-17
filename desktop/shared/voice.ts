@@ -1,7 +1,9 @@
+import { t } from './locales/voice';
 export type VoiceEvent = { type: string; [key: string]: unknown };
+// i18n-data: Chinese preview audio sample.
 export const VOICE_CLONE_PREVIEW_TEXT = '你好，这是我的通话音色。很高兴和你聊天。';
 export const DEFAULT_CALL_VOICE = 'zh_female_vv_uranus_bigtts';
-// Volcengine's S2S full-duplex speaker catalog: https://www.volcengine.com/docs/6561/1257544
+// i18n-data: Volcengine's full-duplex speaker catalog, https://www.volcengine.com/docs/6561/1257544
 export const VOICE_PRESETS = [
   { id: DEFAULT_CALL_VOICE, name: '灵动女声', group: '日常交谈' },
   { id: 'zh_female_xiaohe_uranus_bigtts', name: '亲切聊天女声', group: '日常交谈' },
@@ -44,8 +46,9 @@ export const VOICE_PRESETS = [
   { id: 'zh_male_aojiaobazong_uranus_bigtts', name: '傲娇总裁男声', group: '角色音色' },
   { id: 'zh_male_sunwukong_uranus_bigtts', name: '顽皮灵猴男声', group: '角色音色' },
 ] as const;
+// i18n-data: Sophon speaker identifiers and names.
 export const SOPHON_VOICE_PRESETS = [
-  ...VOICE_PRESETS.map(preset => ({ ...preset, id: 'v_' + preset.id.toLowerCase() })),
+  ...VOICE_PRESETS.map((preset) => ({ ...preset, id: 'v_' + preset.id.toLowerCase() })),
   { id: 'chelsie', name: '自然女声', group: 'Sophon 原生' },
   { id: 'chelsie_zh', name: '中文女声', group: 'Sophon 原生' },
 ] as const;
@@ -59,11 +62,21 @@ export interface VoiceSpeakerPreferences extends VoiceTone {
   sophon?: VoiceTone;
   readonly sophonKeyConfigured?: boolean;
 }
-export type VoiceSpeakerUpdate = Partial<Omit<VoiceSpeakerPreferences, 'sophonKeyConfigured'>> | string;
+export type VoiceSpeakerUpdate =
+  Partial<Omit<VoiceSpeakerPreferences, 'sophonKeyConfigured'>> | string;
 export const VOICE_ADJUSTMENT_MIN = -50;
 export const VOICE_ADJUSTMENT_MAX = 100;
-export const DEFAULT_VOICE_PREFERENCES: VoiceSpeakerPreferences = { selectedId: DEFAULT_CALL_VOICE, speed: 0, loudness: 0 };
-export const DEFAULT_SOPHON_VOICE: VoiceTone = { selectedId: 'v_zh_female_peiqi_uranus_bigtts', speed: 0, loudness: 0 };
+export const DEFAULT_VOICE_PREFERENCES: VoiceSpeakerPreferences = {
+  selectedId: DEFAULT_CALL_VOICE,
+  speed: 0,
+  loudness: 0,
+};
+export const DEFAULT_SOPHON_VOICE: VoiceTone = {
+  selectedId: 'v_zh_female_peiqi_uranus_bigtts',
+  speed: 0,
+  loudness: 0,
+};
+// i18n-data: Chinese preview audio sample.
 export const VOICE_PREVIEW_TEXT = '你好，很高兴和你聊天。今天想从哪里开始？';
 export function sophonPreviewRequest({ selectedId }: Pick<VoiceTone, 'selectedId'>) {
   return { input: VOICE_PREVIEW_TEXT, voice: selectedId, response_format: 'wav' };
@@ -87,7 +100,8 @@ export function voiceSessionRequest(
   };
 }
 export interface VoiceAttribution {
-  source?: 'voice-user' | 'voice-assistant' | 'agent-result' | 'text-user' | 'text-being' | 'client';
+  source?:
+    'voice-user' | 'voice-assistant' | 'agent-result' | 'text-user' | 'text-being' | 'client';
   replyId?: string;
   spokenText?: string;
   speechSource?: 'client' | 'being-summary' | 'client-excerpt';
@@ -110,13 +124,38 @@ export interface VoiceHistoryMessage extends Omit<VoiceAttribution, 'source'> {
 /** Keep the final receipt pending if playback changes while the request is in flight. */
 export function voiceHistorySnapshot(rows: readonly VoiceHistoryMessage[]) {
   const seqs: number[] = [];
-  const messages = rows.map(({ seq, voicePending, role, content, source, replyId, spokenText, speechSource,
-    playbackStatus, playbackReason, playbackStarted }) => {
-    if (seq && !voicePending && playbackStatus !== 'started' && playbackStatus !== 'not_started') seqs.push(seq);
-    return { role, content: content.slice(0, 1000), source, replyId, spokenText, speechSource, playbackStatus, playbackReason, playbackStarted };
-  });
+  const messages = rows.map(
+    ({
+      seq,
+      voicePending,
+      role,
+      content,
+      source,
+      replyId,
+      spokenText,
+      speechSource,
+      playbackStatus,
+      playbackReason,
+      playbackStarted,
+    }) => {
+      if (seq && !voicePending && playbackStatus !== 'started' && playbackStatus !== 'not_started')
+        seqs.push(seq);
+      return {
+        role,
+        content: content.slice(0, 1000),
+        source,
+        replyId,
+        spokenText,
+        speechSource,
+        playbackStatus,
+        playbackReason,
+        playbackStarted,
+      };
+    },
+  );
   return { messages, seqs };
 }
+// i18n-data: Being context and attribution protocol.
 export const voiceContextGuide =
   '同一场对话中，voice-user 是用户语音，text-user 是用户打字，voice-assistant 是实时语音模型以你的口吻接话，' +
   'agent-result、text-being 是你的任务和文字答复，client 是客户端提示。来源缺失时勿猜测。' +
@@ -124,6 +163,7 @@ export const voiceContextGuide =
   'ended 仅表示设备播完，started 表示播放中，' +
   'not_started 表示尚未开始，cancelled 表示已停止，未确认听完。勿推断用户听到了哪些字，停止播报不等于取消任务。' +
   '实时接话不能证明你的经历、立场、承诺或执行结果。以用户最新明确纠正和已核实的结果为准，发现相关错误时自然纠正，保持第一人称。';
+// i18n-data: Being memory protocol.
 export const voiceProfileGuide =
   '仅当用户明确要求长期保存、修改或遗忘时，按固定名称「语音资料」更新或清除对应字段' +
   '（user_address 用户称呼、role 你的身份、relationship 双方关系、speaking_style 口吻）。临时要求不写入，撤回后不得从旧记录恢复。';
@@ -134,15 +174,20 @@ export interface VoiceProfile {
   speaking_style: string;
 }
 export function voiceHandshakeFailure(status: number): [message: string, retryable: boolean] {
-  if (status === 401 || status === 403)
-    return [`语音服务拒绝了当前 Being 凭据（HTTP ${status}），请检查连接设置。`, false];
-  if (status === 429) return ['语音服务已限流（HTTP 429），请稍后重试。', false];
-  if ([408, 500, 502, 503, 504].includes(status))
-    return [`语音网关暂时不可用（HTTP ${status}），请稍后重试。`, true];
-  return [`语音连接请求未获接受（HTTP ${status}）。`, false];
+  if (status === 401 || status === 403) return [t('denied', { status }), false];
+  if (status === 429) return [t('rateLimited'), false];
+  if ([408, 500, 502, 503, 504].includes(status)) return [t('unavailable', { status }), true];
+  return [t('rejected', { status }), false];
 }
-export const VOICE_ACTIONS = ['start', 'stop', 'mute', 'interrupt', 'dictate', 'finish-dictation'] as const;
-export type VoiceAction = typeof VOICE_ACTIONS[number];
+export const VOICE_ACTIONS = [
+  'start',
+  'stop',
+  'mute',
+  'interrupt',
+  'dictate',
+  'finish-dictation',
+] as const;
+export type VoiceAction = (typeof VOICE_ACTIONS)[number];
 export interface VoiceWorkEntry {
   type: 'think' | 'tool' | 'tool-result';
   id?: string;
@@ -174,17 +219,41 @@ export interface VoiceWork {
 export function isVoiceWork(value: unknown): value is VoiceWork {
   if (!value || typeof value !== 'object') return false;
   const work = value as VoiceWork;
-  return [work.id, work.sceneId, work.sceneLabel, work.status, work.objective, work.error].every(text => typeof text === 'string' && text.length <= 6000) &&
-    (work.chatStreamId === undefined || (typeof work.chatStreamId === 'string' && work.chatStreamId.length <= 256)) &&
-    (work.responseId === undefined || (typeof work.responseId === 'string' && work.responseId.length <= 256)) &&
-    Number.isFinite(work.startedAt) && (work.completedAt === undefined || Number.isFinite(work.completedAt)) &&
+  return (
+    [work.id, work.sceneId, work.sceneLabel, work.status, work.objective, work.error].every(
+      (text) => typeof text === 'string' && text.length <= 6000,
+    ) &&
+    (work.chatStreamId === undefined ||
+      (typeof work.chatStreamId === 'string' && work.chatStreamId.length <= 256)) &&
+    (work.responseId === undefined ||
+      (typeof work.responseId === 'string' && work.responseId.length <= 256)) &&
+    Number.isFinite(work.startedAt) &&
+    (work.completedAt === undefined || Number.isFinite(work.completedAt)) &&
     (work.outputDiscarded === undefined || typeof work.outputDiscarded === 'boolean') &&
-    Array.isArray(work.entries) && work.entries.length <= 48 && work.entries.every(entry => entry &&
-      ['think', 'tool', 'tool-result'].includes(entry.type) &&
-      ['id', 'toolCallId', 'name', 'text', 'preview', 'inputDetail', 'result', 'resultDetail'].every(key => {
-        const text = entry[key as keyof VoiceWorkEntry]; return text === undefined || (typeof text === 'string' && text.length <= 6000);
-      }) && (entry.ts === undefined || Number.isFinite(entry.ts)) &&
-      (entry.done === undefined || typeof entry.done === 'boolean') && (entry.error === undefined || typeof entry.error === 'boolean'));
+    Array.isArray(work.entries) &&
+    work.entries.length <= 48 &&
+    work.entries.every(
+      (entry) =>
+        entry &&
+        ['think', 'tool', 'tool-result'].includes(entry.type) &&
+        [
+          'id',
+          'toolCallId',
+          'name',
+          'text',
+          'preview',
+          'inputDetail',
+          'result',
+          'resultDetail',
+        ].every((key) => {
+          const text = entry[key as keyof VoiceWorkEntry];
+          return text === undefined || (typeof text === 'string' && text.length <= 6000);
+        }) &&
+        (entry.ts === undefined || Number.isFinite(entry.ts)) &&
+        (entry.done === undefined || typeof entry.done === 'boolean') &&
+        (entry.error === undefined || typeof entry.error === 'boolean'),
+    )
+  );
 }
 export interface VoicePresentation {
   since: number;
@@ -209,24 +278,64 @@ export interface VoiceState {
 export function isVoiceState(value: unknown): value is VoiceState {
   if (!value || typeof value !== 'object') return false;
   const data = value as VoiceState;
-  return ['stopped', 'connecting', 'ready', 'error'].includes(data.state) && typeof data.muted === 'boolean' &&
+  return (
+    ['stopped', 'connecting', 'ready', 'error'].includes(data.state) &&
+    typeof data.muted === 'boolean' &&
     (data.dictation === undefined || ['recording', 'finishing'].includes(data.dictation)) &&
     (data.dictationAvailable === undefined || typeof data.dictationAvailable === 'boolean') &&
-    (data.microphone === undefined || ['starting', 'ready', 'recovering', 'backpressure', 'unavailable'].includes(data.microphone)) &&
-    (data.inputLevel === undefined || (Number.isFinite(data.inputLevel) && data.inputLevel >= 0 && data.inputLevel <= 1)) &&
-    [data.error, data.transcript, data.task].every(text => typeof text === 'string' && text.length <= 6000) &&
-    (data.userTranscript === undefined || (typeof data.userTranscript === 'string' && data.userTranscript.length <= 6000)) &&
-    (data.userTranscripts === undefined || (Array.isArray(data.userTranscripts) && data.userTranscripts.length <= 64 && data.userTranscripts.every(row => row && typeof row.id === 'string' && row.id.length <= 256 && typeof row.text === 'string' && row.text.length <= 6000 && typeof row.streaming === 'boolean' && Number.isFinite(row.at)))) &&
-    (!data.presentation || (Number.isFinite(data.presentation.since) && typeof data.presentation.sceneId === 'string' &&
-      (data.presentation.tasks === undefined || (Array.isArray(data.presentation.tasks) && data.presentation.tasks.length <= 32 && data.presentation.tasks.every(isVoiceWork))) &&
-      Array.isArray(data.presentation.messages) && data.presentation.messages.length <= 256 &&
-      data.presentation.messages.every(row => row && typeof row.key === 'string' && row.key.length <= 256 &&
-        typeof row.text === 'string' && row.text.length <= 1_000_000 && Number.isFinite(row.at) &&
-        typeof row.streaming === 'boolean' && typeof row.visible === 'boolean')));
+    (data.microphone === undefined ||
+      ['starting', 'ready', 'recovering', 'backpressure', 'unavailable'].includes(
+        data.microphone,
+      )) &&
+    (data.inputLevel === undefined ||
+      (Number.isFinite(data.inputLevel) && data.inputLevel >= 0 && data.inputLevel <= 1)) &&
+    [data.error, data.transcript, data.task].every(
+      (text) => typeof text === 'string' && text.length <= 6000,
+    ) &&
+    (data.userTranscript === undefined ||
+      (typeof data.userTranscript === 'string' && data.userTranscript.length <= 6000)) &&
+    (data.userTranscripts === undefined ||
+      (Array.isArray(data.userTranscripts) &&
+        data.userTranscripts.length <= 64 &&
+        data.userTranscripts.every(
+          (row) =>
+            row &&
+            typeof row.id === 'string' &&
+            row.id.length <= 256 &&
+            typeof row.text === 'string' &&
+            row.text.length <= 6000 &&
+            typeof row.streaming === 'boolean' &&
+            Number.isFinite(row.at),
+        ))) &&
+    (!data.presentation ||
+      (Number.isFinite(data.presentation.since) &&
+        typeof data.presentation.sceneId === 'string' &&
+        (data.presentation.tasks === undefined ||
+          (Array.isArray(data.presentation.tasks) &&
+            data.presentation.tasks.length <= 32 &&
+            data.presentation.tasks.every(isVoiceWork))) &&
+        Array.isArray(data.presentation.messages) &&
+        data.presentation.messages.length <= 256 &&
+        data.presentation.messages.every(
+          (row) =>
+            row &&
+            typeof row.key === 'string' &&
+            row.key.length <= 256 &&
+            typeof row.text === 'string' &&
+            row.text.length <= 1_000_000 &&
+            Number.isFinite(row.at) &&
+            typeof row.streaming === 'boolean' &&
+            typeof row.visible === 'boolean',
+        )))
+  );
 }
 export interface VoiceAPI {
   localActivity?: boolean;
-  speakerPreferences?(endpoint: string, update?: VoiceSpeakerUpdate, access?: string): Promise<VoiceSpeakerPreferences>;
+  speakerPreferences?(
+    endpoint: string,
+    update?: VoiceSpeakerUpdate,
+    access?: string,
+  ): Promise<VoiceSpeakerPreferences>;
   speakerPreviewAccess?(endpoint: string, sophonApiKey?: string): Promise<string>;
   releaseSpeakerPreview?(key: string): Promise<void>;
   start(mode?: 'dictation'): Promise<void>;

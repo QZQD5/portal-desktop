@@ -1,8 +1,9 @@
+import { t } from '../locales/voice';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { ChatScene } from '../../shared/types';
+import type { ChatScene } from '../../shared/chat/scenes';
 import type { VoiceHistoryMessage } from '../../shared/voice';
 import { importLegacyVoiceState } from './legacy-voice-state';
 
@@ -49,7 +50,8 @@ export class NativeHistory {
           .update(endpoint + '\n' + scene.scene_id)
           .digest('hex');
         const legacy = path.join(directory, 'voice', id, 'gateway.sqlite3');
-        if (original) importLegacyVoiceState(this, legacy, id, endpoint, original.tokenHash, scene, [scene]);
+        if (original)
+          importLegacyVoiceState(this, legacy, id, endpoint, original.tokenHash, scene, [scene]);
         if (!existsSync(legacy) || this.get('native-legacy-import:' + id)) continue;
         const source = new DatabaseSync(legacy, { readOnly: true });
         try {
@@ -110,7 +112,9 @@ export class NativeHistory {
   }
 
   set(key: string, value: unknown) {
-    this.db.prepare('INSERT OR REPLACE INTO state (key,body) VALUES (?,?)').run(key, JSON.stringify(value));
+    this.db
+      .prepare('INSERT OR REPLACE INTO state (key,body) VALUES (?,?)')
+      .run(key, JSON.stringify(value));
   }
 
   put(identity: string, message: ArchivedMessage) {
@@ -130,7 +134,8 @@ export class NativeHistory {
     if (url.pathname.endsWith('/import')) {
       if (init.method !== 'POST') return new Response(null, { status: 405 });
       const body = await new Response(init.body).json().catch(() => null);
-      if (init.signal?.aborted) return Response.json({ error: 'Being 连接已切换。' }, { status: 409 });
+      if (init.signal?.aborted)
+        return Response.json({ error: t('switchedBeing') }, { status: 409 });
       const rows = body?.messages;
       const completed =
         body?.source === 'heart-indexeddb'

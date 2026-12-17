@@ -17,13 +17,15 @@ export class VoiceOpeningMemory {
   private exporting = false;
   private lifetime = new AbortController();
 
-  constructor(private options: {
-    store: Pick<NativeHistory, 'get' | 'set'>;
-    key: string;
-    storage?: SecretStorage;
-    busy(): boolean;
-    request(route: string, init: RequestInit): Promise<Response>;
-  }) {
+  constructor(
+    private options: {
+      store: Pick<NativeHistory, 'get' | 'set'>;
+      key: string;
+      storage?: SecretStorage;
+      busy(): boolean;
+      request(route: string, init: RequestInit): Promise<Response>;
+    },
+  ) {
     const { store, key, storage } = options;
     const ciphertext = store.get<string>(key);
     if (ciphertext && storage?.isEncryptionAvailable()) {
@@ -66,7 +68,10 @@ export class VoiceOpeningMemory {
     const revision = this.revision;
     let next = maxAge;
     try {
-      const result = await exportOpeningMemory(request, AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(exportTimeout)]));
+      const result = await exportOpeningMemory(
+        request,
+        AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(exportTimeout)]),
+      );
       if (this.lifetime.signal.aborted || revision !== this.revision) return;
       if (result === 'busy' || result === 'unavailable') {
         next = 30_000;

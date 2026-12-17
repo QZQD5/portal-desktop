@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { pendingCallMemoryKey, voiceReply, voiceReplyText, VoiceTasks } from '../desktop/shared/voice-tasks';
 import type { VoiceToolCall } from '../desktop/shared/voice-realtime';
-import type { ChatScene } from '../desktop/shared/types';
+import type { ChatScene } from '../desktop/shared/chat/scenes';
 
 const scene: ChatScene = { scene_id: 'room', scene_meta: { client: 'desktop', scene_label: '工作' } };
 const frame = (event: string, data: unknown) =>

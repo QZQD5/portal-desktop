@@ -1,3 +1,4 @@
+import { t } from '../locales/voice';
 import { createStreamingResampler } from './audio.js';
 import { createMicrophoneAudioWorkletNode } from './microphone-audio-worklet.js';
 
@@ -10,7 +11,7 @@ export async function recordVoiceSample(signal: AbortSignal): Promise<{ finish()
   let processor: Awaited<ReturnType<typeof createMicrophoneAudioWorkletNode>> | undefined;
   const release = () => {
     signal.removeEventListener('abort', release);
-    media.getTracks().forEach(track => track.stop());
+    media.getTracks().forEach((track) => track.stop());
     processor?.close();
     processor = undefined;
     if (context && context.state !== 'closed') void context.close();
@@ -27,8 +28,11 @@ export async function recordVoiceSample(signal: AbortSignal): Promise<{ finish()
     const chunks: Float32Array[] = [];
     const source = audio.createMediaStreamSource(media);
     processor = await createMicrophoneAudioWorkletNode({
-      context: audio, moduleUrl: new URL('./microphone-audio-worklet-processor.js', import.meta.url).href,
-      onSamples(samples) { chunks.push(resampler.process(samples, audio.sampleRate, sampleRate)); },
+      context: audio,
+      moduleUrl: new URL('./microphone-audio-worklet-processor.js', import.meta.url).href,
+      onSamples(samples) {
+        chunks.push(resampler.process(samples, audio.sampleRate, sampleRate));
+      },
     });
     signal.throwIfAborted();
     source.connect(processor.node);
@@ -38,8 +42,8 @@ export async function recordVoiceSample(signal: AbortSignal): Promise<{ finish()
         signal.throwIfAborted();
         release();
         chunks.push(resampler.flush());
-        if (!chunks.some(chunk => chunk.some(sample => Math.abs(sample) > 0.0001)))
-          throw new Error('没有录到声音，请检查麦克风后重录。');
+        if (!chunks.some((chunk) => chunk.some((sample) => Math.abs(sample) > 0.0001)))
+          throw new Error(t('emptyRecording'));
         return encodeVoiceSample(chunks);
       },
     };

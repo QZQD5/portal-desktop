@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createHistory, GatewayHistory } from '../desktop/renderer/chat/services/gateway-history';
-import { HistoryCache } from '../desktop/renderer/chat/services/history-cache';
+import { HistoryCache } from '../desktop/renderer/chat/history/history-cache';
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 

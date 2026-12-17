@@ -11,7 +11,8 @@ export function createSophonAudio(speed: number, loudness: number) {
     stretch.setStretchParameters({ sequenceMs: 40, seekWindowMs: 16, overlapMs: 8 });
     stretch.tempo = 1 + speed / 100;
   }
-  let received = 0, emitted = 0;
+  let received = 0,
+    emitted = 0;
   return (samples: Float32Array, final = false) => {
     if (stretch) {
       received += samples.length;
@@ -31,7 +32,8 @@ export function createSophonAudio(speed: number, loudness: number) {
       emitted += frames;
     }
     if (loudness) {
-      for (let i = 0; i < samples.length; i++) samples[i] = Math.max(-1, Math.min(1, samples[i] * gain));
+      for (let i = 0; i < samples.length; i++)
+        samples[i] = Math.max(-1, Math.min(1, samples[i] * gain));
     }
     return samples;
   };

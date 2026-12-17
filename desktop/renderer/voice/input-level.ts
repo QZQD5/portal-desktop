@@ -15,9 +15,14 @@ export class MicrophoneInputLevel {
     const target = Math.min(1, Math.max(0, (rms - 0.008) / 0.12));
     this.level = target >= this.level ? target : this.level * 0.45;
     if (this.level < 0.02) this.level = 0;
-    this.energy = 0; this.count = 0;
+    this.energy = 0;
+    this.count = 0;
     return Math.round(this.level * 100) / 100;
   }
 
-  reset() { this.energy = 0; this.count = 0; this.level = 0; }
+  reset() {
+    this.energy = 0;
+    this.count = 0;
+    this.level = 0;
+  }
 }

@@ -137,9 +137,8 @@ try {
           throw new Error('Only preferences and the local ticket may reach the save handler.');
         return query.speakerPreferences(endpoint, update, access);
       });
-      registerLocalProtocol(${JSON.stringify(assets)}, {}, undefined, undefined, undefined, undefined, undefined, undefined,
-        shellURL, undefined, undefined, undefined, undefined, preview);
-      configureLocalSession();
+      registerLocalProtocol(${JSON.stringify(assets)}, {}, { shellURL, voicePreview: preview });
+      configureLocalSession(shellURL);
       const window = new BrowserWindow({ show: false, webPreferences: { preload: ${JSON.stringify(path.join(root, 'preload.cjs'))}, sandbox: true, contextIsolation: true } });
       await window.loadURL('beings://desktop/');
     });

@@ -10,21 +10,18 @@ export async function desktopExecutable() {
     ? path.resolve(`out/${productName}-darwin-${process.arch}/${productName}.app/Contents/MacOS/${productName}`)
     : path.resolve(`out/${productName}-${process.platform}-${process.arch}`, process.platform === 'win32' ? 'portal-desktop.exe' : 'portal-desktop'));
   try { await access(executable); }
-  catch { throw new Error(`客户端测试包不存在，请先运行 npm run package：${executable}`); }
+  catch { throw new Error(`客户端测试包不存在，请先运行 pnpm run package：${executable}`); }
   return executable;
 }
 
 export async function waitForChatReady(page) {
-  await page.frameLocator('#chat-frame').locator('#input').waitFor();
-  const frame = page.frames().find(candidate => candidate.url().startsWith('beings://chat/'));
-  if (!frame) throw new Error('Chat frame did not load.');
-  // DOM visibility precedes history/stream restoration and the final autofocus.
-  // Wait for Loom's existing readiness mark before interacting with shell menus.
+  await page.locator('#chat-frame #input').waitFor();
+  const frame = page.mainFrame();
   await frame.waitForFunction(() => performance.getEntriesByName('loom:ready').length > 0);
 }
 
 export async function clickChatControl(page, selector) {
-  await clickWhenPointerReady(page, page.frameLocator('#chat-frame').locator(selector));
+  await clickWhenPointerReady(page, page.locator('#chat-frame').locator(selector));
 }
 
 export async function openNavigation(page, name) {
@@ -56,6 +53,6 @@ export async function clickWhenPointerReady(page, control) {
 
 export function backgroundCoverage() {
   if (process.env.PORTAL_DESKTOP_TEST_BACKGROUND === '0') return { enabled: false, reason: 'PORTAL_DESKTOP_TEST_BACKGROUND=0：当前运行环境不执行真实系统登录服务测试' };
-  if (process.platform !== 'darwin') return { enabled: false, reason: '本桌面 E2E 的系统登录服务分支仅支持 macOS；Windows 真实计划任务与 Portal 安装升级由 test:windows-upgrade 和 native upgrade tests 单独验证' };
+  if (process.platform !== 'darwin') return { enabled: false, reason: '桌面登录服务测试仅支持 macOS。Windows 计划任务和 Portal 安装升级由 scripts/test-windows-upgrade.ps1 和原生升级测试单独验证。' };
   return { enabled: true };
 }

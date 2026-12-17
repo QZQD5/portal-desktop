@@ -5,9 +5,9 @@
       "name": "Portal Desktop：编译并运行",
       "type": "node-terminal",
       "request": "launch",
-      "command": "npm start -- --inspect-electron",
+      "command": "pnpm start --inspect-electron",
       "windows": {
-        "command": "npm.cmd start -- --inspect-electron"
+        "command": "pnpm.cmd start --inspect-electron"
       },
       "cwd": "${workspaceFolder}",
       "env": {

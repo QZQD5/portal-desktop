@@ -1,0 +1,104 @@
+import { expect, it } from 'vitest';
+import type { SceneTask } from '../../desktop/shared/subagent/tasks';
+import type { WorkTaskOverview } from '../../desktop/shared/work/split';
+import { workProgressRows } from '../../desktop/renderer/chat/models/work-progress';
+
+const task = (id: string, fields: Partial<WorkTaskOverview> = {}): WorkTaskOverview => ({
+  id: 'work_' + id, title: id, stage: 'todo', createdAt: 1, ...fields,
+});
+const session = (id: string, fields: Partial<SceneTask> = {}): SceneTask => ({
+  id, sceneId: 'one', status: 'running', createdAt: 2, ...fields,
+});
+
+it('does not turn a business stage into an execution or count linked sessions twice', () => {
+  const targets = [
+    task('draft'), task('no_receipt', { stage: 'in_progress' }),
+    task('managed', { stage: 'todo', execution: { taskId: 'sub_current', runId: 'sub_current:2', relatedIds: ['sub_old'], reviewing: false } }),
+  ];
+  const sessions = [session('sub_current'), session('sub_old'), session('sub_child', { parentTaskId: 'sub_current' }),
+    session('sub_other', { sceneId: 'two' }), session('sub_independent', { status: 'queued' })];
+  expect(workProgressRows({ targets, records: [] }, sessions, 'one').map(row => [row.id, row.status])).toEqual([
+    ['work_no_receipt', '状态待核对'], ['work_managed', '执行中'], ['sub_independent', '已排队'],
+  ]);
+});
+
+it('shows one row for an executing task with an Ask and ignores questions on closed work', () => {
+  const questions = [{ id: 'question', status: 'open' as const, prompt: '请选择', options: ['甲', '乙'] }];
+  const targets = [
+    task('ask', { stage: 'in_progress', questions, execution: { taskId: 'sub_active', runId: 'sub_active:2', status: 'running', reviewing: false } }),
+    task('blocked', { stage: 'blocked', decision: '原目录不可用' }),
+    task('closed', { stage: 'done', questions }),
+    task('uncertain', { dispatch: 'unconfirmed' }),
+  ];
+  expect(workProgressRows({ targets, records: [] }, [], 'one')).toMatchObject([
+    { id: 'work_ask', signal: 'attention', runStatus: 'running', detail: '请选择' },
+    { id: 'work_blocked', signal: 'attention', detail: '原目录不可用' },
+    { id: 'work_uncertain', signal: 'unknown' },
+  ]);
+});
+
+it('distinguishes dependency waits from the executor queue and ignores stale dispatch after closure', () => {
+  const targets = [
+    task('next', { waitingFor: '等待清单验收', prerequisiteId: 'work_list' }),
+    task('reopened', { dispatch: 'queued', waitingFor: '等待清单重新验收', prerequisiteId: 'work_list' }),
+    task('blocked', { stage: 'blocked', waitingFor: '等待清单验收', prerequisiteId: 'work_list' }),
+    task('queued', { dispatch: 'queued' }),
+    task('closed', { stage: 'cancelled', dispatch: 'queued' }),
+  ];
+  expect(workProgressRows({ targets, records: [] }, [], 'one')).toMatchObject([
+    { id: 'work_next', signal: 'waiting', status: '等待前置', detail: '等待清单验收' },
+    { id: 'work_reopened', signal: 'waiting', status: '等待前置', detail: '等待清单重新验收', action: '查看前置任务' },
+    { id: 'work_blocked', signal: 'attention', status: '已阻塞', detail: '等待清单验收' },
+    { id: 'work_queued', signal: 'waiting', status: '排队中', runStatus: 'queued' },
+  ]);
+});
+
+it('keeps the timeout visible after archival while prioritizing a new question or dispatch', () => {
+  const result = { id: 'run_1', at: 2, status: 'timeout' as const, summary: '超出执行时间', files: [] };
+  const targets = [
+    task('live', { stage: 'in_progress', execution: { taskId: 'sub_1', runId: 'run_1', reviewing: false } }),
+    task('archived', { stage: 'blocked', result, decision: result.summary }),
+    task('asked', { stage: 'blocked', result, questions: [{ id: 'q', status: 'open', prompt: '要重试吗？', options: [] }] }),
+    task('retry', { stage: 'blocked', result, dispatch: 'failed' }),
+  ];
+  expect(workProgressRows({ targets, records: [] }, [session('sub_1', { status: 'timeout' })], 'one')).toMatchObject([
+    { id: 'work_live', signal: 'attention', status: '执行超时' },
+    { id: 'work_archived', signal: 'attention', status: '执行超时', detail: result.summary },
+    { id: 'work_asked', signal: 'attention', status: '待答复' },
+    { id: 'work_retry', signal: 'attention', status: '执行失败' },
+  ]);
+});
+
+it('keeps the independent thread visible during a follow-up and hides it after completion', () => {
+  const root = session('sub_root', { status: 'done', brief: '清点文档' });
+  const followup = session('sub_next', { parentTaskId: root.id, createdAt: 3 });
+  expect(workProgressRows(undefined, [followup, root], 'one')).toMatchObject([
+    { id: root.id, title: root.brief, sessionId: followup.id, signal: 'running' },
+  ]);
+  expect(workProgressRows(undefined, [root, { ...followup, status: 'done' }], 'one')).toEqual([]);
+});
+
+it('keeps a Work launch with a delayed receipt out of independent sessions', () => {
+  const managed = session('sub_starting', { session: 'work-5df29495-b934-416e-93f6-59fd86a0cd04' });
+  const followup = session('sub_followup', { parentTaskId: managed.id, createdAt: 3 });
+  const independent = session('sub_manual', { session: 'work-notes' });
+  const targets = [task('starting', { dispatch: 'unconfirmed' })];
+  expect(workProgressRows({ targets, records: [] }, [managed, followup, independent], 'one').map(row => row.id))
+    .toEqual(['work_starting', 'sub_manual']);
+});
+
+it('keeps checks, automatic reviews and real questions distinct from a manual review', () => {
+  const execution = { reviewing: true, reviewer: 'being' };
+  const targets = [
+    task('starting', { dispatch: 'starting' }),
+    task('receipt', { dispatch: 'unconfirmed', decision: '请求超时' }),
+    task('automatic', { stage: 'review', execution }),
+    task('question', { stage: 'review', execution, questions: [{ id: 'q', prompt: '需要附件吗？', options: [], status: 'open' }] }),
+  ];
+  expect(workProgressRows({ targets, records: [] }, [], 'one')).toMatchObject([
+    { status: '正在启动', action: '查看进度' },
+    { status: '派发待核对', action: '核对原派发', detail: '请求超时' },
+    { status: '自动审核中', action: '查看审核进度', signal: 'running' },
+    { status: '待答复', action: '答复问题', signal: 'attention' },
+  ]);
+});

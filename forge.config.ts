@@ -10,12 +10,25 @@ import { ignoreMacSigningFile } from './scripts/mac-signing';
 import { developmentElectron } from './scripts/development-electron';
 import signing from './desktop/macos-signing.json';
 import windowsInstaller from './desktop/windows-installer.json';
+import { bundledPluginDirectories } from './desktop/main/plugins/bundled';
 import { macDmgIdentifier, verifyMacSignature } from './desktop/main/updates/mac-signature';
 import pkg from './package.json';
+import electronChecksums from 'electron/checksums.json';
 
 const binary = path.resolve('resources', process.platform === 'win32' ? 'heart-portal.exe' : 'heart-portal');
 const macFloatingWindow = path.resolve('resources/macos-floating-window.node');
-const extraResource = [binary, path.resolve('resources/portal-runtime'), path.resolve('resources/HEART-PORTAL-LICENSE'), path.resolve('resources/branding'), path.resolve('resources/runtime-bundle.json'), path.resolve('node_modules/npm'), path.resolve('resources/node-bin'), path.resolve('plugins/work-example')];
+const extraResource = [
+  binary,
+  path.resolve('LICENSE'),
+  path.resolve('NOTICE'),
+  path.resolve('resources/HEART-PORTAL-LICENSE'),
+  path.resolve('resources/HEART-PORTAL-NOTICE'),
+  path.resolve('resources/portal-runtime'),
+  path.resolve('resources/branding'),
+  path.resolve('resources/runtime-bundle.json'),
+  path.resolve('resources/node-bin'),
+  ...bundledPluginDirectories(path.resolve('plugins')).values(),
+];
 if (process.platform === 'darwin') extraResource.push(macFloatingWindow);
 if (process.platform === 'win32') extraResource.push(path.resolve('resources', windowsInstaller.fileOperationsHelper));
 const rendererName = 'main_window';
@@ -41,8 +54,10 @@ const config: ForgeConfig = {
   outDir: process.env.PORTAL_DESKTOP_PACKAGE_OUT || 'out',
   packagerConfig: {
     asar: true,
-    // Electron publishes its release checksums in the locked npm package as well.
-    download: { checksums: require('electron/checksums.json') },
+    // Verify cached archives against the pinned Electron package even when GitHub is offline.
+    download: { checksums: electronChecksums },
+    appCopyright: `Copyright 2026 ${pkg.author}`,
+    win32metadata: { CompanyName: pkg.author },
     // Packager also derives macOS's display name from its executable name.
     executableName: process.platform === 'darwin' ? pkg.productName : windowsInstaller.executableName,
     appBundleId: signing.clientIdentifier,
@@ -70,7 +85,7 @@ const config: ForgeConfig = {
     },
     prePackage: async () => {
       execFileSync(process.execPath, ['scripts/check-desktop-dependencies.mjs'], { stdio: 'inherit' });
-      if (!existsSync(binary)) throw new Error('Portal binary missing. Run npm run build:portal first.');
+      if (!existsSync(binary)) throw new Error('Portal binary missing. Run pnpm run build:portal first.');
       if (process.platform === 'darwin') execFileSync(process.execPath, ['scripts/sign-macos-runtime.mjs'], { stdio: 'inherit' });
     },
     postPackage: async (_forgeConfig, result) => {

@@ -1,0 +1,43 @@
+@use './desktop-messages/content';
+@use './desktop-messages/attachments';
+@use './desktop-messages/viewport';
+@use './desktop-messages/composer';
+@use './desktop-messages/pending-files';
+
+/* Lite roles and the approved Being Desktop message and Prompt masters. */
+:root[data-chat-host='desktop'] {
+  --chat-error-icon: #d33145;
+  --chat-placeholder: var(--neutral-tertiary);
+  --chat-sent-foreground: var(--theme-on-accent, var(--neutral-0));
+  --chat-attachment-surface: var(--chat-subtle-surface);
+  --chat-attachment-secondary: var(--chat-secondary);
+  &[data-theme='dark'] {
+    --chat-error-icon: #ff9da7;
+  }
+
+  .message-bubble-body .content,
+  #input-area {
+    --chat-reading-text-size: var(--reading-size, var(--font-body));
+    --chat-message-text-size: calc(var(--chat-reading-text-size) - 1px);
+    --bg-soft: var(--chat-subtle-surface);
+    --bg-softer: var(--chat-subtle-surface);
+    --border: var(--chat-edge);
+    --text: var(--chat-ink);
+    --text-dim: var(--chat-secondary);
+    --text-muted: var(--chat-secondary);
+    --accent: var(--chat-link);
+    --accent-rgb: var(--chat-link-rgb);
+    --accent-border: var(--chat-link);
+    --accent-tint: var(--chat-subtle-surface);
+    --red: var(--chat-on-error);
+    --font-sans: var(--theme-font-ui, var(--chat-reading-font));
+
+    font-family: var(--font-sans);
+  }
+
+  @include content.styles;
+  @include attachments.styles;
+  @include viewport.styles;
+  @include composer.styles;
+  @include pending-files.styles;
+}

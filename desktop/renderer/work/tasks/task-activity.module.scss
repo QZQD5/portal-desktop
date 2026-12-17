@@ -1,0 +1,149 @@
+.activity {
+  min-inline-size: 0;
+  padding-block: var(--space-xs) var(--space-sm);
+}
+
+.header,
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+}
+
+.header h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: var(--font-sm);
+  font-weight: 500;
+  line-height: 20px;
+
+  > svg {
+    color: var(--secondary);
+  }
+}
+
+.action,
+.eventLink {
+  display: inline-flex;
+  min-block-size: 28px;
+  min-inline-size: 0;
+  align-items: center;
+  gap: 8px;
+  padding: 4px;
+  border-color: transparent;
+  background: transparent;
+  text-align: start;
+
+  &:hover:enabled {
+    background: var(--hover);
+  }
+
+  > svg {
+    flex: none;
+  }
+}
+
+.action {
+  color: var(--secondary);
+  font-size: var(--font-sm);
+
+  &:hover:enabled {
+    color: var(--text);
+  }
+}
+
+.day {
+  padding-block: 8px 4px;
+
+  h4 {
+    margin: 0 0 2px;
+    color: var(--secondary);
+    font-size: var(--font-xs);
+    font-weight: 500;
+  }
+
+  ol {
+    display: grid;
+    gap: var(--space-xs);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+}
+
+.row {
+  display: grid;
+  min-block-size: 32px;
+  grid-template-columns: 18px minmax(0, 1fr) 5ch;
+  align-items: start;
+  gap: 8px;
+  font-size: var(--font-sm);
+  line-height: 20px;
+
+  > svg {
+    margin-block-start: 8px;
+    color: var(--secondary);
+  }
+
+  time {
+    padding-block-start: 8px;
+    color: var(--secondary);
+    font-size: var(--font-xs);
+    font-variant-numeric: tabular-nums;
+    line-height: 18px;
+    text-align: end;
+    white-space: nowrap;
+  }
+}
+
+.content {
+  display: flex;
+  min-inline-size: 0;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 8px;
+  padding-block: 8px;
+
+  p {
+    margin: 0;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+}
+
+.actor {
+  color: var(--secondary);
+  font-size: var(--font-xs);
+}
+
+.eventLink {
+  min-block-size: 20px;
+  padding: 0;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.composer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-md);
+  padding-block: var(--space-sm) var(--space-md);
+}
+
+.actions {
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.visuallyHidden {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}

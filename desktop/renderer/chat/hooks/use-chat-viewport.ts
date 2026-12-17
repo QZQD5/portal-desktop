@@ -10,8 +10,8 @@ const readViewport = () => ({
 });
 
 /** Desktop geometry belongs to CSS; only mobile keyboards need visual viewport state. */
-export function useChatViewport(mobileWeb: boolean) {
-  const [viewport, setViewport] = useRafState(() => mobileWeb ? readViewport() : undefined);
+export function useChatViewport(mobileWeb: boolean, inline = false) {
+  const [viewport, setViewport] = useRafState(() => (mobileWeb ? readViewport() : undefined));
   const [narrow, setNarrow] = useState(() => matchMedia(narrowQuery).matches);
   const [touch, setTouch] = useState(() => matchMedia(touchQuery).matches);
   useEffect(() => {
@@ -19,7 +19,13 @@ export function useChatViewport(mobileWeb: boolean) {
     const visual = window.visualViewport;
     const resize = () => {
       const next = readViewport();
-      setViewport(previous => previous?.height === next.height && previous.width === next.width && previous.offset === next.offset ? previous : next);
+      setViewport((previous) =>
+        previous?.height === next.height &&
+        previous.width === next.width &&
+        previous.offset === next.offset
+          ? previous
+          : next,
+      );
     };
     resize();
     window.addEventListener('resize', resize);
@@ -32,12 +38,18 @@ export function useChatViewport(mobileWeb: boolean) {
     };
   }, [mobileWeb, setViewport]);
   useEffect(() => {
+    const panel = inline && document.getElementById('chat-frame');
+    if (panel) {
+      const observer = new ResizeObserver(([entry]) => setNarrow(entry.contentRect.width <= 900));
+      observer.observe(panel);
+      return () => observer.disconnect();
+    }
     const media = matchMedia(narrowQuery);
     const change = () => setNarrow(media.matches);
     change();
     media.addEventListener('change', change);
     return () => media.removeEventListener('change', change);
-  }, []);
+  }, [inline]);
   useEffect(() => {
     if (!mobileWeb) return;
     const media = matchMedia(touchQuery);

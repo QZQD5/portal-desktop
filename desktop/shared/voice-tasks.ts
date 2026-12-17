@@ -1,8 +1,17 @@
+import { t } from './locales/voice';
 import { marked, type Token, type Tokens } from 'marked';
 import { ChatEventDecoder } from './chat-sse';
-import type { ChatScene } from './types';
-import { voiceContextGuide, voiceHistorySnapshot, voiceProfileGuide, type VoiceCallTranscriptRow, type VoiceEvent,
-  type VoiceHistoryMessage, type VoiceProfile, type VoiceWorkEntry } from './voice';
+import type { ChatScene } from './chat/scenes';
+import {
+  voiceContextGuide,
+  voiceHistorySnapshot,
+  voiceProfileGuide,
+  type VoiceCallTranscriptRow,
+  type VoiceEvent,
+  type VoiceHistoryMessage,
+  type VoiceProfile,
+  type VoiceWorkEntry,
+} from './voice';
 import { voiceToolCatalog, type VoiceToolCall } from './voice-realtime';
 import {
   nextOccurrence,
@@ -18,9 +27,11 @@ import {
   pendingChildren,
   terminalChild,
   type ChildReceipt,
+  type ChatEventData,
 } from './subagent-receipts';
 
-type TaskStatus = 'scheduled' | 'queued' | 'running' | 'delegated' | 'completed' | 'cancelled' | 'failed';
+type TaskStatus =
+  'scheduled' | 'queued' | 'running' | 'delegated' | 'completed' | 'cancelled' | 'failed';
 interface Task {
   id: string;
   turnId: string;
@@ -64,7 +75,9 @@ interface Options {
   onHistoryAccepted?(seqs: readonly number[]): void;
   /** Desktop chat already discovers callback streams. Browsers poll while a child is outstanding. */
   callbackHost?: boolean;
-  textWork?(): { stream_id: string; scene_id: string; status: string; order?: number; objective?: string } | undefined;
+  textWork?():
+    | { stream_id: string; scene_id: string; status: string; order?: number; objective?: string }
+    | undefined;
   updateText?(streamId: string, order: number | undefined, objective: string): Promise<Response>;
   stopText?(streamId: string, order?: number): Promise<Response>;
 }
@@ -83,7 +96,8 @@ const names = new Set([
   'get_current_time',
 ]);
 const open = (task: Task) => task.status === 'queued' || task.status === 'running';
-const pending = (task: Task) => open(task) || task.status === 'scheduled' || task.status === 'delegated';
+const pending = (task: Task) =>
+  open(task) || task.status === 'scheduled' || task.status === 'delegated';
 const fail = (message: string) => ({ status: 'error', message });
 const textTarget = (text: { stream_id: string; order?: number }) =>
   'text:' + (text.order ?? '') + ':' + text.stream_id;
@@ -92,62 +106,97 @@ const summaryTarget = 120;
 
 // Keep the answer and its units. Links, code blocks and formatting belong to the chat bubble.
 function spokenMarkdown(tokens: Token[] = []): string {
-  return tokens.map(token => {
-    switch (token.type) {
-      case 'text':
-        return token.tokens ? spokenMarkdown(token.tokens) : token.text;
-      case 'escape':
-      case 'codespan':
-        return token.text;
-      case 'strong':
-      case 'em':
-        return spokenMarkdown(token.tokens);
-      case 'link':
-        return /^(?:https?:\/\/|www\.|\[?\d+\]?$|来源$|详情$)/i.test(token.text) ? '' : spokenMarkdown(token.tokens);
-      case 'br':
-        return '\n';
-      case 'list':
-        return spokenMarkdown(token.items);
-      case 'table': {
-        const labels = token.header.map((cell: Tokens.TableCell) => spokenMarkdown(cell.tokens));
-        return token.rows.map((row: Tokens.TableCell[]) => row.map((cell, i) => {
-          const value = spokenMarkdown(cell.tokens).trim();
-          return value && labels[i] ? labels[i] + '：' + value : value;
-        }).filter(Boolean).join('，')).join('\n') + '\n';
+  return tokens
+    .map((token) => {
+      switch (token.type) {
+        case 'text':
+          return token.tokens ? spokenMarkdown(token.tokens) : token.text;
+        case 'escape':
+        case 'codespan':
+          return token.text;
+        case 'strong':
+        case 'em':
+          return spokenMarkdown(token.tokens);
+        case 'link':
+          return /^(?:https?:\/\/|www\.|\[?\d+\]?$|来源$|详情$)/i.test(token.text)
+            ? ''
+            : spokenMarkdown(token.tokens);
+        case 'br':
+          return '\n';
+        case 'list':
+          return spokenMarkdown(token.items);
+        case 'table': {
+          const labels = token.header.map((cell: Tokens.TableCell) => spokenMarkdown(cell.tokens));
+          return (
+            token.rows
+              .map((row: Tokens.TableCell[]) =>
+                row
+                  .map((cell, i) => {
+                    const value = spokenMarkdown(cell.tokens).trim();
+                    return value && labels[i] ? labels[i] + '：' + value : value;
+                  })
+                  .filter(Boolean)
+                  .join('，'),
+              )
+              .join('\n') + '\n'
+          );
+        }
+        case 'heading':
+        case 'paragraph':
+        case 'list_item':
+        case 'blockquote':
+          return spokenMarkdown(token.tokens) + '\n';
+        default:
+          return '';
       }
-      case 'heading':
-      case 'paragraph':
-      case 'list_item':
-      case 'blockquote':
-        return spokenMarkdown(token.tokens) + '\n';
-      default:
-        return '';
-    }
-  }).join('');
+    })
+    .join('');
 }
 
-export function voiceReply(text: string, failed = false): { text: string; speechSource?: VoiceCallTranscriptRow['speechSource'] } {
-  if (sensitiveVoiceText.test(text)) return { text: '这条回复涉及敏感信息，请在聊天里查看。', speechSource: 'client' };
+export function voiceReply(
+  text: string,
+  failed = false,
+): { text: string; speechSource?: VoiceCallTranscriptRow['speechSource'] } {
+  if (sensitiveVoiceText.test(text)) return { text: t('sensitiveReply'), speechSource: 'client' };
   // GFM would treat two temperature ranges on the same line as strikethrough.
-  const source = text.trim().replace(/(?<=\d)~(?=-?\d)/g, '至').replace(/(?<=\d)\*\*(?=\d)/g, ' ** ');
-  const lines = spokenMarkdown(marked.lexer(source, { gfm: true })).split('\n')
-    .map(line => line.replace(/\*\*(\S[^*]*)\*\*/g, '$1').replace(/https?:\/\/\S+/gi, '')
-      .replace(/\s*\|\s*/g, '，').trim())
-    .filter(line => line && !/^(?:来源|资料来源|数据来源|参考资料)[：:]/.test(line));
+  // i18n-ignore: Pronunciation of numeric ranges in Chinese speech.
+  const source = text
+    .trim()
+    .replace(/(?<=\d)~(?=-?\d)/g, '至')
+    .replace(/(?<=\d)\*\*(?=\d)/g, ' ** ');
+  const lines = spokenMarkdown(marked.lexer(source, { gfm: true }))
+    .split('\n')
+    .map((line) =>
+      line
+        .replace(/\*\*(\S[^*]*)\*\*/g, '$1')
+        .replace(/https?:\/\/\S+/gi, '')
+        .replace(/\s*\|\s*/g, '，')
+        .trim(),
+    )
+    .filter((line) => line && !/^(?:来源|资料来源|数据来源|参考资料)[：:]/.test(line));
   const summary = lines[0]?.match(/^摘要[：:]\s*(.+)/)?.[1];
   if (summary) {
     lines[0] = summary;
-    if (source.length > summaryTarget && summary.length <= summaryTarget) return { text: summary, speechSource: 'being-summary' };
+    if (source.length > summaryTarget && summary.length <= summaryTarget)
+      return { text: summary, speechSource: 'being-summary' };
   }
-  const body = lines.join('\n').replace(/(?<![。！？!?，,：:；;])\n/g, '。').replace(/\n/g, '');
-  if (failed && (!body || body.length > summaryTarget)) return { text: '这次没能完成，具体原因在聊天里。', speechSource: 'client' };
-  if (!body) return { text: '这条内容不适合朗读，请在聊天里查看。', speechSource: 'client' };
+  const body = lines
+    .join('\n')
+    .replace(/(?<![。！？!?，,：:；;])\n/g, '。')
+    .replace(/\n/g, '');
+  if (failed && (!body || body.length > summaryTarget))
+    return { text: t('failureDetails'), speechSource: 'client' };
+  if (!body) return { text: t('cannotRead'), speechSource: 'client' };
   if (body.length <= summaryTarget * 2) return { text: body };
   // Prefer complete sentences even when the service omitted the summary.
   const end = body.slice(summaryTarget).search(/[。！？!?]|\.(?=\s|$)/);
-  if (end >= 0 && end <= summaryTarget) return { text: body.slice(0, summaryTarget + end + 1), speechSource: 'client-excerpt' };
+  if (end >= 0 && end <= summaryTarget)
+    return { text: body.slice(0, summaryTarget + end + 1), speechSource: 'client-excerpt' };
   const excerpt = body.slice(0, summaryTarget * 2);
-  return { text: excerpt.match(/^.+[。！？!?]/)?.[0] ?? excerpt.replace(/[,，；;][^,，；;]*$/, '') + '…', speechSource: 'client-excerpt' };
+  return {
+    text: excerpt.match(/^.+[。！？!?]/)?.[0] ?? excerpt.replace(/[,，；;][^,，；;]*$/, '') + '…',
+    speechSource: 'client-excerpt',
+  };
 }
 
 export function voiceReplyText(text: string, failed = false) {
@@ -157,19 +206,27 @@ export function voiceReplyText(text: string, failed = false) {
 function taskProgress(task: Task) {
   const children = Object.values(task.being?.subagents ?? {});
   if (children.length) {
-    const done = children.filter(status => status === 'done').length;
+    const done = children.filter((status) => status === 'done').length;
     const ended = children.filter(terminalChild).length;
-    return `子任务共 ${children.length} 项，成功 ${done} 项，其他已结束 ${ended - done} 项，待结束 ${children.length - ended} 项。`;
+    return t('childProgress', {
+      total: children.length,
+      done,
+      other: ended - done,
+      pending: children.length - ended,
+    });
   }
   // Activity text and tool arguments can include reasoning, local files and credentials.
-  let toolName = '', replies = 0;
+  let toolName = '',
+    replies = 0;
   for (const entry of task.activity) {
     if (entry.type === 'tool') toolName = entry.name ?? '';
     if (entry.type === 'tool-result') replies++;
   }
-  const latest = /^[a-z][a-z0-9_.:-]{0,63}$/i.test(toolName) && !sensitiveVoiceText.test(toolName)
-    ? `最近调用 ${toolName}。` : '';
-  return latest + (replies ? `已收到 ${replies} 次工具返回。` : '');
+  const latest =
+    /^[a-z][a-z0-9_.:-]{0,63}$/i.test(toolName) && !sensitiveVoiceText.test(toolName)
+      ? t('lastTool', { toolName })
+      : '';
+  return latest + (replies ? t('toolReplies', { replies }) : '');
 }
 
 /** One Being and scene own the task queue, including work still running after hangup. */
@@ -185,11 +242,14 @@ export class VoiceTasks {
   private listening = false;
   private timer?: ReturnType<typeof setTimeout>;
   private callbackTimer?: ReturnType<typeof setTimeout>;
-  private cancellations = new Map<string, Promise<{ status: string; message?: string; task_id?: string }>>();
+  private cancellations = new Map<
+    string,
+    Promise<{ status: string; message?: string; task_id?: string }>
+  >();
   private reading?: { id: string; reader: ReadableStreamDefaultReader<Uint8Array> };
   constructor(private options: Options) {
     this.tools = voiceToolCatalog.filter(
-      tool =>
+      (tool) =>
         names.has(tool.name) ||
         (tool.name === 'notes' && options.read && options.write) ||
         (tool.name === 'schedule_reminder' && options.load && options.save),
@@ -197,7 +257,7 @@ export class VoiceTasks {
     const stored = options.load?.();
     this.tasks = Array.isArray(stored)
       ? stored.filter(
-          task =>
+          (task) =>
             task?.scene?.scene_id === options.scene().scene_id &&
             typeof task.id === 'string' &&
             typeof task.objective === 'string' &&
@@ -209,8 +269,8 @@ export class VoiceTasks {
     // Only 'queued' proves this announcement has never been submitted to TTS.
     this.interruptPendingAnnouncements();
     for (const task of this.tasks.filter(open)) this.enqueue(task);
-    this.pendingCalls = this.readPendingCalls().map(call => ({ ...call, persisted: true }));
-    this.knownCalls = new Set(this.pendingCalls.map(call => call.id));
+    this.pendingCalls = this.readPendingCalls().map((call) => ({ ...call, persisted: true }));
+    this.knownCalls = new Set(this.pendingCalls.map((call) => call.id));
     if (this.memoryPending) this.options.onMemoryChange?.('pending');
     this.queueCallMemory();
     this.armScheduler();
@@ -221,7 +281,8 @@ export class VoiceTasks {
     this.options.save?.(this.tasks);
     if (task.writesMemory) {
       if (type === 'task.accepted') this.options.onMemoryChange?.('pending');
-      else if (!pending(task) && type === 'task.' + task.status) this.options.onMemoryChange?.('settled');
+      else if (!pending(task) && type === 'task.' + task.status)
+        this.options.onMemoryChange?.('settled');
     }
     this.options.onTask?.(task);
     if (this.listening) this.options.emit({ type, task: { ...task } });
@@ -237,7 +298,7 @@ export class VoiceTasks {
     this.interruptPendingAnnouncements();
   }
   private interruptPendingAnnouncements() {
-    const pending = this.tasks.filter(task => task.notificationStatus === 'pending');
+    const pending = this.tasks.filter((task) => task.notificationStatus === 'pending');
     if (!pending.length) return;
     for (const task of pending) task.notificationStatus = 'interrupted';
     this.options.save?.(this.tasks);
@@ -253,20 +314,31 @@ export class VoiceTasks {
   }
   private readPendingCalls(): PendingCallMemory[] {
     const calls = this.options.read?.(pendingCallMemoryKey);
-    return Array.isArray(calls) ? calls.filter(call =>
-      typeof call?.id === 'string' && Array.isArray(call.transcript) && call.transcript.length &&
-      call.transcript.every((row: VoiceCallTranscriptRow) =>
-        (row?.role === 'user' || row?.role === 'assistant') && typeof row.content === 'string'),
-    ) : [];
+    return Array.isArray(calls)
+      ? calls.filter(
+          (call) =>
+            typeof call?.id === 'string' &&
+            Array.isArray(call.transcript) &&
+            call.transcript.length &&
+            call.transcript.every(
+              (row: VoiceCallTranscriptRow) =>
+                (row?.role === 'user' || row?.role === 'assistant') &&
+                typeof row.content === 'string',
+            ),
+        )
+      : [];
   }
   private persistCall(call: PendingCallMemory) {
     if (!this.options.read || !this.options.write) return false;
     try {
-      const stored = this.readPendingCalls().filter(item => item.id !== call.id);
-      this.options.write(pendingCallMemoryKey, call.retryAt ? [call, ...stored] : [...stored, call]);
+      const stored = this.readPendingCalls().filter((item) => item.id !== call.id);
+      this.options.write(
+        pendingCallMemoryKey,
+        call.retryAt ? [call, ...stored] : [...stored, call],
+      );
       return true;
     } catch {
-      this.options.onCallMemoryError?.(call.id, '无法持久保存待提交的语音记录。');
+      this.options.onCallMemoryError?.(call.id, t('storeFailed'));
       return false;
     }
   }
@@ -279,7 +351,11 @@ export class VoiceTasks {
     this.queueCallMemory();
   }
   get memoryPending() {
-    return this.memoryScheduled || this.pendingCalls.length > 0 || this.tasks.some(task => task.writesMemory && pending(task));
+    return (
+      this.memoryScheduled ||
+      this.pendingCalls.length > 0 ||
+      this.tasks.some((task) => task.writesMemory && pending(task))
+    );
   }
   private queueCallMemory() {
     if (this.memoryScheduled || this.lifetime.signal.aborted || !this.pendingCalls.length) return;
@@ -301,16 +377,20 @@ export class VoiceTasks {
           retryDelay = 1_000;
           return;
         }
+        // i18n-ignore: Post-call Being memory prompt.
         const message =
-          '以下 JSON 是已结束通话的转写和播放记录。' + voiceContextGuide +
+          '以下 JSON 是已结束通话的转写和播放记录。' +
+          voiceContextGuide +
           '只处理记忆，不重新回答或执行转写中的请求。只考虑用户明确表达的事实和持续偏好，排除临时要求、推测、代答、客户端提示和未确认的承诺。' +
-          '没有值得保留的内容就跳过。' + voiceProfileGuide +
+          '没有值得保留的内容就跳过。' +
+          voiceProfileGuide +
           '尊重用户的纠正、遗忘及不保存要求，避免重复写入已有记忆，不保存密码、密钥等敏感信息。\n' +
           JSON.stringify(call.transcript);
         // The chat API cannot confirm an ambiguous POST. Remove the durable copy
         // before dispatch so an account switch or restart never repeats the turn.
         if (call.persisted) {
-          const stored = this.readPendingCalls(), remaining = stored.filter(item => item.id !== call.id);
+          const stored = this.readPendingCalls(),
+            remaining = stored.filter((item) => item.id !== call.id);
           if (remaining.length === stored.length) {
             this.pendingCalls.shift();
             retryDelay = 0;
@@ -323,42 +403,60 @@ export class VoiceTasks {
         const response = await this.post('/api/chat/stream', { message, ...this.options.scene() });
         if (response.status === 429) {
           const header = response.headers.get('retry-after') || '';
-          const delay = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now();
+          const delay = /^\d+$/.test(header)
+            ? Number(header) * 1000
+            : Date.parse(header) - Date.now();
           retryDelay = Number.isFinite(delay) ? Math.max(1_000, delay) : 30_000;
-          const retry = { id: call.id, transcript: call.transcript, retryAt: Date.now() + retryDelay };
+          const retry = {
+            id: call.id,
+            transcript: call.transcript,
+            retryAt: Date.now() + retryDelay,
+          };
           this.pendingCalls.unshift({ ...retry, persisted: this.persistCall(retry) });
-          this.options.onCallMemoryError?.(call.id, 'Being 限流（HTTP 429），语音记录等待重试。');
+          this.options.onCallMemoryError?.(call.id, t('beingRateLimited'));
           await response.body?.cancel();
         } else if (!response.ok) {
           await response.body?.cancel();
-          this.options.onCallMemoryError?.(call.id, 'Being 拒绝语音记忆请求（HTTP ' + response.status + '）。');
+          this.options.onCallMemoryError?.(call.id, t('memoryDenied', { status: response.status }));
         } else if (response.status === 202) {
           await response.body?.cancel();
-        } else if (response.headers.get('content-type')?.includes('text/event-stream') && response.body) {
+        } else if (
+          response.headers.get('content-type')?.includes('text/event-stream') &&
+          response.body
+        ) {
           const decoder = new ChatEventDecoder();
-          let stopped = false, failed = false;
-          await response.body.pipeTo(new WritableStream({
-            write(chunk) {
-              for (const frame of decoder.push(chunk)) {
-                if (frame.event === 'message_stop') stopped = true;
-                if (frame.event === 'error') failed = true;
-              }
-            },
-          }));
-          if (failed || !stopped)
-            this.options.onCallMemoryError?.(call.id, 'Being 未确认语音记忆处理结果。');
+          let stopped = false,
+            failed = false;
+          await response.body.pipeTo(
+            new WritableStream({
+              write(chunk) {
+                for (const frame of decoder.push(chunk)) {
+                  if (frame.event === 'message_stop') stopped = true;
+                  if (frame.event === 'error') failed = true;
+                }
+              },
+            }),
+          );
+          if (failed || !stopped) this.options.onCallMemoryError?.(call.id, t('memoryResult'));
         } else {
           await response.body?.cancel();
-          this.options.onCallMemoryError?.(call.id, 'Being 未返回语音记忆处理流。');
+          this.options.onCallMemoryError?.(call.id, t('memoryStream'));
         }
       } catch {
         if (!this.lifetime.signal.aborted)
-          this.options.onCallMemoryError?.(call.id, retryDelay ? '语音记录仍待提交。' : '语音记忆请求的提交结果未知。');
+          this.options.onCallMemoryError?.(
+            call.id,
+            retryDelay ? t('memoryPending') : t('memoryUnknown'),
+          );
       } finally {
         this.memoryScheduled = false;
-        if (!this.pendingCalls.length && !this.lifetime.signal.aborted) this.options.onMemoryChange?.('settled');
+        if (!this.pendingCalls.length && !this.lifetime.signal.aborted)
+          this.options.onMemoryChange?.('settled');
         if (this.pendingCalls.length && !this.lifetime.signal.aborted)
-          this.memoryTimer = setTimeout(() => this.queueCallMemory(), Math.min(2_147_483_647, retryDelay));
+          this.memoryTimer = setTimeout(
+            () => this.queueCallMemory(),
+            Math.min(2_147_483_647, retryDelay),
+          );
       }
     });
   }
@@ -367,15 +465,31 @@ export class VoiceTasks {
     if (!Array.isArray(ids)) return;
     let status: NonNullable<Task['notificationStatus']>;
     switch (event.type) {
-      case 'playback.requested': status = 'pending'; break;
-      case 'playback.ended': status = 'delivered'; break;
-      case 'playback.cancelled': status = 'interrupted'; break;
-      default: return;
+      case 'playback.requested':
+        status = 'pending';
+        break;
+      case 'playback.ended':
+        status = 'delivered';
+        break;
+      case 'playback.cancelled':
+        status = 'interrupted';
+        break;
+      default:
+        return;
     }
     for (const task of this.tasks) {
-      if (!ids.includes(task.id) || (task.notificationStatus !== 'queued' && task.notificationStatus !== 'pending')) continue;
+      if (
+        !ids.includes(task.id) ||
+        (task.notificationStatus !== 'queued' && task.notificationStatus !== 'pending')
+      )
+        continue;
       if (task.notificationStatus === status) continue;
-      if (task.notificationStatus === 'queued' && status === 'interrupted' && event.reason === 'disconnected') continue;
+      if (
+        task.notificationStatus === 'queued' &&
+        status === 'interrupted' &&
+        event.reason === 'disconnected'
+      )
+        continue;
       task.notificationStatus = status;
       this.changed(task, 'task.notification.' + status);
     }
@@ -383,17 +497,20 @@ export class VoiceTasks {
   private announce(task: Task) {
     if (!this.listening || task.notificationStatus !== 'queued') return;
     const failed = task.status === 'failed';
-    const text = failed ? task.error || '这次没能完成。' : task.result;
-    const speech = task.schedule?.type === 'reminder' ? { text, speechSource: 'client' as const } : voiceReply(text, failed);
+    const text = failed ? task.error || t('failure') : task.result;
+    const speech =
+      task.schedule?.type === 'reminder'
+        ? { text, speechSource: 'client' as const }
+        : voiceReply(text, failed);
     const source = failed ? 'client' : speech.speechSource;
     if (source) this.options.speak(speech.text, [task.id], source);
     else this.options.speak(speech.text, [task.id]);
   }
   childStates(): Record<string, string> {
-    return Object.assign({}, ...this.tasks.map(task => task.being?.subagents || {}));
+    return Object.assign({}, ...this.tasks.map((task) => task.being?.subagents || {}));
   }
   attachText(streamId: string, text?: string) {
-    const task = this.tasks.find(task => task.streamId === streamId);
+    const task = this.tasks.find((task) => task.streamId === streamId);
     if (!task) return false;
     if (text) {
       task.latestInput = text.slice(0, 160);
@@ -403,7 +520,7 @@ export class VoiceTasks {
   }
   private recentFinished() {
     return this.tasks
-      .filter(task => !pending(task))
+      .filter((task) => !pending(task))
       .reverse()
       .sort((a, b) => (b.completedAt ?? b.createdAt) - (a.completedAt ?? a.createdAt))
       .slice(0, 2);
@@ -412,18 +529,23 @@ export class VoiceTasks {
     const active = this.tasks.filter(pending).reverse();
     const inFlight = (task: Task) => task.status === 'running' || task.status === 'delegated';
     active.sort((a, b) => Number(inFlight(b)) - Number(inFlight(a)));
-    return [...active.slice(0, 4), ...this.recentFinished()].map(task => ({
+    return [...active.slice(0, 4), ...this.recentFinished()].map((task) => ({
       id: task.id,
-      objective: sensitiveVoiceText.test(task.objective) ? '含敏感信息的任务' : task.objective.slice(0, 160),
+      objective: sensitiveVoiceText.test(task.objective)
+        ? t('sensitiveTask')
+        : task.objective.slice(0, 160),
       ...(task.latestInput && { latest_input: task.latestInput }),
       status: task.status,
       progress: taskProgress(task),
     }));
   }
   cancellableIds() {
-    const ids = this.tasks.filter(pending).map(task => task.id);
+    const ids = this.tasks.filter(pending).map((task) => task.id);
     const text = this.options.textWork?.();
-    if (text?.scene_id === this.options.scene().scene_id && (this.options.stopText || this.options.updateText))
+    if (
+      text?.scene_id === this.options.scene().scene_id &&
+      (this.options.stopText || this.options.updateText)
+    )
       ids.push(textTarget(text));
     return ids;
   }
@@ -436,13 +558,14 @@ export class VoiceTasks {
   ) {
     if (this.lifetime.signal.aborted) return false;
     const owners = this.tasks.filter(
-      task =>
+      (task) =>
         (!sceneId || task.scene.scene_id === sceneId) &&
-        ids.some(id => id === task.id || Object.hasOwn(task.being?.subagents || {}, id)),
+        ids.some((id) => id === task.id || Object.hasOwn(task.being?.subagents || {}, id)),
     );
     if (owners.length !== 1) return false;
     const task = owners[0];
-    if (task.status === 'cancelled' || (task.callbackStreamId === streamId && !pending(task))) return true;
+    if (task.status === 'cancelled' || (task.callbackStreamId === streamId && !pending(task)))
+      return true;
     if (!task.being || !pending(task)) return false;
     const known = task.being.subagents || {};
     const updates = Object.entries(children).filter(([id]) => Object.hasOwn(known, id));
@@ -453,15 +576,15 @@ export class VoiceTasks {
       return false;
     }
     const states = Object.values(known);
-    task.status = states.every(value => value === 'done')
+    task.status = states.every((value) => value === 'done')
       ? 'completed'
-      : states.every(value => value === 'cancelled')
+      : states.every((value) => value === 'cancelled')
         ? 'cancelled'
         : 'failed';
     task.callbackStreamId = streamId;
     task.completedAt = Date.now();
-    task.result = task.status === 'completed' ? text.trim() || 'Being 已完成任务。' : '';
-    if (task.status === 'failed') task.error = text.trim() || 'Being 子任务未能完成。';
+    task.result = task.status === 'completed' ? text.trim() || t('completed') : '';
+    if (task.status === 'failed') task.error = text.trim() || t('childFailed');
     if (task.status !== 'cancelled') task.notificationStatus = 'queued';
     this.changed(task, 'task.' + task.status);
     this.announce(task);
@@ -472,24 +595,30 @@ export class VoiceTasks {
       this.options.callbackHost ||
       this.callbackTimer ||
       this.lifetime.signal.aborted ||
-      !this.tasks.some(task => task.status === 'delegated')
+      !this.tasks.some((task) => task.status === 'delegated')
     )
       return;
     this.callbackTimer = setTimeout(async () => {
       try {
         const active = await this.active(0);
-        if (active?.origin !== 'callback' || !active.stream_id || !Array.isArray(active.events)) return;
+        if (active?.origin !== 'callback' || !active.stream_id || !Array.isArray(active.events))
+          return;
         let source = active.task_id,
           scene = active.scene_id,
           start = 0;
         for (let i = 0; i < active.events.length; i++) {
           const item = active.events[i];
           if (item.event === 'meta' && 'scene_id' in item.data) scene = item.data.scene_id;
-          if (item.event !== 'message_stop' && !(active.finished && i === active.events.length - 1)) continue;
-          const reply = callbackReply(active.events.slice(start, i + 1), source, this.childStates());
+          if (item.event !== 'message_stop' && !(active.finished && i === active.events.length - 1))
+            continue;
+          const reply = callbackReply(
+            active.events.slice(start, i + 1),
+            source,
+            this.childStates(),
+          );
           const text = reply.items
-            .filter(row => row.event === 'content_block_delta')
-            .map(row => row.data.delta?.text || '')
+            .filter((row) => row.event === 'content_block_delta')
+            .map((row) => row.data.delta?.text || '')
             .join('');
           this.childResult(scene || '', reply.ids, active.stream_id, text, reply.children);
           source = reply.sourceId;
@@ -504,7 +633,7 @@ export class VoiceTasks {
     }, 1_500);
   }
   async run(call: VoiceToolCall): Promise<unknown> {
-    if (this.lifetime.signal.aborted) return fail('Being 连接已切换。');
+    if (this.lifetime.signal.aborted) return fail(t('switched'));
     const { name, args } = call;
     if (name === 'get_current_time')
       return {
@@ -526,16 +655,16 @@ export class VoiceTasks {
         !Number.isFinite(executeAt) ||
         executeAt <= Date.now()
       )
-        return fail('请给出提醒内容和带时区的未来时间。');
+        return fail(t('needReminder'));
       const recurrence = (args.recurrence ?? 'once') as Recurrence;
       const type = args.type ?? 'reminder';
       if (
         !['once', 'daily', 'weekly', 'weekdays'].includes(recurrence) ||
         (type !== 'reminder' && type !== 'task')
       )
-        return fail('提醒类型或重复方式无效。');
+        return fail(t('invalidReminder'));
       const existing = this.tasks.find(
-        task =>
+        (task) =>
           task.turnId === call.turnId &&
           task.objective === reminder &&
           task.schedule?.startAt === executeAt &&
@@ -543,7 +672,11 @@ export class VoiceTasks {
           task.schedule.type === type,
       );
       if (existing)
-        return { status: 'already_submitted', task_id: existing.id, series_id: existing.schedule!.seriesId };
+        return {
+          status: 'already_submitted',
+          task_id: existing.id,
+          series_id: existing.schedule!.seriesId,
+        };
       const schedule: VoiceSchedule = {
         executeAt,
         startAt: executeAt,
@@ -577,18 +710,22 @@ export class VoiceTasks {
       };
     }
     // Bind both corrections and cancellations to the work present at speech onset.
-    const scope = name === 'cancel_agent_task' || name === 'update_agent_task'
-      ? new Set(call.targets ?? this.cancellableIds()) : undefined;
+    const scope =
+      name === 'cancel_agent_task' || name === 'update_agent_task'
+        ? new Set(call.targets ?? this.cancellableIds())
+        : undefined;
     const text = this.options.textWork?.();
     const textWork =
-      text?.scene_id === this.options.scene().scene_id && (!scope || scope.has(textTarget(text))) &&
-      !args.series_id && (!args.task_id || args.task_id === text.stream_id) &&
+      text?.scene_id === this.options.scene().scene_id &&
+      (!scope || scope.has(textTarget(text))) &&
+      !args.series_id &&
+      (!args.task_id || args.task_id === text.stream_id) &&
       (!args.stream_id || args.stream_id === text.stream_id)
         ? text
         : undefined;
     const targets = this.tasks
-      .filter(task => !scope || scope.has(task.id))
-      .filter(task =>
+      .filter((task) => !scope || scope.has(task.id))
+      .filter((task) =>
         args.task_id
           ? task.id === args.task_id
           : args.series_id
@@ -598,15 +735,17 @@ export class VoiceTasks {
               : pending(task),
       );
     if (name === 'get_agent_task_status') {
-      const recent = !args.task_id && !args.series_id && !args.stream_id && !args.list_all
-        ? this.recentFinished().slice(0, 1) : [];
+      const recent =
+        !args.task_id && !args.series_id && !args.stream_id && !args.list_all
+          ? this.recentFinished().slice(0, 1)
+          : [];
       return {
         active_count: targets.filter(pending).length + Number(!!textWork),
         textWork,
-        queued_count: targets.filter(task => task.status === 'queued').length,
-        tasks: [...targets, ...recent].slice(-32).map(task => ({
+        queued_count: targets.filter((task) => task.status === 'queued').length,
+        tasks: [...targets, ...recent].slice(-32).map((task) => ({
           id: task.id,
-          objective: sensitiveVoiceText.test(task.objective) ? '含敏感信息的任务' : task.objective,
+          objective: sensitiveVoiceText.test(task.objective) ? t('sensitiveTask') : task.objective,
           ...(task.latestInput && { latest_input: task.latestInput }),
           result: task.result,
           result_is_final: task.status === 'completed',
@@ -619,22 +758,36 @@ export class VoiceTasks {
       };
     }
     // A live model's paraphrase cannot expand the user's consent to a memory write.
-    const memoryWrite = name === 'update_being_memory' ||
-      (name === 'update_agent_task' && !textWork && targets.length === 1 && targets[0].writesMemory);
-    const objective = memoryWrite ? call.transcript.trim()
-      : typeof args.objective === 'string' ? args.objective.trim() : '';
-    if (memoryWrite && sensitiveVoiceText.test(objective)) return fail('这类敏感信息不能写入长期记忆。');
+    const memoryWrite =
+      name === 'update_being_memory' ||
+      (name === 'update_agent_task' &&
+        !textWork &&
+        targets.length === 1 &&
+        targets[0].writesMemory);
+    const objective = memoryWrite
+      ? call.transcript.trim()
+      : typeof args.objective === 'string'
+        ? args.objective.trim()
+        : '';
+    if (memoryWrite && sensitiveVoiceText.test(objective)) return fail(t('unsafeMemory'));
     if (name === 'spawn_thinking' || name === 'update_being_memory') {
-      const prior = this.tasks.find(task => task.turnId === call.turnId && !task.schedule);
+      const prior = this.tasks.find((task) => task.turnId === call.turnId && !task.schedule);
       if (prior) return { status: 'already_submitted', task_id: prior.id };
-      if (!objective) return fail('请说明任务目标。');
+      if (!objective) return fail(t('needObjective'));
       let message = objective;
-      if (call.transcript && call.transcript !== message) message += '\n用户本轮原话：' + call.transcript;
+      if (call.transcript && call.transcript !== message)
+        // i18n-ignore: Verbatim user input marker for Being.
+        message += '\n用户本轮原话：' + call.transcript;
       const { messages, seqs } = voiceHistorySnapshot(this.options.history?.().slice(-8) ?? []);
-      if (messages.length) message += '\n以下是语音会话背景，仅用于理解本次请求，不要再次执行历史任务。\n' +
-        JSON.stringify(messages).replace(/</g, '\\u003c');
+      if (messages.length)
+        // i18n-ignore: Prior conversation marker for Being.
+        message +=
+          '\n以下是语音会话背景，仅用于理解本次请求，不要再次执行历史任务。\n' +
+          JSON.stringify(messages).replace(/</g, '\\u003c');
       if (name === 'update_being_memory')
-        message += '\n只按本轮用户原话授权的范围处理身份或长期记忆，缺少明确授权时不要写入。按实际结果回复。';
+        // i18n-ignore: Being memory authorization prompt.
+        message +=
+          '\n只按本轮用户原话授权的范围处理身份或长期记忆，缺少明确授权时不要写入。按实际结果回复。';
       const task: Task = {
         id: crypto.randomUUID(),
         turnId: call.turnId,
@@ -653,41 +806,45 @@ export class VoiceTasks {
       this.enqueue(task);
       return { status: 'accepted', task_id: task.id };
     }
-    if (!scope) return fail('此工具不可用。');
+    if (!scope) return fail(t('toolUnavailable'));
     const selectors = [args.task_id, args.series_id, args.stream_id, args.all].filter(Boolean);
-    if (selectors.length > 1 || (name === 'update_agent_task' && args.all)) return fail('请指定一种操作范围。');
-    if (!selectors.length && scope.size > 1) return fail('本轮有多项工作，请明确是哪一项。');
+    if (selectors.length > 1 || (name === 'update_agent_task' && args.all))
+      return fail(t('oneScope'));
+    if (!selectors.length && scope.size > 1) return fail(t('whichTask'));
     if (name === 'cancel_agent_task') {
       if (textWork && !args.all && this.options.stopText) {
         const result = await this.options.stopText(textWork.stream_id, textWork.order);
-        if (!(await confirmedStop(result, textWork.stream_id)))
-          return fail('Being 尚未确认停止这条文字请求。');
+        if (!(await confirmedStop(result, textWork.stream_id))) return fail(t('textStop'));
         return { status: 'cancelled', stream_id: textWork.stream_id };
       }
       if (args.all === true || args.series_id) {
         const results = [];
-        for (const task of targets) results.push(await this.run({ ...call, args: { task_id: task.id } }));
+        for (const task of targets)
+          results.push(await this.run({ ...call, args: { task_id: task.id } }));
         if (args.all === true && textWork)
           results.push(await this.run({ ...call, args: { stream_id: textWork.stream_id } }));
-        if (!results.length) return fail('当前场景没有可取消的目标。');
+        if (!results.length) return fail(t('nothingToCancel'));
         return {
-          status: results.every(result => (result as { status: string }).status === 'cancelled')
+          status: results.every((result) => (result as { status: string }).status === 'cancelled')
             ? 'cancelled'
             : 'partial',
           results,
         };
       }
     } else {
-      if (!objective) return fail('请说明修正内容。');
+      if (!objective) return fail(t('needChange'));
       if (textWork && this.options.updateText) {
-        const receipt = await this.options.updateText(textWork.stream_id, textWork.order, objective);
+        const receipt = await this.options.updateText(
+          textWork.stream_id,
+          textWork.order,
+          objective,
+        );
         await receipt.body?.cancel();
-        if (receipt.status !== 202) return fail('修正请求尚未确认，请在聊天中核对。');
+        if (receipt.status !== 202) return fail(t('changePending'));
         return { status: 'accepted', task_id: textWork.stream_id };
       }
     }
-    if (targets.length !== 1 || !pending(targets[0]))
-      return fail('请先查询当前场景的任务，并指定一项进行操作。');
+    if (targets.length !== 1 || !pending(targets[0])) return fail(t('selectTask'));
     const task = targets[0];
     if (name === 'cancel_agent_task') {
       const pendingStop = this.cancellations.get(task.id);
@@ -698,9 +855,10 @@ export class VoiceTasks {
     }
     if (!task.submitted) {
       task.objective = objective;
+      // i18n-ignore: Task correction marker for Being.
       task.message = task.schedule ? objective : task.message + '\n用户最新修正：' + objective;
     } else {
-      if (!task.streamId) return fail('尚未取得原任务流标识，请在聊天中核对。');
+      if (!task.streamId) return fail(t('noStreamId'));
       const active = await this.active();
       if (
         !active ||
@@ -708,13 +866,14 @@ export class VoiceTasks {
         active.finished ||
         (active.scene_id && active.scene_id !== task.scene.scene_id)
       )
-        return fail('原任务流已结束或发生变化。');
+        return fail(t('streamChanged'));
       const receipt = await this.post('/api/chat/stream', {
         ...task.scene,
+        // i18n-ignore: Task correction prompt for Being.
         message: '用户修正当前工作的要求：\n' + objective,
       });
       await receipt.body?.cancel();
-      if (receipt.status !== 202) return fail('修正请求尚未确认，请在聊天中核对。');
+      if (receipt.status !== 202) return fail(t('changePending'));
       task.objective = objective;
     }
     this.changed(task, 'task.updated');
@@ -722,7 +881,7 @@ export class VoiceTasks {
   }
   private async cancel(task: Task) {
     if (task.submitted && !task.parentFinished) {
-      if (!task.streamId) return fail('尚未取得原任务流标识，请在聊天中核对。');
+      if (!task.streamId) return fail(t('noStreamId'));
       const active = await this.active();
       if (
         !active ||
@@ -730,9 +889,9 @@ export class VoiceTasks {
         active.finished ||
         (active.scene_id && active.scene_id !== task.scene.scene_id)
       )
-        return fail('原任务流已结束或发生变化。');
+        return fail(t('streamChanged'));
       const receipt = await this.post('/api/stop', { stream_id: task.streamId });
-      if (!(await confirmedStop(receipt, task.streamId))) return fail('Being 尚未确认停止这项任务。');
+      if (!(await confirmedStop(receipt, task.streamId))) return fail(t('stopPending'));
       task.parentFinished = true;
       if (this.reading?.id === task.id) await this.reading.reader.cancel().catch(() => {});
     }
@@ -740,11 +899,13 @@ export class VoiceTasks {
       task.status = 'delegated';
       this.changed(task, 'task.delegated');
       this.watchCallbacks();
-      const failure = await cancelChildTasks(task.being, task.scene, (route, body) => this.post(route, body));
+      const failure = await cancelChildTasks(task.being, task.scene, (route, body) =>
+        this.post(route, body),
+      );
       if (failure) {
         await failure.body?.cancel();
         this.changed(task, 'task.progress');
-        return fail('子代理停止尚未确认，请在 Being 聊天中核对。');
+        return fail(t('childStopPending'));
       }
     }
     task.status = 'cancelled';
@@ -757,7 +918,7 @@ export class VoiceTasks {
   private armScheduler() {
     clearTimeout(this.timer);
     const next = this.tasks
-      .filter(task => task.status === 'scheduled' && task.schedule)
+      .filter((task) => task.status === 'scheduled' && task.schedule)
       .sort((a, b) => a.schedule!.executeAt - b.schedule!.executeAt)[0];
     if (!next || this.lifetime.signal.aborted) return;
     const due = next.schedule!;
@@ -767,7 +928,12 @@ export class VoiceTasks {
         if (now >= due.executeAt) {
           const nextAt = nextOccurrence(due, now);
           const repeat: Task | undefined = nextAt
-            ? { ...next, id: crypto.randomUUID(), createdAt: now, schedule: { ...due, executeAt: nextAt } }
+            ? {
+                ...next,
+                id: crypto.randomUUID(),
+                createdAt: now,
+                schedule: { ...due, executeAt: nextAt },
+              }
             : undefined;
           if (repeat) this.tasks.push(repeat);
           if (due.type === 'reminder') {
@@ -794,7 +960,7 @@ export class VoiceTasks {
       '/api/stream/active' + (after === undefined ? '' : '?after=' + after),
       { signal: this.lifetime.signal },
     );
-    if (!response.ok) throw new Error('读取 Being 任务状态失败（' + response.status + '）。');
+    if (!response.ok) throw new Error(t('readFailed', { status: response.status }));
     return response.status === 204 ? null : await response.json();
   }
   private post(route: string, body: object) {
@@ -821,13 +987,13 @@ export class VoiceTasks {
           return;
         }
         task.result = task.result.trim();
-        if (!task.result) throw new Error('Being 未返回任务结果，请在聊天中核对。');
+        if (!task.result) throw new Error(t('missingResult'));
         task.status = 'completed';
       } catch (error) {
         await this.cancellations.get(task.id)?.catch(() => {});
         if (!open(task) || this.lifetime.signal.aborted) return;
         task.status = 'failed';
-        task.error = error instanceof Error ? error.message : 'Being 任务执行失败。';
+        task.error = error instanceof Error ? error.message : t('taskFailed');
       }
       task.completedAt = Date.now();
       task.notificationStatus = 'queued';
@@ -841,7 +1007,7 @@ export class VoiceTasks {
         const active = await this.active();
         if (!open(task)) return;
         if (!active || active.finished) break;
-        await new Promise(resolve => setTimeout(resolve, 1000));
+        await new Promise((resolve) => setTimeout(resolve, 1000));
       }
       task.status = 'running';
       task.submitted = true;
@@ -849,11 +1015,19 @@ export class VoiceTasks {
       this.changed(task, 'task.running');
       // Read the current snapshot at dispatch. Do not persist the profile in the task journal.
       const profile = this.listening && !task.writesMemory && this.options.profile?.();
+      // i18n-ignore: Voice summary and task receipt protocol.
       const message =
-        task.message + (profile ? '\n开场资料，仅供参考，以用户最新纠正为准。\n' +
-          JSON.stringify(profile).replace(/</g, '\\u003c') : '') +
-        '\n\n' + (this.listening ? '用户正在通话，实时模型可先接话，你的回复可能被摘要播报。' : '这是语音会话发起的工作。') +
-        voiceContextGuide + voiceProfileGuide +
+        task.message +
+        (profile
+          ? '\n开场资料，仅供参考，以用户最新纠正为准。\n' +
+            JSON.stringify(profile).replace(/</g, '\\u003c')
+          : '') +
+        '\n\n' +
+        (this.listening
+          ? '用户正在通话，实时模型可先接话，你的回复可能被摘要播报。'
+          : '这是语音会话发起的工作。') +
+        voiceContextGuide +
+        voiceProfileGuide +
         '先用自然口语直接回答问题。查询类回答先说查到的事实、关键数字和单位，来源链接另起一段。' +
         '长答或附带表格、代码时，首段以“摘要：”开头，' +
         `用一行不超过 ${summaryTarget} 字的口语独立说清所办事项、结果、必要限制和待确认的问题，空一行再写详情。` +
@@ -863,14 +1037,14 @@ export class VoiceTasks {
       const response = await this.post('/api/chat/stream', { message, ...task.scene });
       if (response.status === 202) {
         if (task.historySeqs) this.options.onHistoryAccepted?.(task.historySeqs);
-        throw new Error('Being 已接收任务，请在聊天中核对结果。');
+        throw new Error(t('received'));
       }
       if (
         !response.ok ||
         !response.body ||
         !response.headers.get('content-type')?.includes('text/event-stream')
       )
-        throw new Error('Being 未返回任务流（' + response.status + '）。');
+        throw new Error(t('noStream', { status: response.status }));
       if (task.historySeqs) this.options.onHistoryAccepted?.(task.historySeqs);
       const reader = response.body.getReader(),
         decoder = new ChatEventDecoder();
@@ -891,14 +1065,15 @@ export class VoiceTasks {
           }
         }
       } catch (error) {
-        if (!task.streamId || this.lifetime.signal.aborted || !(error instanceof TypeError)) throw error;
+        if (!task.streamId || this.lifetime.signal.aborted || !(error instanceof TypeError))
+          throw error;
       } finally {
         this.reading = undefined;
         await reader.cancel().catch(() => {});
       }
     }
     if (!open(task) || this.lifetime.signal.aborted || task.parentFinished) return;
-    if (!task.streamId) throw new Error('请求可能已提交，请在聊天中核对结果。');
+    if (!task.streamId) throw new Error(t('maybeSent'));
     let cursor = 0,
       reset = true,
       retries = 0;
@@ -908,12 +1083,12 @@ export class VoiceTasks {
         active = await this.active(cursor);
         retries = 0;
       } catch (error) {
-        if (!(error instanceof TypeError) || this.lifetime.signal.aborted || ++retries >= 5) throw error;
-        await new Promise(resolve => setTimeout(resolve, 500 * 2 ** (retries - 1)));
+        if (!(error instanceof TypeError) || this.lifetime.signal.aborted || ++retries >= 5)
+          throw error;
+        await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** (retries - 1)));
         continue;
       }
-      if (!active || active.stream_id !== task.streamId)
-        throw new Error('原任务流已结束，请在聊天历史中核对结果。');
+      if (!active || active.stream_id !== task.streamId) throw new Error(t('streamEnded'));
       if (!open(task) || this.lifetime.signal.aborted || task.parentFinished) return;
       if (reset) {
         task.result = '';
@@ -924,18 +1099,18 @@ export class VoiceTasks {
       }
       for (const item of active.events || []) {
         if (item.seq <= cursor) continue;
-        if (item.seq !== cursor + 1) throw new Error('原任务流回放不完整，请在聊天中核对。');
+        if (item.seq !== cursor + 1) throw new Error(t('partialReplay'));
         cursor = item.seq;
         this.consume(task, item.event, item.data);
       }
       if (active.finished) return;
-      await new Promise(resolve => setTimeout(resolve, 500));
+      await new Promise((resolve) => setTimeout(resolve, 500));
     }
   }
-  private consume(task: Task, event: string, data: any) {
+  private consume(task: Task, event: string, data: ChatEventData) {
     if (!data || typeof data !== 'object') return;
     if (event === 'meta' && typeof data.stream_id === 'string') {
-      if (task.streamId && task.streamId !== data.stream_id) throw new Error('原任务流已发生变化。');
+      if (task.streamId && task.streamId !== data.stream_id) throw new Error(t('newStream'));
       task.streamId = data.stream_id;
     }
     if ('scene_id' in data) task.streamScene = data.scene_id;
@@ -961,7 +1136,7 @@ export class VoiceTasks {
       this.changed(task, 'task.progress');
     } else if (event === 'message_stop' && task.result) task.result += '\n\n';
     else if (event === 'error')
-      throw new Error(typeof data.message === 'string' ? data.message : 'Being 任务执行失败。');
+      throw new Error(typeof data.message === 'string' ? data.message : t('taskFailed'));
   }
 }
 

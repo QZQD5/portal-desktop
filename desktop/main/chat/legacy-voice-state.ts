@@ -1,6 +1,7 @@
+import { t } from '../locales/voice';
 import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import type { ChatScene } from '../../shared/types';
+import type { ChatScene } from '../../shared/chat/scenes';
 import { pendingChildren } from '../../shared/subagent-receipts';
 import type { NativeHistory } from './native-history';
 
@@ -21,8 +22,12 @@ export function importLegacyVoiceState(
   const db = new DatabaseSync(file, { readOnly: true });
   try {
     if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kv'").get()) return;
-    const rows = db.prepare("SELECT key,value FROM kv WHERE key IN ('notes','notes_v2','tasks')").all();
-    const values = Object.fromEntries(rows.map((row) => [String(row.key), JSON.parse(String(row.value))]));
+    const rows = db
+      .prepare("SELECT key,value FROM kv WHERE key IN ('notes','notes_v2','tasks')")
+      .all();
+    const values = Object.fromEntries(
+      rows.map((row) => [String(row.key), JSON.parse(String(row.value))]),
+    );
     history.transaction(() => {
       const prefix = 'native-voice-tasks:';
       const notes = values.notes_v2 ?? values.notes;
@@ -76,15 +81,19 @@ export function importLegacyVoiceState(
             seriesId: schedule.seriesId ?? task.seriesId ?? task.id,
           };
         } else if (!['completed', 'cancelled', 'failed'].includes(task.status)) {
-          if (correlated && ['running', 'recovering', 'finalizing', 'delegated'].includes(task.status)) {
+          if (
+            correlated &&
+            ['running', 'recovering', 'finalizing', 'delegated'].includes(task.status)
+          ) {
             row.submitted = true;
             row.streamId = receipt.stream_id;
             row.being = { subagents: receipt.subagents, subagentCalls: receipt.subagentCalls };
-            row.status = task.status === 'delegated' && pendingChildren(row.being) ? 'delegated' : 'running';
+            row.status =
+              task.status === 'delegated' && pendingChildren(row.being) ? 'delegated' : 'running';
             row.parentFinished = row.status === 'delegated';
           } else {
             row.status = 'failed';
-            row.error = '旧任务缺少可安全恢复的回执，请在 Being 中核对。';
+            row.error = t('legacyReceipt');
           }
         }
         const key = prefix + tokenHash + ':' + scene.scene_id;

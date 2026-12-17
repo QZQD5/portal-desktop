@@ -1,0 +1,243 @@
+# Town Client architecture / 客户端架构
+
+[简体中文](#简体中文) · [English](#english)
+
+## 简体中文
+
+桌面和 Web 共用对话、小镇和一部分界面组件。下图的箭头表示源码依赖方向。桌面页面通过受信协议和 preload 调用宿主，不直接导入主进程实现。
+
+```mermaid
+flowchart TD
+  Electron[desktop/main/app] --> Features[desktop/main 各功能]
+  Features --> Shared[desktop/shared]
+  Preload[desktop/preload] --> Shared
+  Shell[desktop/renderer/app] --> Chat[desktop/renderer/chat]
+  Shell --> Town[desktop/renderer/town]
+  Web[web 页面] --> Chat
+  Web --> Town
+  Chat --> UI[desktop/renderer/shared]
+  Town --> UI
+  Chat --> Shared
+  Town --> Shared
+  UI --> Shared
+  Server[web/server.mjs] --> Proxy[web/proxy.mjs]
+```
+
+### 从哪里开始
+
+| 要改什么 | 先看哪里 | 谁管理状态 |
+| --- | --- | --- |
+| 桌面启动与本机能力 | [启动组装](../desktop/main/app/bootstrap.ts) · [preload](../desktop/preload/preload.ts) | 各功能的主进程模块管理权限、本地资源和写入 |
+| 业务接口 | [协议入口](../desktop/main/app/protocol.ts) · [模型协议](../desktop/shared/llm.ts) | 页面用 `fetch(beings://…)`，主进程处理真实鉴权，保留上游状态与正文 |
+| Town 连接 | [本机凭据](../desktop/main/town/credentials.ts) · [共享客户端](../desktop/shared/town/client.ts) | 主进程持有本机密钥和持久化逻辑，桌面与 Web 复用请求协议 |
+| 聊天流与重放 | [会话挂载](../desktop/renderer/chat/hooks/use-chat-session.ts) · [会话调度](../desktop/renderer/chat/runtime/scenes.ts) · [流处理](../desktop/renderer/chat/runtime/stream.ts) | 会话拥有运行实例，流实例负责请求、计时和清理 |
+| 思考与工具记录 | [轮次活动](../desktop/renderer/chat/models/run-activity.ts) · [工具回执](../desktop/renderer/chat/models/tool-activity.ts) | 每个流实例持有独立记录，界面读取已发布的快照 |
+| 设置与连接器 | [设置导航](../desktop/renderer/app/components/settings.tsx) · [连接器目录](../desktop/renderer/connectors/hooks/use-connector-catalog.ts) · [工具开关](../desktop/renderer/connectors/hooks/use-connector-tools.ts) | 各分区管理局部交互，[授权会话](../desktop/renderer/connectors/runtime/connector-session.ts)在切换详情时保留待确认的授权 |
+| 事项 | [接口分发](../desktop/main/work/network.ts) · [查询](../desktop/main/work/queries) · [执行](../desktop/main/work/runs) | 查询只读，执行模块负责派发与生命周期，路由处理 HTTP |
+| Web 部署 | [浏览器入口](../web/main.tsx) · [服务入口](../web/server.mjs) · [部署方式](../web/README.md) | 浏览器负责页面和本地连接，独立服务负责静态资源与转接 |
+| 插件 | [SDK](../plugins/sdk/README.md) · [宿主](../desktop/main/plugins) · [兼容性](../plugins/DSH-COMPATIBILITY.md) | SDK 定义公开契约，宿主校验权限并释放订阅 |
+
+### 模块和依赖方向
+
+- 跨进程协议按功能归入 [chat](../desktop/shared/chat)、[town](../desktop/shared/town)、[plugins](../desktop/shared/plugins)、[work](../desktop/shared/work)、[home](../desktop/shared/home)、[files](../desktop/shared/files) 和 [subagent](../desktop/shared/subagent)。[host](../desktop/shared/host) 维护窗口、系统、工具库和 Portal 的宿主接口。[桌面接口](../desktop/shared/types.ts)组合这些能力，保留设置和快照。功能协议不依赖聚合接口或 IPC 映射。插件作者使用[公开 SDK](../plugins/sdk)，宿主内部的[清单](../desktop/shared/plugins/manifest.ts)和[命令参数校验](../desktop/shared/plugins/agent.ts)独立维护。
+- 在同一功能内，页面组合组件，模型持有可跨视图保留的状态。聊天与事项复用[活动视图](../desktop/renderer/shared/components/chat-activity.tsx)，聊天与预览复用[附件下载](../desktop/renderer/shared/components/attachment-download.tsx)和[图片浏览](../desktop/renderer/shared/components/attachment-gallery.tsx)。[模型设置](../desktop/renderer/app/components/model-settings.tsx)由应用壳组合。
+- 组件私有样式留在功能内。桌面和 Web 分别从[桌面样式](../desktop/renderer/app/styles.scss)和[网页样式](../web/styles.scss)引入需要的公共样式与 [Town 样式](../desktop/renderer/town/styles.scss)。Web [聊天帧](../web/page.tsx)的消息须匹配当前窗口、来源与会话版本。
+
+### 功能模块与状态归属
+
+桌面壳直接挂载 [React 对话视图](../desktop/renderer/chat/desktop-conversation.tsx)。每次切换会话来源时，壳创建独立的[宿主实例](../desktop/renderer/shared/services/chat-host.ts)，只向当前实例发送导航、设置和预览事件。[ChatFlow](../desktop/renderer/chat/components/chat-flow.tsx) 为消息列表和快速索引提供同一个历史窗口。恢复缓存和加载历史页时保留原有事件，页尾不额外添加分隔符。复制、编辑和打开示例由宿主回调处理。
+
+[交互示例](../desktop/renderer/chat/ui-examples-main.tsx)使用独立入口 `beings://chat/ui-examples.html`，按需加载。桌面主对话不加载聊天文档。Web 通过 `conversation.html` 承载独立会话，并传入示例组件。仅[测试工具](../tests/support/standalone-chat.mjs)临时生成旧聊天文档。
+
+普通短消息按内容收宽。[智能 UI 和工作方案](../desktop/renderer/chat/styles/intelligent-ui/_artifact.scss)从消息行获得可用宽度，操作区空间不足时换行。智能 UI 使用容器查询，不能靠标题撑开外层气泡。改动消息包装时，分别检查[生成中的表单](../tests/intelligent-ui/intelligent-ui-chat.mjs)、[主动推送和音频](../tests/attachments/chat-media-layout.mjs)、[工作卡片](../tests/chat/work-card-flow.mjs)及 [Web 历史回放](../tests/web-styles.mjs)。
+
+智能 UI 生成时先展示可用内容，完成后再显示“带入草稿”。有可见的专用继续按钮时，保留该按钮。展开和查看源码不切换引用对象。输入框从[当前界面快照](../desktop/renderer/chat/models/composer-ui-target.ts)选取最多三项可见值，优先展示与默认值不同的内容。摘要仅供核对，传给模型的完整快照仍按对话与版本隔离。取消引用保留草稿，用户确认发送后才提交。桌面与 Web 从交互示例返回时都保留已有草稿。
+
+首次打开桌面对话时，[迁移器](../desktop/renderer/chat/history/migrate.ts)通过临时隐藏帧读取旧 `beings://chat` 存储，按原账号和会话范围分批复制到桌面源。只补缺失记录，所有事务完成后再标记成功并启动聊天。失败可重试，旧数据保留。打包后运行 `node tests/chat/desktop-history-migration.mjs` 验证离线升级和重启。
+
+参考 DeepSeek Harness 的[客户端目录](https://github.com/deepseek-ai/deepseek-harness/tree/fcc0ad462172522aaf5c93a7b2e01f6b9f0b0159/packages/client)和[状态归属规则](https://github.com/deepseek-ai/deepseek-harness/blob/fcc0ad462172522aaf5c93a7b2e01f6b9f0b0159/packages/client/AGENTS.md)，Town 在现有进程目录内按功能组织代码。页面组合各部分，局部交互跟随组件，共享状态跟随所属实例。拆分时先确认谁负责创建、更新和释放资源。
+
+| Harness 目录 | Town 对应模块 | 职责 |
+| --- | --- | --- |
+| `ui-conversation` | [聊天页](../desktop/renderer/chat/page.tsx) · [会话切换](../desktop/renderer/app/models/chat-sessions.ts) · [宿主桥接](../desktop/renderer/chat/hooks/use-chat-bridge.ts) | 桌面壳管理会话选择和历史定位，桌面聊天组件按会话绑定和释放监听。 |
+| `ui-primitives` | [Markdown](../desktop/renderer/shared/components/markdown) · [图标](../desktop/renderer/shared/icons/icon.tsx) | 消息和预览复用渲染逻辑。用 `marked` 遍历嵌套链接，用 `lucide-react` 提供通用图标，定制路径按用途存放。 |
+| `ui-plugin-manager` | [管理页](../desktop/renderer/plugins/dsh/plugin-manager.tsx) · [详情](../desktop/renderer/plugins/dsh/plugin-detail.tsx) · [安装](../desktop/renderer/plugins/dsh/plugin-installer.tsx) | 管理页协调操作和离开确认，安装弹窗管理来源输入，详情页展示插件能力与配置。 |
+| `ui-goal`、`ui-plan` | [目标](../desktop/renderer/work/goals) · [快照同步](../desktop/renderer/work/runtime/snapshot-sync.ts) · [执行会话](../desktop/renderer/work/runtime/session-runs.ts) | 视图持有局部选择，事项实例按 Being 管理快照、执行与草稿，旧请求不能覆盖当前选择。 |
+
+[流解码](../desktop/shared/chat-sse.ts)为每个响应创建独立的 `eventsource-parser`，处理跨分块的 UTF-8 与换行符。[读取器](../desktop/renderer/chat/runtime/stream-reader.ts)负责游标和重放。主进程的 [Portal 后台服务](../desktop/main/portal/background.ts)管理启停与回滚，[注册记录](../desktop/main/portal/service-record.ts)、[状态读取](../desktop/main/portal/service-status.ts)、[历史清理](../desktop/main/portal/service-history.ts)和 [Windows 服务命令](../desktop/main/portal/windows-service.ts)各自独立。
+
+Windows 的[前台进程管理器](../desktop/main/portal/supervisor.ts)和[后台脚本](../desktop/main/portal/runner.ts)在每次启动引擎前清除上一次的 `.portal-ready.json`。这样，轮询不会打开即将被替换的旧文件。客户端只接受 PID 和本次启动随机值都匹配的就绪记录。启动检查期间退出由当前启动流程处理，已经运行的引擎退出后才由守护程序安排重启。Home 自动启动失败后保留当前 Being 的失败记录，用户可在 Portal 设置中手动重试。手动重试成功、回滚恢复原引擎成功或退出登录时，清除对应的启动失败记录。
+
+### 跨端改动放在哪里
+
+- **桌面 IPC**　[请求和事件](../desktop/shared/host/ipc.ts)约束[主进程注册](../desktop/main/app/ipc.ts)与 [preload 调用](../desktop/preload/ipc.ts)。普通请求复用 `DesktopAPI` 的参数和返回值，文件路径等转换单独声明。主进程核对发送窗口、来源和业务输入。[通知](../desktop/main/app/events.ts)只向页面暴露具名订阅，preload 剥离 Electron 事件。注册订阅的组件负责调用返回的取消函数。见[窗口隔离和清理测试](../tests/app/desktop-events.test.ts)。
+- **操作确认**　[主进程确认队列](../desktop/main/app/confirmation.ts)按窗口管理请求。[桌面壳](../desktop/renderer/app/components/desktop-confirmation.tsx)只展示队首，回答须匹配当前请求 ID。关闭插件会话只撤销它的请求。隐藏主窗口、重载或退出时取消队列，释放等待中的安装事务。页面内的确认复用[对话框](../desktop/renderer/shared/components/confirmation-dialog.tsx)，提交前核对当前账号和会话。见[队列测试](../tests/app/desktop-boundaries.test.ts)和[实机退出测试](../tests/app/client-lifecycle.mjs)。
+- **Home 云端数据管理**　[资料页](../desktop/renderer/home/components/cloud-data.tsx)按当前 Home 的 `lifecycle.allowed_actions` 和影响预览展示注销与重开。资料库的工作区菜单可以永久删除文件或目录，最近记录中的移除只影响本机历史。电脑菜单可清除云端 Chrome 资料。清理成功提示在 2.5 秒后消失，预约清理状态跟随云电脑状态更新。[写请求](../desktop/renderer/home/services/privacy.ts)按[方法表](../desktop/shared/home/privacy.ts)走 `beings://desktop/v1/me/…`。[主进程](../desktop/main/home/privacy.ts)检查会话、权限、字段和预览版本。202 受理后仅保存按 Home 档案隔离的任务回执，密码不进入持久化队列。[HomeService](../desktop/main/home/service.ts)通过电脑任务接口跟踪电脑注销和重开，文件系统任务按 `lifecycle.operation.id` 匹配。浏览器清理完成且就绪后才可接管。用 `node tests/home/privacy-electron.mjs` 验证隔离的模拟 Home 服务，真实清理联调只用可销毁的专用测试账号。
+- **Home 连接器**　[协议表](../desktop/shared/home/api.ts)声明 HTTP 方法、资源路径和允许的 JSON 字段。preload 直接构造 Home 的查询参数和请求正文。[主进程](../desktop/main/home/network.ts)处理预检和访问控制，[连接器](../desktop/main/home/connectors.ts)校验业务字段并通过 HomeClient 发出请求。Network 保留上游状态、内容类型和错误正文，界面单独处理冲突提示。打开授权页和领取本机访问凭据仍用 IPC。
+- **会话恢复**　桌面和 Web 复用[目录校验](../desktop/shared/chat/scenes.ts)，检查名称、重复 ID 和当前会话归属。[桌面](../desktop/main/chat/scene.ts)与 [Web](../web/scenes.ts)各自管理存储、旧版 ID 格式及恢复策略。读取失败时保留原数据。
+- **随包插件**　[打包清单](../desktop/main/plugins/bundled.ts)由 Forge 和插件宿主共用。安装请求只能按清单 ID 选择受信目录，宿主读取包后核对 manifest，再请求用户确认。见[多插件与身份错配测试](../tests/plugins/bundled-plugins.test.ts)。
+- **Town 状态**　[配对模型](../desktop/renderer/town/models/pairing.ts)管理一次弹窗的凭据和取消操作。配对成功先退出忙碌状态，再刷新列表。[工具库](../desktop/renderer/town/models/tool-library.ts)持有本机清单、安装票据和删除确认。Town 和连接器共用安装进度，切换账号时释放旧票据，旧请求不能写入当前清单。
+- **DSH 插件**　[宿主协议](../desktop/shared/plugins/dsh.ts)定义进程消息和配置快照。[本地服务](../desktop/main/plugins/dsh/local-services.ts)校验外部参数后再写配置。插件作者使用的接口见 [SDK](../plugins/sdk/dsh.d.ts)，兼容范围和测试命令见[兼容性说明](../plugins/DSH-COMPATIBILITY.md)。
+
+### 沿一条事件找代码
+
+[输入草稿](../desktop/renderer/chat/runtime/composer-draft.ts)管理输入和附件。切换场景时，输入框、待发附件与发送目标同步切换，历史读取按顺序更新共享游标。附件与发件箱使用同一账号范围。[流处理](../desktop/renderer/chat/runtime/stream.ts)为每个会话持有一份[轮次状态](../desktop/renderer/chat/runtime/stream-turn.ts)。[发送](../desktop/renderer/chat/runtime/send.ts)提交消息后，[读取器](../desktop/renderer/chat/runtime/stream-reader.ts)负责 SSE 与轮询回放。只有当前读取器能推进游标。连接断开后，[等待回复](../desktop/renderer/chat/runtime/reply-wait.ts)仍可通过历史记录找回回复。[停止操作](../desktop/renderer/chat/runtime/stop.ts)处理主动中止。
+
+[消息写入](../desktop/renderer/chat/runtime/transcript.ts)统一处理实时事件、回放和历史恢复，只提交当前轮次的缓存文本。[活动视图状态](../desktop/renderer/chat/runtime/stream-activity.ts)汇总思考和进度提示。[调度器](../desktop/renderer/chat/runtime/scheduler.ts)随会话释放监听和计时器。聊天组件和读取 `@context`、`@scenes` 的[后台窗口](../desktop/main/chat/client-context.ts)共用[缓存范围](../desktop/shared/chat/history.ts)，同一 Being 下的不同已关联账号各自读取自己的记录。
+
+[历史同步](../desktop/renderer/chat/history/sync.ts)在旧服务上先读取最近一页，立即合并原游标及之前的缺失记录，再从原游标补拉。补拉失败时保留原游标和已补回的记录。`history_epoch` 改变时移除旧版已结束的流式回复，清空各场景的表单选择和单次编辑意图，保留在途回复、待发消息和文字草稿。表单和消息块的存储键按版本隔离。未提供版本的服务沿用原键。
+
+流式显示、回放、历史和搜索共用 [Being 回复正文规则](../desktop/renderer/chat/models/being-reply.ts)。当回复开头的 `<thinking>` 块闭合且下一行有正文时，界面只显示正文。用户输入和原始历史保持不变。
+
+[队列界面](../desktop/renderer/chat/components/composer-queue.tsx)管理编辑和焦点。[发送队列](../desktop/renderer/chat/runtime/outbox.ts)按 Being 协调跨会话的发送顺序、附件重试与取消。[本地存储](../desktop/renderer/chat/runtime/queue.ts)只保存尚未确认的消息。[请求层](../desktop/renderer/chat/runtime/transport.ts)并行预取活动流和历史页。[恢复逻辑](../desktop/renderer/chat/runtime/recovery.ts)判定连接状态，按会话区分历史事件和本轮事件。[历史同步](../desktop/renderer/chat/history/sync.ts)管理分页、游标和缓存。[本地记录](../desktop/renderer/chat/history/history-cache.ts)按账号和历史版本隔离。用户确认后，旧库只向一个账号补入缺失记录。版本变更后从头同步，按搜索结果定位消息时保持增量游标不变。[历史合并](../desktop/renderer/chat/history/reconcile.ts)把本地回显与持久化消息配对。探测失败时，保留当前流的恢复机会。
+
+以聊天工具回执为例。实时事件与重放事件进入同一个 `applySceneEvent`。流实例把 `tool_result` 交给 `RunActivity`，由 `completeToolActivity` 匹配调用标识。仍有并发工具未结束时，界面继续显示执行状态。回复结束只会结束思考记录，未收到结果的工具仍待确认。
+
+修改回执匹配时从[工具测试](../tests/chat/tool-activity.test.ts)开始。修改快照或恢复时看[活动记录测试](../tests/chat/run-activity.test.ts)和[流式恢复测试](../tests/chat/chat-activity-recovery.test.ts)。界面行为在 `pnpm run build:chat` 后用 `node tests/chat/chat-sessions-electron.mjs` 验证。
+
+### Agent 任务运行时
+
+[构建脚本](../scripts/prepare-portal-runtime.mjs)按[锁文件](../scripts/portal-runtime/lock.json)核对解释器和 Python wheel 的 SHA-256。Python 3.12.14、Node.js 24.22.3 和 Python 依赖版本与 DeepSeek Harness 的 [primary-runtime](https://github.com/deepseek-ai/deepseek-harness/blob/5cbf6b8d614020bb10f4c1343b0f26c61a40767f/scripts/primary-runtime/lock.json) 一致，随包保留[上游许可](../scripts/licenses/deepseek-harness/LICENSE)。客户端和 Pi 各有一份 pnpm 锁文件。打包后，插件安装、Kit、受管执行器与任务环境使用同一版本的 pnpm。插件安装分为读取清单和用户批准后的可选构建两个阶段。
+
+[主进程](../desktop/main/portal/task-runtime.ts)按运行时 ID 部署到用户目录下的 `portal-runtimes`，保留旧清单的读取能力。运行时内的 `runtime.json` 记录 Python 分发包版本、Node、pnpm 和 Pi 入口。[内置执行器配置](../desktop/main/portal/config.ts)向 Pi 说明可用工具。导入的自定义配置和用户已有的附加提示保留原值。
+
+前后台 Portal 和工作区 MCP 的搜索路径优先包含内置解释器。[启动环境](../desktop/main/platform/runtime-environment.ts)清除宿主的 `PYTHONHOME`、`PYTHONPATH`、`PYTHONEXECUTABLE`、`PYTHONPLATLIBDIR`、`NODE_OPTIONS` 和 `NODE_PATH` 等覆盖项。`portal_exec` 仍优先使用项目的虚拟环境和本地命令。主对话在 Portal 已连接时才提示可用的内置工具，执行仍受当前权限限制。[Kit 安装器](../desktop/main/kits/install.ts)使用内置 Python 创建虚拟环境。第三方依赖可能需要另行下载。macOS 使用应用包内的隔离 Python 识别旧服务并恢复崩溃后残留的 Portal。Windows 构建保留 [libuv 补丁](../scripts/portal-runtime/libuv-appcontainer.patch)以支持 AppContainer 管道。沙箱中的 [pnpm 启动脚本](../scripts/portal-runtime/pnpm.cmd)先调用 Node 原生 realpath。若 Windows 拒绝查询完整路径，只在 Portal 已确认的工作目录内逐级检查路径，遇到符号链接或不可访问的目录就停止。Windows 沙箱下的 pnpm 使用项目内的 `node_modules/.pnpm-store`，避免从共享存储创建指向项目的目录链接。构建时给随包的 pnpm 加入适配，让沙箱内生成命令入口时也使用同一套路径检查。
+
+[Kit 运行时](../desktop/main/kits/runtime.ts)在 Unix 上通过用户目录的 `kit-runtime` 链接定位随包解释器，启动桌面端时更新链接。Windows 通过 Portal 的搜索路径解析通用命令。应用位置改变后，即使旧副本仍在，桌面端也会迁移有安装收据且精确指向上次随包解释器的命令。对使用该解释器创建的 Kit 虚拟环境，只更新 `pyvenv.cfg` 和对应的解释器链接，保留已安装的依赖。独立虚拟环境、其他命令和无收据的导入项保持原样。单个 Kit 写入失败时继续迁移其余项，并在本地连接配置中保留旧解释器的定位信息，供下次启动重试。
+
+### 从编辑任务到验收
+
+在[任务小窗](../desktop/renderer/chat/components/work-task-preview.tsx)点“继续讨论”会把任务引用和补充内容追加到当前草稿，保留已有附件，等用户发送。开工前用 `task.ask` 提问时省略 `blocking`，收到答复后再调用 `run.start`。已有执行需要等待用户决定时，在原派发对话中使用 `blocking: true`，答复后通过原会话继续。`run.send` 复用原执行的对话。客户端用当前对话核对阻塞问题的答复，向 Pi 转发时去掉 `scene_id`。
+
+[交付归档](../desktop/main/work/deliveries.ts)支持逐行列出的工作区相对路径。[待你处理](../desktop/renderer/work/components/attention.tsx)按交付版本列出归档文件，执行说明可展开查看。纯文本交付直接展示正文。待审核页和任务小窗只从交付清单打开归档文件，避免从执行说明打开已被返工覆盖的源文件。
+
+“要求修改”在交付所属的执行会话里[起草返工意见](../desktop/renderer/work/models/rework-context.ts)。有退回的分项时带上核对依据，否则填写修改意见后才能发送。草稿优先列出交付文件的原路径。未归档时可从回执中提取本地路径，当前版本没有位置时还会查找同一执行会话已加载的历史交付。路径只提供线索，续聊沿用原工作目录和权限。
+
+[执行回执](../desktop/main/work/execution.ts)中的 `done` 表示本轮执行结束。按返工草稿执行时，文件交付要提供本轮新增或内容有变化的文件链接。纯文本或工作区外的成果要附上内容或修改说明，并在末行写 `WORK_DELIVERED`。需要用户补充时末行写 `WORK_NEEDS_INPUT`。客户端也兼容旧回执中明确要求补充信息或声明未修改文件的中英文表述。等待补充的轮次只记执行历史，保留上一版交付和分项结论，暂停复核。用户在阻塞提示中提交答复后继续原会话。
+
+[事项页面](../desktop/renderer/work/page.tsx)组合侧栏、任务和预览。[保存视图](../desktop/renderer/work/models/saved-views.ts)按 Being 隔离筛选条件和编辑草稿。[任务面板](../desktop/renderer/work/tasks/task-panel.tsx)负责列表、[编辑器](../desktop/renderer/work/tasks/task-editor.tsx)与[详情](../desktop/renderer/work/tasks/task-detail.tsx)之间的切换。详情组合[执行组](../desktop/renderer/work/tasks/task-execution.tsx)、[运行设置](../desktop/renderer/work/tasks/task-run-settings.tsx)、[复核](../desktop/renderer/work/tasks/task-review.tsx)和[交付验收](../desktop/renderer/work/tasks/task-delivery.tsx)。[检查点](../desktop/renderer/work/tasks/task-checkpoints.tsx)按任务匹配最近的执行轮次。
+
+1. [自动执行面板](../desktop/renderer/work/projects/automation.tsx)从[事项模型](../desktop/renderer/work/models/work.ts)读取尚未提交的字段，其余值来自当前任务。单独保存前置关系时，保留未提交的指令和触发条件。
+2. [事项路由](../desktop/main/work/routes/items.ts)处理请求。[执行规则](../desktop/main/work/runs/lifecycle.ts)检查当前前置交付和任务状态。[派发](../desktop/main/work/runs/dispatch.ts)和[自动执行](../desktop/main/work/runs/automation.ts)在真正启动时复查条件。等待期间前置任务被重开，队列中其他满足条件的任务仍能开工。
+3. [共享规则](../desktop/shared/work/domain.ts)计算待验收和阻塞状态。预览只读，确认验收要对应用户看到的交付物和计划版本。旧轮次的审核结果不能关闭重开的任务。
+
+[直接创建会话](../desktop/main/work/routes/sessions.ts)和事项派发调用同一套[启动逻辑](../desktop/main/work/runs/sessions.ts)。队列恢复时也直接调用执行层，避免在主进程内部重发页面请求。输入上限按 UTF-8 字节计算。[会话历史](../desktop/renderer/work/models/session-history.ts)按 Being 隔离缓存，切换后由事项模型决定是否提交异步结果。
+
+[Subagent 配置](../desktop/main/subagent/profiles.ts)按 Being 保存已验证模型。设置页与任务选择器通过当前 Being 的 Loom 凭据请求 `GET /llm/{being_id}/v1/models`。内置执行器用 `self-hosted` 组和 `data[].id` 选择自部署模型。Portal 在单次执行时复用私有网关配置，将 ID 作为 `model` 传给 `POST /llm/{being_id}/v1/chat/completions`。旧任务保留原配置 ID，自定义模型仍须精确匹配配置和模型。设置页通过[模型转接](../desktop/main/subagent/network.ts)验证后写入本机私有配置。Work 和主对话方案只接收模型目录的公开字段。内置执行器的 `run.models` 返回配置组，`modelSelection` 中的 `provider` 是组 ID，`model` 是模型 ID。[派发校验](../desktop/main/work/model-selection.ts)在保存任务和启动执行时核对两者。Portal 在每次执行前解析配置，密钥只交给对应的 Pi 进程。默认或手选的已保存型号若未收录在 Pi 内置目录中，[Pi 执行器](https://github.com/d5z/heart-portal/blob/e5ba0011eaa330d457b54e8d214d9c51ae73375e/portal/src/subagent/pi_task.mjs)会在当前进程内按原 ID 注册。具名服务使用内置地址，忽略本机 `models.json` 的覆盖项。OpenAI 的目录外型号沿用设置页验证时的 Chat Completions 协议。只有 `portal-custom` 使用配置中的自定义地址。续聊或重试时省略选择沿用上一轮，传 `null` 恢复默认。运行 `node tests/work/work-electron.mjs --work-subagent-models` 检查切换和重派。
+
+[聊天任务进度](../desktop/renderer/work/runtime/scene-progress.ts)先显示本地台账，仅使用本轮刷新返回的模型目录。切换 Being 或场景时取消旧查询。方案中指定的内置模型须经当前目录确认后才能保存或提交，也可改回默认模型。[默认模型健康检查](../desktop/main/portal/status.ts)排除本次验证前启动的任务，核对显式选型的提供方和模型 ID，再按结束时间选出最近结果。自部署模型兼容原配置 ID 和 `self-hosted` 分组。
+
+[Home 设置](../desktop/main/app/settings.ts)按账号和 Being 端点保存独立的 Portal 配置。切换和退出后保留已验证的模型及其 ID。旧共享文件仅在已保存的 Home 连接能确认归属时迁移。私有配置损坏时先在同目录备份原始字节，再原子写入新配置。[插件模型](../desktop/main/plugins/dsh/subagent-model.ts)使用 Loom 网关前核对当前连接、授权和端点。仅中继授权不会复用旧网关凭据。
+
+启动校验失败后，桌面端标记自动停用的执行器，下次启动时重试。首次启用或自动停用后成功更换默认模型时重启 Portal，启动失败则恢复之前的配置和运行状态。普通目录编辑无需重启。手动关闭和旧版无原因标记的关闭状态保留到用户明确启用。
+
+模型验证票据绑定当前 Being 的完整端点，排队后在保存前复核。Network 保留上游状态、内容类型与正文，仅在提供方回显本次鉴权凭据时遮蔽该值。Google 自定义端点已有 `/v1`、`/v1alpha` 或 `/v1beta` 时，验证和 Pi 执行沿用该版本，其他地址默认使用 `/v1beta`。
+
+规则变动先跑 [Work 测试](../tests/work/work-items.test.ts)。界面联动可在 `pnpm run build:chat` 后运行 `node tests/work/work-electron.mjs --work-task-goals`，跨插件验收用 `node tests/work/work-electron.mjs --work-plugin-journey`。
+
+## English
+
+The desktop shell and Web client share browser-safe Chat, Town and UI code. The arrows above represent source dependencies. Desktop pages access native capabilities through preload and trusted protocol requests. The main process owns authorization, credentials and writes. Web browser modules stay independent of the Node server and proxy.
+
+Town follows the [Harness client package layout](https://github.com/deepseek-ai/deepseek-harness/tree/fcc0ad462172522aaf5c93a7b2e01f6b9f0b0159/packages/client) within each process. [Chat session selection](../desktop/renderer/app/models/chat-sessions.ts) belongs to the shell. The shell mounts the [React conversation](../desktop/renderer/chat/desktop-conversation.tsx) directly. Each conversation has its own [host](../desktop/renderer/shared/services/chat-host.ts) and releases listeners on unmount. Each [SSE decoder](../desktop/shared/chat-sse.ts) has its own `eventsource-parser`. Shared [Markdown components](../desktop/renderer/shared/components/markdown) use `marked` for token traversal. [Icons](../desktop/renderer/shared/icons/icon.tsx) use named `lucide-react` imports alongside custom glyphs.
+
+The [plugin manager](../desktop/renderer/plugins/dsh/plugin-manager.tsx) handles pending changes while the [installer](../desktop/renderer/plugins/dsh/plugin-installer.tsx) owns the source input. Work owns [snapshot synchronization](../desktop/renderer/work/runtime/snapshot-sync.ts) and [session runs](../desktop/renderer/work/runtime/session-runs.ts) per Being. The [Portal service](../desktop/main/portal/background.ts) manages startup, shutdown and rollback. Registration records, status reads, history cleanup and Windows service commands live in separate modules.
+
+On Windows, the [foreground supervisor](../desktop/main/portal/supervisor.ts) and [background script](../desktop/main/portal/runner.ts) remove the previous `.portal-ready.json` before each launch so polling cannot hold the old file open during replacement. The client checks both the PID and the launch nonce. The foreground startup check handles early exits. The supervisor schedules restarts after that check succeeds. Home retains a failed launch record for the current Being. A successful manual retry, a rollback that restores the previous engine, or signing out clears the corresponding record.
+
+[Cloud data management](../desktop/renderer/home/components/cloud-data.tsx) uses Home's allowed actions and impact previews. Workspace deletion is permanent. Removing a recent entry only changes local history. The computer menu can reset cloud Chrome independently. The success notice disappears after 2.5 seconds. Scheduled cleanup remains visible until the computer reports a change. [Main](../desktop/main/home/privacy.ts) checks the active session, scopes and revision before submitting [allowed requests](../desktop/shared/home/privacy.ts). It saves the accepted task receipt per profile without retaining the password. Computer tasks use the operations endpoint, while file system tasks match the operation ID in the Home lifecycle. Run `node tests/home/privacy-electron.mjs` with the isolated Home fixture. Use only disposable accounts for live deletion tests.
+
+[Desktop IPC contracts](../desktop/shared/host/ipc.ts) connect [main handlers](../desktop/main/app/ipc.ts) and [preload calls](../desktop/preload/ipc.ts). Requests reuse `DesktopAPI` signatures unless preload converts the payload, such as a file to a path. Main checks the sender, origin and business inputs. Preload exposes named methods and strips Electron events from [notifications](../desktop/main/app/events.ts). The caller owns the unsubscribe function. [Home routes](../desktop/shared/home/api.ts) define the method, path and accepted JSON fields for both the client and [request dispatch](../desktop/main/home/network.ts). DevTools shows the Home query, request body and original response. Preload translates conflicts for the UI. Desktop and Web share [scene directory validation](../desktop/shared/chat/scenes.ts) while each keeps its storage and legacy ID rules. Forge and the plugin host read the same [list of bundled plugins](../desktop/main/plugins/bundled.ts).
+
+The [main process](../desktop/main/app/confirmation.ts) queues confirmations per window. The [shell](../desktop/renderer/app/components/desktop-confirmation.tsx) can answer only the current request ID. Closing a plugin session withdraws its own request. Hiding or reloading the main window and quitting the app release all pending confirmations, including those holding the installation queue. In-page actions reuse the [dialog](../desktop/renderer/shared/components/confirmation-dialog.tsx) and check the current account and session before writing.
+
+Start at [bootstrap](../desktop/main/app/bootstrap.ts) to see which services handle [local protocol requests](../desktop/main/app/protocol.ts). For a model change, follow the [shared renderer service](../desktop/renderer/shared/services/being-model.ts) and [shared protocol](../desktop/shared/llm.ts) and verify the original method, response status and body in [Electron Network tests](../tests/app/being-model-network-electron.mjs). Keep credentials in the main process. [Web deployment](../web/README.md) uses a separate [server](../web/server.mjs) and [proxy](../web/proxy.mjs).
+
+The main process owns [local Town credentials](../desktop/main/town/credentials.ts). Desktop and Web share the [Town client](../desktop/shared/town/client.ts). Each [chat session](../desktop/renderer/chat/hooks/use-chat-session.ts) creates the scene coordinator and supplies its stream factory. The session releases both the runtime and the bridge on unmount.
+
+Shared contracts live under [chat](../desktop/shared/chat), [town](../desktop/shared/town), [work](../desktop/shared/work), [plugins](../desktop/shared/plugins), [home](../desktop/shared/home), [files](../desktop/shared/files) and [subagent](../desktop/shared/subagent). The [desktop API](../desktop/shared/types.ts) composes feature protocols and [host capabilities](../desktop/shared/host). Feature protocols stay independent of the assembled API and IPC map.
+
+The [pairing dialog](../desktop/renderer/town/models/pairing.ts) releases its credentials before refreshing the page. Town and Connectors share the [installation state](../desktop/renderer/town/models/tool-library.ts). Switching identities invalidates pending reads and discards installation tickets. The [DSH protocol](../desktop/shared/plugins/dsh.ts) defines host messages and configuration snapshots. [Local services](../desktop/main/plugins/dsh/local-services.ts) validate external inputs before committing changes.
+
+The renderer shares [activity views](../desktop/renderer/shared/components/chat-activity.tsx) and [attachment actions](../desktop/renderer/shared/components/attachment-download.tsx). The app shell composes [model settings](../desktop/renderer/app/components/model-settings.tsx). The [desktop](../desktop/renderer/app/styles.scss) and [Web](../web/styles.scss) style entries each load the shared styles they use. The [Web shell](../web/page.tsx) checks the sender, origin and current frame revision before acting on a message.
+
+[Settings navigation](../desktop/renderer/app/components/settings.tsx) switches between sections. The [connector catalog](../desktop/renderer/connectors/hooks/use-connector-catalog.ts) and [tool toggles](../desktop/renderer/connectors/hooks/use-connector-tools.ts) share a [connector session](../desktop/renderer/connectors/runtime/connector-session.ts) that tracks pending authorizations across detail views.
+
+[Composer drafts](../desktop/renderer/chat/runtime/composer-draft.ts) include attachments. The composer, pending attachments and send destination switch scenes together while history reads advance the shared cursor in order. Attachments and the outbox share an account scope. The [stream coordinator](../desktop/renderer/chat/runtime/stream.ts) owns [turn state](../desktop/renderer/chat/runtime/stream-turn.ts) per scene. After [submission](../desktop/renderer/chat/runtime/send.ts), only the current [SSE or replay reader](../desktop/renderer/chat/runtime/stream-reader.ts) can advance the cursor. A [pending reply](../desktop/renderer/chat/runtime/reply-wait.ts) can outlive the connection. The [stop action](../desktop/renderer/chat/runtime/stop.ts) cancels the current turn.
+
+[ChatFlow](../desktop/renderer/chat/components/chat-flow.tsx) shares a history window between visible rows and the turn index. Restoring cached or fetched history preserves recorded events without adding a divider at the end of the page. The shell supplies callbacks for clipboard actions and opens the [standalone examples](../desktop/renderer/chat/ui-examples-main.tsx) at `beings://chat/ui-examples.html` on demand. Web loads `conversation.html` and supplies its own inline examples component. Only [isolated tests](../tests/support/standalone-chat.mjs) build the legacy chat document.
+
+Short messages size to their content. [Intelligent UI and Work plans](../desktop/renderer/chat/styles/intelligent-ui/_artifact.scss) take their width from the message row, with actions wrapping when space runs out. Container queries prevent a form heading from sizing its parent bubble. When changing reply wrappers, check [streaming forms](../tests/intelligent-ui/intelligent-ui-chat.mjs), [proactive images and audio](../tests/attachments/chat-media-layout.mjs), [Work cards](../tests/chat/work-card-flow.mjs) and [Web history](../tests/web-styles.mjs).
+
+Intelligent UI shows available content as it streams. A completed reply offers Add to draft unless it already has a visible follow-up action. Expanding a different interface or viewing its source keeps the current draft target. The composer [summarizes the selected snapshot](../desktop/renderer/chat/models/composer-ui-target.ts) with up to three visible values, prioritizing changes from the defaults. The summary is local. The full snapshot remains scoped to the conversation and revision. Removing the reference preserves the draft. Continuing from examples on desktop and Web also preserves existing text. Only an explicit send submits the message.
+
+On first open, the desktop [storage migration](../desktop/renderer/chat/history/migrate.ts) reads the former `beings://chat` origin through a temporary hidden frame. It copies only missing records in batches, preserves account and scene scopes, and starts chat after the final commit. A retry keeps the original data intact. Run `node tests/chat/desktop-history-migration.mjs` against a packaged build to verify offline history and restart.
+
+The [transcript](../desktop/renderer/chat/runtime/transcript.ts) applies live, replayed and restored messages. [Stream activity](../desktop/renderer/chat/runtime/stream-activity.ts) publishes reasoning and progress. The [scheduler](../desktop/renderer/chat/runtime/scheduler.ts) releases listeners and timers when the session ends. The chat component and the [background reader](../desktop/main/chat/client-context.ts) for `@context` and `@scenes` use the same [cache scope](../desktop/shared/chat/history.ts) to isolate linked accounts on a shared endpoint.
+
+[History sync](../desktop/renderer/chat/history/sync.ts) fills holes at or below the cached cursor from the latest page on older servers. If the incremental request fails, the recovered rows and the cursor survive. A change in `history_epoch` retires completed streams and clears form selections and one-time edit requests across scenes. Live replies, queued messages and text drafts survive. Form and message block storage keys include the epoch when supplied.
+
+Live replies, replay, history and search share the [Being reply rules](../desktop/renderer/chat/models/being-reply.ts). When a reply begins with a closed `<thinking>` block followed by an answer on a new line, the UI shows only the answer. User input and stored history stay intact.
+
+The [composer queue](../desktop/renderer/chat/components/composer-queue.tsx) owns editing and focus. One [outbox](../desktop/renderer/chat/runtime/outbox.ts) per Being coordinates send order, attachment retries and cancellation across scenes. Its [store](../desktop/renderer/chat/runtime/queue.ts) persists unconfirmed messages. [Transport](../desktop/renderer/chat/runtime/transport.ts) prefetches history and the active stream. [Recovery](../desktop/renderer/chat/runtime/recovery.ts) classifies probes and replay events by scene. [History sync](../desktop/renderer/chat/history/sync.ts) manages pagination, cache and cursor ownership. [Local history](../desktop/renderer/chat/history/history-cache.ts) separates accounts and history epochs. With user confirmation, a legacy database contributes missing rows to a single account. Epoch changes restart sync from zero. Loading a search result leaves the sync cursor in place. [Reconciliation](../desktop/renderer/chat/history/reconcile.ts) matches local messages to persisted records.
+
+For a tool result, follow [stream events](../desktop/renderer/chat/runtime/stream.ts) through [run activity](../desktop/renderer/chat/models/run-activity.ts) to [call matching](../desktop/renderer/chat/models/tool-activity.ts). Each scene has its own live log. Renderers consume snapshots. A reply can end while a tool result is still outstanding.
+
+### Agent task environment
+
+The [runtime lock](../scripts/portal-runtime/lock.json) pins Python 3.12.14, Node.js 24.22.3 and the Python wheels to the versions in [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/5cbf6b8d614020bb10f4c1343b0f26c61a40767f/scripts/primary-runtime/lock.json). On macOS, legacy service discovery and orphan recovery use the app’s Python in isolated mode. Windows builds include a [libuv patch](../scripts/portal-runtime/libuv-appcontainer.patch) for AppContainer pipes. The sandboxed [pnpm launcher](../scripts/portal-runtime/pnpm.cmd) tries native realpath first. If Windows denies the final path query, it checks each component inside the canonical Portal workspace and stops at links or inaccessible entries. Sandboxed pnpm keeps its store in the project’s `node_modules/.pnpm-store` so registration needs no directory link from a shared store. The Windows build patches the bundled pnpm shim writer to use the same path checks inside AppContainer. The [runtime installer](../desktop/main/portal/task-runtime.ts) checks the cached tools and distribution metadata before reuse and restores missing entries from the application.
+
+Foreground and background Portal and workspace MCP servers use the bundled interpreters. The [startup environment](../desktop/main/platform/runtime-environment.ts) clears host overrides including `PYTHONHOME`, `PYTHONPATH`, `PYTHONEXECUTABLE`, `PYTHONPLATLIBDIR`, `NODE_OPTIONS` and `NODE_PATH`. Project virtual environments and local commands retain precedence in `portal_exec`. Chat advertises the runtime only while Portal is connected. Execution requires the configured permissions. The [Kit installer](../desktop/main/kits/install.ts) creates virtual environments with the bundled Python. Third-party dependencies may require a download.
+
+On Unix, [Kit commands](../desktop/main/kits/runtime.ts) use a profile link to the bundled interpreters. Desktop refreshes the link on startup. Windows resolves commands through Portal’s search path. When the app moves, Desktop migrates commands with installation receipts that match the previous bundled interpreter, even while the old app exists. For Kit virtual environments built with that interpreter, it updates `pyvenv.cfg` and the interpreter link in place, preserving installed packages. Independent environments, other commands and imports without receipts stay unchanged. If a write fails, Desktop continues migrating the other Kits and retains the previous binary path in the local connection file for the next startup.
+
+### Work and delivery review
+
+Continue discussion in the [task preview](../desktop/renderer/chat/components/work-task-preview.tsx) adds the task reference and note to the current draft, keeps attachments and waits for the user to send it. Before dispatch, omit `blocking` from `task.ask` and wait for the answer before calling `run.start`. When an existing run must wait for a decision, set `blocking: true` in the conversation that started it and continue the same session after the user answers. The client checks the conversation for an answered blocker and removes `scene_id` before forwarding `run.send` to Pi.
+
+[Delivery archival](../desktop/main/work/deliveries.ts) recognizes workspace-relative paths listed one per line. The [attention panel](../desktop/renderer/work/components/attention.tsx) lists files for the selected delivery version with expandable notes, or shows the full text for text-only deliveries. Both the panel and the task preview open archived files from the delivery list. Paths in the run summary can point to originals overwritten by a later revision.
+
+Request changes opens a [draft](../desktop/renderer/work/models/rework-context.ts) in the worker session that produced the delivery. The user must enter feedback unless the draft already includes failed checks and their evidence. It lists original source paths when available. For unarchived work it looks for local paths in the receipt, then in earlier loaded deliveries from that session. These hints leave the working directory and access permissions unchanged.
+
+A [run receipt](../desktop/main/work/execution.ts) with status `done` records a finished turn. When using a revision draft, link the new or changed files in the final reply. For text or changes outside the workspace, include the revised content or a description of the changes and end with `WORK_DELIVERED`. End requests for clarification with `WORK_NEEDS_INPUT`. Work also recognizes common English and Chinese requests for details and statements of no edits in older replies. A clarification stays in run history, preserves the previous delivery and its checks, and pauses review. Answering the blocker continues the same session.
+
+[Saved task views](../desktop/renderer/work/models/saved-views.ts) isolate filters and drafts by Being. The [task panel](../desktop/renderer/work/tasks/task-panel.tsx) switches between the list, [editor](../desktop/renderer/work/tasks/task-editor.tsx) and [detail view](../desktop/renderer/work/tasks/task-detail.tsx). Details combine [execution groups](../desktop/renderer/work/tasks/task-execution.tsx), [run settings](../desktop/renderer/work/tasks/task-run-settings.tsx), [review](../desktop/renderer/work/tasks/task-review.tsx) and [deliveries](../desktop/renderer/work/tasks/task-delivery.tsx). [Checkpoints](../desktop/renderer/work/tasks/task-checkpoints.tsx) match each task to its latest execution.
+
+For Work, the [model](../desktop/renderer/work/models/work.ts) keeps only edited draft fields. [Routes](../desktop/main/work/routes) handle HTTP and [queries](../desktop/main/work/queries) read persisted data. [Dispatch](../desktop/main/work/runs/dispatch.ts) rechecks prerequisites before a queued task can start. It calls the same [session launcher](../desktop/main/work/runs/sessions.ts) as direct creation. Prompt limits count UTF-8 bytes. [Session history](../desktop/renderer/work/models/session-history.ts) caches details per Being. An acceptance applies to a specific delivery and plan version. The [plugin SDK](../plugins/sdk/README.md) exposes the type contract, and the [plugin host](../desktop/main/plugins) enforces permissions. Run `node tests/work/work-electron.mjs --work-plugin-journey` to check that a stale acceptance is rejected and a dependent task starts once.
+
+The [Subagent catalog](../desktop/main/subagent/profiles.ts) scopes verified models to a Being. The built-in executor lists live gateway IDs under `self-hosted` alongside saved custom models. Portal resolves the selected ID on the shared Being route for just that task. Older saved selections remain valid. The settings panel verifies a default or imported model through the [network relay](../desktop/main/subagent/network.ts) before saving it. For the built-in executor, `run.models` returns public groups. In `modelSelection`, `provider` is the saved group ID and `model` is the model ID. [Work](../desktop/main/work/model-selection.ts) checks both on save and dispatch. Portal resolves credentials for each Pi worker locally. For both default and explicit profiles, the [Pi worker](https://github.com/d5z/heart-portal/blob/e5ba0011eaa330d457b54e8d214d9c51ae73375e/portal/src/subagent/pi_task.mjs) registers a saved model missing from its bundled catalog under the exact ID for that process. Named providers use their built-in endpoints and ignore local `models.json` overrides. Unlisted OpenAI models use the same Chat Completions API as the settings probe. Only `portal-custom` takes an endpoint from the profile. Follow-ups and retries inherit the previous selection when omitted and use the current default for `null`.
+
+[Chat progress](../desktop/renderer/work/runtime/scene-progress.ts) shows local tasks independently of the model catalog and uses only the catalog from the current refresh. Switching a Being or scene cancels pending requests. A plan with an explicit internal model requires a current match before saving or submitting. Users can switch back to the default. [Default model health](../desktop/main/portal/status.ts) excludes tasks started before validation, checks explicit selections against the provider and model ID, then uses the most recent completion. Gateway models accept both saved profile IDs and the `self-hosted` group.
+
+[Home settings](../desktop/main/app/settings.ts) keep a separate Portal configuration for each account and Being endpoint. Switching or signing out preserves verified model IDs. A saved Home binding must identify the owner before Desktop migrates a shared file. Desktop backs up the original bytes of a corrupt private file before replacing it atomically. [Plugin model resolution](../desktop/main/plugins/dsh/subagent-model.ts) checks the current Loom authorization and endpoint before using the gateway. Relay-only connections cannot reuse a previous gateway credential.
+
+Desktop marks executors disabled by startup verification failures for retry at the next start. First activation and a verified change of default after automatic disablement restart Portal. A failed start restores the previous configuration and runtime state. Ordinary catalog edits keep running tasks alive. Explicitly disabled executors and older disabled configurations without a recorded reason require manual activation.
+
+## Localization
+
+| Owner / 所属模块 | Dictionaries / 词典 |
+| --- | --- |
+| Desktop services / 主进程服务 | [main/locales](../desktop/main/locales) |
+| Shell, Chat, Town and Work / 渲染层业务 | [renderer/locales](../desktop/renderer/locales) |
+| Reusable controls and interactive views / 通用控件与智能交互 | [renderer/shared/locales](../desktop/renderer/shared/locales) |
+| Cross-process contracts / 跨进程协议 | [shared/locales](../desktop/shared/locales) |
+| Preload and Web / 预加载与网页版 | [preload/locales.ts](../desktop/preload/locales.ts), [web/locales.ts](../web/locales.ts) |
+
+Desktop, Web and the DSH compatibility layer use the same [locale runtime](../desktop/shared/i18n/runtime.ts) with separate storage scopes. Desktop main commits a profile preference before publishing the versioned catalog to open windows and the plugin host. Web tabs and the chat frame read the latest saved choice on storage events. A missing pack leaves its preference intact. Restoring the pack activates it again. The two bundled languages are Simplified Chinese and English.
+
+桌面主进程负责可选语言和偏好持久化。写入成功后，主进程更新菜单、托盘，并把带版本的语言列表、当前选择和扩展词典发给桌面壳、插件窗口、Home 查看器和常驻插件宿主。窗口加载完成时再同步一次，忽略过期版本。Web 按站点保存，聊天帧和其他标签页收到存储事件后重新读取最新值。两端都在原界面更新，保留会话、草稿和用户输入。
+
+[DSH 兼容层](../plugins/DSH-COMPATIBILITY.md)默认跟随客户端，显式选择和插件自带的词典仅影响兼容层。Grove 通过已校验的帧会话同步语言。业务判断使用稳定标识，主题草稿和返工提示保留创建时的来源信息。历史消息、用户命名和外部服务返回的原文不随界面翻译。
+
+### Language packs / 语言包
+
+1. 随包语言由[语言列表](../desktop/shared/i18n/languages.ts)声明。界面选项、系统匹配、日期格式和词典类型都读取这份配置。功能词典在本地扩展 `LocaleNamespaceMap`，通过 [translator](../desktop/shared/i18n.ts) 绑定命名空间。每个随包语言都要覆盖全部键和具名占位符。
+2. 扩展语言通过 `addLanguage` 声明语言标识、自称和已注册的回退语言，通过 `register` 为命名空间添加词典。桌面语言包在主进程注册，Web 在使用它的文档中注册。词典可先于语言加载，也可只提供部分翻译。卸载时分别调用二者返回的清理函数。
+3. 新写入的偏好只能是 `system` 或已注册的语言。启动时遇到尚未加载的语言，或卸载当前语言时，暂按系统语言匹配并保留选择。语言重新注册后自动生效。缺词按本命名空间的回退链查到英文，再查 `common`，最后显示键名。
+4. React 用 `useLocale()` 订阅快照，用 `localized` 按版本缓存文案和格式化器。添加或删除词典会更新快照和界面，只有实际语言改变才触发 DSH 的 `locale/change`。变更词典后运行[国际化检查](../tests/i18n.test.ts)，用[桌面回归](../tests/app/language-electron.mjs)和[网页回归](../tests/web-styles.mjs)验证切换和持久化。
+
+## Checks / 验证
+
+- `pnpm run check` checks types, localization, architecture, lint rules and formatting after `pnpm install --frozen-lockfile`. 插件 SDK 的公开声明单独执行严格类型检查，无需构建 Portal 或安装签名证书。
+- [Architecture tests](../tests/architecture.test.ts) check local synchronous import cycles and layer boundaries. 类型依赖和异步加载不计入同步环。跨进程检查仍覆盖类型导入和动态导入。检查也覆盖跨功能私有样式和事项执行层对 HTTP 路由的反向调用。
+- [Contributing](../CONTRIBUTING.md) lists targeted checks. [开发约定](../AGENTS.md)列出需要真实客户端验证的场景。

@@ -153,33 +153,33 @@ await build({ entryPoints: ['desktop/main/app/protocol.ts'], outfile: path.join(
 await build({ entryPoints: ['desktop/main/chat/proxy.ts'], outfile: path.join(root, 'proxy.cjs'), bundle: true, platform: 'node', format: 'cjs' });
 await build({ entryPoints: ['desktop/preload/preload.ts'],
   outfile: path.join(root, 'text-preload.cjs'), bundle: true, platform: 'node', format: 'cjs', external: ['electron'] });
-// Fetch on the real chat origin. Only the local scene preparation goes through preload.
-await writeFile(path.join(root, 'loom.html'), '<!doctype html><meta charset="UTF-8"><script src="/chat.js"></script>');
-await writeFile(path.join(root, 'chat.js'), `
-addEventListener('message', async ({ source, origin, data }) => {
-  if (source !== parent || data?.type !== 'fixture-send') return;
-  const { text, id, prepared } = data;
-  const response = await fetch('${chatUrl}', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...(prepared && { 'X-Portal-Request-Id': id }) },
-    body: JSON.stringify(prepared ? { message: prepared.message ?? text, ...prepared.scene } : { message: text, client_request_id: id }),
-  });
-  parent.postMessage({ type: 'fixture-result', text: await response.text() }, origin);
-});`);
-await writeFile(path.join(root, 'index.html'), `<!doctype html><html lang="zh-CN"><meta charset="UTF-8"><div id="root"></div><iframe hidden src="beings://chat/"></iframe><script type="module">
+// The desktop shell hosts the chat directly. Exercise its real cross-origin transport.
+await writeFile(path.join(root, 'index.html'), `<!doctype html><html lang="zh-CN"><meta charset="UTF-8"><div id="root"></div><script type="module">
 import React from 'react';
 import {createRoot} from 'react-dom/client';
+import {createChatTransport} from '/desktop/renderer/chat/runtime/transport.ts';
+import {createStreamScheduler} from '/desktop/renderer/chat/runtime/scheduler.ts';
 import {useVoice} from '/desktop/renderer/voice/use-voice.ts';
 import {VoiceActivity,VoiceControl} from '/desktop/renderer/voice/control.tsx';
 import '/desktop/renderer/voice/_control.scss';
-const chat = document.querySelector('iframe').contentWindow;
+const lifetime = new AbortController();
+const chat = createChatTransport({
+  desktop: true,
+  currentScene: { sceneId: 'fixture-scene' },
+  params: new URLSearchParams({ history_scope: '${endpoint}' }),
+}, {
+  beforeSend: ${external} ? undefined : async (text, {sceneId, requestId}) => ({
+    prepared: await window.beings.prepareChatScene('${endpoint}', sceneId, requestId, text),
+    complete() {},
+  }),
+}, lifetime.signal, createStreamScheduler(lifetime.signal));
 window.sendText = async (text, id) => {
-  const prepared = !${external} && await window.beings.prepareChatScene('${endpoint}', 'fixture-scene', id, text);
-  chat.postMessage({ type: 'fixture-send', text, id, prepared }, 'beings://chat');
+  const response = await chat.fetch(chat.apiUrl('/api/chat/stream'), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: text, client_request_id: id }),
+  });
+  window.textResult = await response.text();
 };
-addEventListener('message', event => {
-  if (event.source === chat && event.data.type === 'fixture-result') window.textResult = event.data.text;
-});
 function Fixture(){const voice=useVoice(window.beings.voice,'fixture',true,'fixture-scene',(text,scene)=>{window.dictated={text,scene}});window.voiceState=voice.state;return React.createElement('div',{id:'input-area',style:{position:'absolute',bottom:30,left:60,right:60}},React.createElement('button',{onClick:()=>window.sendText('文字打断','interrupt-once')},'发送文字打断'),React.createElement(VoiceActivity,{state:voice.state,command:voice.command}),React.createElement('div',{id:'input-row',style:{display:'grid',position:'relative'}},React.createElement(VoiceControl,{state:voice.state,command:voice.command})));}
 createRoot(document.getElementById('root')).render(React.createElement(Fixture));
 </script></html>`);
@@ -189,17 +189,19 @@ await vite.listen();
 const url = vite.resolvedUrls.local[0] + 'test-results/voice-milestone/index.html';
 await writeFile(path.join(root, 'main.cjs'), `const {app,BrowserWindow,ipcMain,protocol}=require('electron');
 app.setPath('userData',process.env.PORTAL_DESKTOP_USER_DATA);
-protocol.registerSchemesAsPrivileged([{scheme:'beings',privileges:{standard:true,secure:true,supportFetchAPI:true,stream:true}}]);
+protocol.registerSchemesAsPrivileged([{scheme:'beings',privileges:{standard:true,secure:true,supportFetchAPI:true,corsEnabled:true,stream:true}}]);
 const {VoiceGateway}=require('./gateway.cjs'); const {configureLocalSession,registerLocalProtocol}=require('./protocol.cjs'); const {ChatProxy}=require('./proxy.cjs');
 app.whenReady().then(async()=>{
  const w=new BrowserWindow({show:false,width:900,height:650,webPreferences:{preload:require('node:path').join(__dirname,'text-preload.cjs'),contextIsolation:true,sandbox:true,additionalArguments:${JSON.stringify(external ? ['--portal-external-voice-gateway'] : [])}}});
  const voice=new VoiceGateway({directory:app.getPath('userData'),resources:${JSON.stringify(path.resolve('resources'))},packaged:false,
  binding:()=>({connection:{endpoint:'${endpoint}',token:'heart-test-key'},scene:{scene_id:'fixture-scene',scene_meta:{client:'desktop',scene_label:'Fixture'}}}),emit:e=>{if(!w.isDestroyed()) w.webContents.send('beings:voice-event',e)}});
  const chat=new ChatProxy(()=>({endpoint:'${endpoint}',token:'heart-test-key'}),(url,init)=>voice.fetchChat(url,init),()=>({scene_id:'fixture-scene',scene_meta:{client:'desktop',scene_label:'Fixture'}}));
+ chat.localHistory = (route, init) => voice.request(route, init);
  if (!${external}) chat.voiceContext = (endpoint, sceneId) => voice.voiceContext(endpoint, sceneId);
  ipcMain.handle('beings:prepare-chat-scene',(_e,...args)=>chat.prepareChatScene(...args));
- registerLocalProtocol(__dirname,chat);
- configureLocalSession(()=>${JSON.stringify(url)});
+ const shellURL = () => ${JSON.stringify(url)};
+ registerLocalProtocol(__dirname, chat, {shellURL});
+ configureLocalSession(shellURL);
  for(const [name,fn] of Object.entries({'start':mode=>voice.start(mode),'finish-dictation':()=>voice.finishDictation(),'stop':()=>voice.disconnect(),'send':e=>(globalThis.blockMicrophone && e.type==='input_audio_buffer.append') ? false : voice.send(e)})) ipcMain.handle('beings:voice-'+name,(_e,...args)=>fn(...args));
  let quitting=false; app.on('before-quit',e=>{if(!quitting){e.preventDefault();quitting=true;voice.shutdown().finally(()=>app.quit());}});
  await w.loadURL(${JSON.stringify(url)});
@@ -345,6 +347,7 @@ try {
   assert.equal(requests.length, 2); assert.ok(requests[1].message.startsWith('文字打断'));
   let forecast;
   if (!external) {
+    assert.equal(receipt.request().headers()['x-portal-request-id'], 'interrupt-once');
     assert.deepEqual(receipt.request().postDataJSON(), requests[1]);
     assert.equal(await receipt.text(), await page.evaluate(() => window.textResult));
     assert.ok(requests[1].message.includes('[客户端语音会话背景]'));
@@ -385,6 +388,17 @@ try {
       row.content === spokenReply && row.playbackStatus === 'ended'));
     assert.ok(transcript.some(row => row.source === 'text-being' &&
       row.content === '任务已经由 Being 完成。' && row.playbackStatus === 'cancelled'));
+    const historyURL = 'beings://chat/api/local-history?scene=fixture-scene';
+    const historyResponse = page.waitForResponse(res => res.url() === historyURL && res.request().method() === 'GET');
+    const history = await page.evaluate(async ([url, endpoint]) => {
+      const result = await fetch(url, { headers: { 'X-Portal-Being-Endpoint': endpoint } });
+      return result.json();
+    }, [historyURL, endpoint]);
+    const receivedHistory = await historyResponse;
+    assert.equal(receivedHistory.status(), 200);
+    assert.deepEqual(await receivedHistory.json(), history);
+    assert.ok(history.messages.some(row => row.source === 'text-user' && row.content === '文字打断'));
+    assert.ok(history.messages.some(row => row.source === 'agent-result' && row.replyId === forecast.replyId));
     console.log('PASS: Hanging up sends both sides of the call to the original Being for memory review.');
     const offset = await page.evaluate(() => window.voiceEvents.length);
     await page.getByRole('button', { name: '开启语音通话' }).click();
@@ -437,8 +451,10 @@ try {
     await page.evaluate(() => window.sendText('拒绝本次发送', 'rejected-send'));
     const rejected = await failed;
     assert.equal(rejected.status(), 422);
+    assert.deepEqual(rejected.request().postDataJSON(), requests.find(row => row.message.startsWith('拒绝本次发送')));
     assert.equal(rejected.headers()['content-type'], 'text/plain; charset=utf-8');
     assert.equal(await rejected.text(), 'fixture: 请求未受理');
+    assert.equal(await page.evaluate(() => window.textResult), 'fixture: 请求未受理');
   }
   if (external) {
     await page.getByRole('button', { name: '开启语音通话' }).click();

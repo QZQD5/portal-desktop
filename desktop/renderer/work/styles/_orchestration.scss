@@ -1,0 +1,220 @@
+.automationRule {
+  border-block-start: 1px solid var(--work-divider);
+
+  summary {
+    display: flex;
+    min-height: 40px;
+    align-items: center;
+    gap: var(--space-sm);
+    margin-inline: calc(-1 * var(--space-sm));
+    padding-inline: var(--space-sm);
+    border-radius: var(--work-control-radius);
+    line-height: 20px;
+    cursor: pointer;
+    overflow-wrap: anywhere;
+    list-style: none;
+
+    &::-webkit-details-marker {
+      display: none;
+    }
+    &:hover {
+      background: var(--hover);
+    }
+    > strong {
+      font-weight: 500;
+    }
+    > svg {
+      flex: none;
+      color: var(--secondary);
+    }
+    :is(span, small) {
+      margin-inline-start: auto;
+      color: var(--secondary);
+      font-size: var(--font-xs);
+    }
+  }
+  &[open] > summary > svg,
+  details[open] > summary > svg {
+    transform: rotate(90deg);
+  }
+
+  form {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-md);
+    padding-block: var(--space-xs) var(--space-lg);
+  }
+  form label {
+    display: grid;
+    min-width: 0;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-xs);
+    margin: 0;
+    color: var(--secondary);
+    font-size: var(--font-xs);
+    line-height: 18px;
+  }
+  form label:has(input[type='checkbox']) {
+    display: flex;
+    align-items: center;
+    gap: var(--space-sm);
+    color: var(--text);
+    font-size: var(--font-sm);
+    overflow-wrap: anywhere;
+  }
+  input[type='checkbox'] {
+    flex: none;
+    margin: 0;
+  }
+  :is(select, input[type='datetime-local'], textarea) {
+    min-width: 0;
+    min-height: var(--field-height);
+    padding-block: 6px;
+    font-size: var(--font-sm);
+    line-height: 20px;
+  }
+  .itemActions {
+    margin: 0;
+    justify-content: flex-end;
+
+    > [data-work-button='ghost'] {
+      margin-inline-end: auto;
+      color: var(--secondary);
+    }
+    > [data-work-button] {
+      white-space: normal;
+    }
+  }
+  form > p {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+  form > p:not([role='alert']) {
+    color: var(--secondary);
+  }
+}
+.orchestrationForm {
+  display: grid;
+  gap: 16px;
+}
+.itemEditor > .orchestrationFooter {
+  display: flex;
+  justify-content: flex-end;
+
+  button {
+    min-height: var(--work-control-height);
+  }
+}
+.orchestrationDialog {
+  width: min(704px, calc(100vw - 32px));
+
+  .itemEditorBody {
+    grid-auto-rows: max-content;
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 16px;
+  }
+  [role='radiogroup'] {
+    justify-self: start;
+  }
+}
+.orchestrationFlow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-block: 4px 12px;
+  border-bottom: 1px solid var(--work-divider);
+  font-size: var(--font-sm);
+  overflow-wrap: anywhere;
+
+  svg {
+    flex: none;
+    color: var(--secondary);
+  }
+}
+
+.prerequisites {
+  padding-inline: var(--space-md);
+  border: 1px solid var(--work-divider);
+  border-radius: var(--work-control-radius);
+  background: var(--bg);
+
+  &[open] {
+    padding-block-end: var(--space-md);
+  }
+  p {
+    color: var(--secondary);
+    font-size: var(--font-xs);
+    margin: 0;
+  }
+  > div {
+    max-height: 180px;
+    overflow: auto;
+    margin-block: var(--space-sm);
+  }
+  > div label {
+    min-height: 32px;
+  }
+}
+
+.orchestrationSelectors {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+
+  > div {
+    display: grid;
+    align-content: start;
+    gap: 12px;
+    min-width: 0;
+  }
+}
+.orchestrationCallback {
+  display: grid;
+  gap: 4px;
+  padding-top: 12px;
+  border-top: 1px solid var(--work-divider);
+
+  p {
+    margin: 0;
+  }
+}
+.itemEditorBody label.orchestrationToggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+@media (max-width: 560px) {
+  .orchestrationSelectors {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .orchestrationFlow {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    svg {
+      transform: rotate(90deg);
+    }
+  }
+}
+
+.resultsPanel {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  container: work-results / inline-size;
+  background: var(--work-canvas);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .header button,
+  .sidebar button,
+  .goalRows button,
+  .itemsPanel button {
+    transition:
+      background-color 140ms ease,
+      border-color 140ms ease,
+      color 140ms ease;
+  }
+}

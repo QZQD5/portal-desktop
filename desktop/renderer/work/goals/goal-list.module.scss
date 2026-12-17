@@ -1,0 +1,124 @@
+.rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.row {
+  display: grid;
+  min-height: 48px;
+  box-sizing: border-box;
+  grid-template-columns: 28px minmax(0, 1fr) 28px;
+  align-items: center;
+  column-gap: 8px;
+  padding: 8px;
+  border-radius: var(--radius-compact);
+
+  &:hover {
+    background: var(--hover);
+  }
+
+  &[data-described] {
+    min-height: 60px;
+  }
+
+  &:is(:hover, :focus-within) .more {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+.identity {
+  display: block;
+  min-width: 0;
+  width: 100%;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: start;
+
+  &:is(:hover, :active):enabled {
+    background: transparent;
+  }
+  &:focus-visible {
+    outline-offset: -2px;
+  }
+}
+.name {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+
+  > strong {
+    overflow: hidden;
+    font-size: var(--font-ui);
+    font-weight: 500;
+    line-height: 20px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+.description {
+  overflow: hidden;
+  color: var(--secondary);
+  font-size: var(--font-xs);
+  line-height: 18px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.row > .state {
+  --work-progress-track: color-mix(in srgb, var(--text) 24%, var(--work-canvas));
+
+  display: grid;
+  inline-size: 28px;
+  min-block-size: 28px;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-compact);
+  background: transparent;
+  color: var(--text);
+
+  &:is(:hover, :active, [aria-expanded='true']):enabled {
+    background: var(--pressed);
+  }
+
+  &:focus-visible {
+    outline-offset: -2px;
+  }
+}
+.more {
+  grid-column: 3;
+  opacity: 0;
+  pointer-events: none;
+}
+@media (hover: none) {
+  .more {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+.group {
+  padding-block-end: 12px;
+
+  > h2 {
+    margin: 0;
+    font-size: var(--font-sm);
+    font-weight: 500;
+    line-height: 20px;
+
+    > button {
+      display: flex;
+      min-height: 32px;
+      align-items: center;
+      gap: 8px;
+      padding-inline: 8px;
+      border: 0;
+      background: transparent;
+      color: var(--secondary);
+
+      &[aria-expanded='true'] svg {
+        transform: rotate(90deg);
+      }
+    }
+  }
+}

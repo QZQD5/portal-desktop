@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { ChatState } from "../desktop/renderer/chat/models/chat";
-import { createChatRuntime } from "../desktop/renderer/chat/services/runtime";
+import { createChatRuntime } from "./support/scene-runtime";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -11,7 +11,7 @@ it.each([true, false])("sends a Unicode scene with the credentials expected by t
   vi.stubGlobal(
     "location",
     new URL(
-      "https://web.test/chat.html?scene_id=" + encodeURIComponent("loom-柳树"),
+      "https://web.test/conversation.html?scene_id=" + encodeURIComponent("loom-柳树"),
     ),
   );
   vi.stubGlobal(

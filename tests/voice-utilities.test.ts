@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { VoiceTasks } from '../desktop/shared/voice-tasks';
 import { nextOccurrence, voiceNotes } from '../desktop/shared/voice-utilities';
 import type { VoiceToolCall } from '../desktop/shared/voice-realtime';
-import type { ChatScene } from '../desktop/shared/types';
+import type { ChatScene } from '../desktop/shared/chat/scenes';
 
 afterEach(() => vi.useRealTimers());
 
