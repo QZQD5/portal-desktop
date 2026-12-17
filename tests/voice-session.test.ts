@@ -61,9 +61,13 @@ it('plays a fast burst of two minutes of speech completely and acknowledges it o
   f.receive({ type: 'audio.done', responseId: 'result' });
   await vi.advanceTimersByTimeAsync(1000);
   expect(f.sources).toHaveLength(120);
+  expect(f.api.send).not.toHaveBeenCalled();
+  f.context.currentTime = f.sources[0].start.mock.calls[0][0] + 0.1;
+  await vi.advanceTimersByTimeAsync(80);
   expect(f.api.send.mock.calls.map(([e]) => e.type)).toEqual(['playback.started']);
   for (const source of f.sources) { f.context.currentTime++; source.onended(); }
   expect(f.api.send.mock.calls.map(([e]) => e.type)).toEqual(['playback.started', 'playback.ended']);
+  expect(f.api.send).toHaveBeenLastCalledWith({ type: 'playback.ended', responseId: 'result', playedMs: 120000 });
   expect(f.sources.every(source => !source.stop.mock.calls.length)).toBe(true);
   await f.session.stop();
 });
@@ -90,8 +94,10 @@ it('prebuffers each response, flushes short speech, and clears audio that has no
   f.chunk('cancelled', audio);
   expect(f.sources).toHaveLength(0);
   f.session.interrupt();
-    expect(f.api.send.mock.calls.map(([event]) => event.type)).toEqual(['response.cancel', 'playback.cancelled']);
-  expect(f.api.send).toHaveBeenCalledWith({ type: 'playback.cancelled', responseId: 'cancelled', reason: 'user_interruption' });
+  expect(f.api.send.mock.calls).toEqual([
+    [{ type: 'response.cancel', reason: 'manual_stop' }],
+    [{ type: 'playback.cancelled', responseId: 'cancelled', reason: 'manual_stop', playedMs: 0 }],
+  ]);
   f.chunk('cancelled', audio);
   f.receive({ type: 'audio.done', responseId: 'cancelled' });
   await vi.advanceTimersByTimeAsync(1000);
@@ -103,9 +109,9 @@ it('prebuffers each response, flushes short speech, and clears audio that has no
   expect(f.sources).toHaveLength(1);
   const presentation = f.event.mock.calls.filter(([event]) => event.type === 'desktop.presentation').at(-1)![0].presentation;
   expect(presentation.messages[0].streaming).toBe(true);
-  expect(f.api.send).not.toHaveBeenCalledWith({ type: 'playback.ended', responseId: 'short' });
+  expect(f.api.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'playback.ended' }));
   f.sources[0].onended();
-  expect(f.api.send).toHaveBeenCalledWith({ type: 'playback.ended', responseId: 'short' });
+  expect(f.api.send).toHaveBeenCalledWith({ type: 'playback.ended', responseId: 'short', playedMs: 40 });
   f.chunk('next', audio);
   expect(f.sources).toHaveLength(1);
   await f.session.stop();
@@ -134,27 +140,45 @@ it.each([44100, 48000])('resamples the entire response continuously to the %i Hz
 it('interrupts queued long speech, ignores late chunks, and can play a new response', async () => {
   const f = await fixture();
   for (let i = 0; i < 90; i++) f.chunk();
+  f.context.currentTime = f.sources[2].start.mock.calls[0][0] + 0.3336;
   f.session.interrupt();
-  expect(f.api.send).toHaveBeenCalledWith({ type: 'playback.cancelled', responseId: 'result', reason: 'user_interruption' });
+  expect(f.api.send).toHaveBeenCalledWith({ type: 'playback.cancelled', responseId: 'result', reason: 'manual_stop', playedMs: 2334 });
   expect(f.sources.every(source => source.stop.mock.calls.length === 1)).toBe(true);
   f.chunk(); f.receive({ type: 'audio.done', responseId: 'result' });
   expect(f.sources).toHaveLength(90);
   for (const source of f.sources) source.onended();
   f.chunk('next'); f.receive({ type: 'audio.done', responseId: 'next' });
   f.sources.at(-1).onended();
-  expect(f.api.send).toHaveBeenCalledWith({ type: 'playback.ended', responseId: 'next' });
+  expect(f.api.send).toHaveBeenCalledWith({ type: 'playback.ended', responseId: 'next', playedMs: 1000 });
+  await f.session.stop();
+});
+
+it('excludes buffering gaps and queued audio from interrupted playback progress', async () => {
+  const f = await fixture();
+  f.chunk();
+  f.context.currentTime = 1.5;
+  f.sources[0].onended();
+  f.context.currentTime = 4;
+  f.chunk();
+  f.chunk('queued');
+  f.context.currentTime = f.sources[1].start.mock.calls[0][0] + 0.25;
+  f.receive({ type: 'playback.clear', reason: 'speech_interruption' });
+  expect(f.api.send.mock.calls.slice(-2)).toEqual([
+    [{ type: 'playback.cancelled', responseId: 'result', reason: 'speech_interruption', playedMs: 1250 }],
+    [{ type: 'playback.cancelled', responseId: 'queued', reason: 'speech_interruption', playedMs: 0 }],
+  ]);
   await f.session.stop();
 });
 
 it('bounds buffered PCM, reports an overflow once, and releases memory for subsequent speech', async () => {
   const f = await fixture();
   for (let i = 0; i < 750; i++) f.chunk();
-  expect(f.api.send.mock.calls).toEqual([[{ type: 'playback.cancelled', responseId: 'result', reason: 'playback_overflow' }]]);
+  expect(f.api.send.mock.calls).toEqual([[{ type: 'playback.cancelled', responseId: 'result', reason: 'playback_overflow', playedMs: 0 }]]);
   expect(f.event).toHaveBeenCalledWith(expect.objectContaining({ type: 'error', message: expect.stringContaining('完整结果') }));
   for (const source of f.sources) source.onended();
   f.chunk('next'); f.receive({ type: 'audio.done', responseId: 'next' });
   f.sources.at(-1).onended();
-  expect(f.api.send).toHaveBeenCalledWith({ type: 'playback.ended', responseId: 'next' });
+  expect(f.api.send).toHaveBeenCalledWith({ type: 'playback.ended', responseId: 'next', playedMs: 1000 });
   await f.session.stop();
 });
 

@@ -175,9 +175,10 @@ export class VoiceGateway {
     this.chat = new NativeChatGateway({
       ...options,
       fetcher: fetch,
-      onSend: (scene) => {
+      onSend: (scene, voicePrepared) => {
         this.openingMemory?.invalidate(afterTextChat);
-        if (scene === this.voiceScene) this.conversation?.send({ type: 'response.cancel' });
+        if (!voicePrepared && scene === this.voiceScene)
+          this.conversation?.send({ type: 'response.cancel', reason: 'text_interruption' });
       },
       onAccepted: (scene, user) => {
         if (scene === this.voiceScene) this.conversation?.recordTypedInput(user);
@@ -262,7 +263,7 @@ export class VoiceGateway {
     const { user_address, role, relationship, speaking_style } = memory;
     return { user_address, role, relationship, speaking_style };
   }
-  voiceContext(endpoint: string, sceneId: string) {
+  voiceContext(endpoint: string, sceneId: string, options?: { interruptForText: boolean }) {
     if (this.legacy) return;
     const tasks =
       this.account === this.identity
@@ -274,6 +275,13 @@ export class VoiceGateway {
         : undefined;
     const inCall =
       this.account === this.identity && sceneId === this.voiceScene && !!this.conversation;
+    // The request body visible in Network must already contain this turn's interruption.
+    if (
+      options?.interruptForText &&
+      inCall &&
+      this.options.binding()?.connection.endpoint === endpoint
+    )
+      this.conversation?.send({ type: 'response.cancel', reason: 'text_interruption' });
     return this.chat.voiceContext(
       endpoint,
       sceneId,
@@ -423,10 +431,11 @@ export class VoiceGateway {
         } else openingMemory?.schedule();
       },
       history: () => this.chat.recentVoiceContext(connection.endpoint, id),
+      playbackEvents: () => this.chat.pendingPlayback(connection.endpoint, id),
       profile: () => (this.voiceScene === id ? this.voiceProfile : undefined),
-      onHistoryAccepted: (seqs) => {
+      onHistoryAccepted: (handoff) => {
         if (this.account === this.identity && this.tasks.get(id) === tasks)
-          this.chat.confirmVoiceContext(id, seqs);
+          this.chat.confirmVoiceContext(id, handoff);
       },
       load: () => this.chat.readVoiceTasks(connection.endpoint, storeKey),
       save: (rows) => this.chat.saveVoiceTasks(connection.endpoint, storeKey, rows),
@@ -504,7 +513,12 @@ export class VoiceGateway {
             )
         : undefined,
       history: () => this.chat.recentVoiceContext(connection.endpoint, scene.scene_id),
-      context: () => ({ being_name: binding.beingName, scene, being_memory: this.callMemory }),
+      context: () => ({
+        being_name: binding.beingName,
+        scene,
+        being_memory: this.callMemory,
+        playbackEvents: this.chat.pendingPlayback(connection.endpoint, scene.scene_id),
+      }),
       taskContext: () => tasks.taskContext(),
       captureTargets: () => tasks.cancellableIds(),
       tools: tasks.tools,
@@ -550,6 +564,7 @@ export class VoiceGateway {
             source: assistant ? 'voice-assistant' : 'voice-user',
             at: new Date().toISOString(),
             ...(assistant && {
+              provider: outputPreferences.provider ?? 'doubao',
               voiceKey: key,
               replyId: key,
               voicePending: true,

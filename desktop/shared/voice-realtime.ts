@@ -3,6 +3,7 @@ import catalog from '../../audio-agent-gateway/gateway/resources/tools.json';
 import {
   DEFAULT_SOPHON_VOICE,
   DEFAULT_VOICE_PREFERENCES,
+  voiceAttribution,
   voiceSessionRequest,
   type VoiceCallTranscriptRow,
   type VoiceEvent,
@@ -149,6 +150,7 @@ export class RealtimeVoice {
   private turns = new Map<string, Turn>();
   private active?: Reply;
   private playing = new Map<string, Reply>();
+  private awaitingProgress = new Map<string, VoiceCallTranscriptRow>();
   private finished = new Set<string>();
   private events = new Set<string>();
   private reportedCalls = new Set<string>();
@@ -343,11 +345,10 @@ export class RealtimeVoice {
       this.pendingText = this.pendingText.filter((row) => row.seq > through);
     }
     if (this.sophon) {
-      this.recent = history.slice(-8).map(({ role, content, source, playbackStatus }) => ({
-        role,
-        content: content.slice(0, 400),
-        source,
-        playbackStatus,
+      this.recent = history.slice(-8).map((row) => ({
+        role: row.role,
+        content: row.content.slice(0, 400),
+        ...voiceAttribution(row),
       }));
       return true;
     }
@@ -368,18 +369,17 @@ export class RealtimeVoice {
         if (!user) continue;
         if (user.content.trim() && message.content.trim())
           for (const row of [user, message]) {
+            // i18n-ignore: Seeduplex accepts text pairs. Keep receipts on the original reply.
+            let text =
+              row.source === 'voice-assistant' ? '【实时接话】' + row.content : row.content;
+            if (row.role === 'assistant' && (row.playbackStatus || row.spokenText || row.provider))
+              // i18n-ignore: Playback metadata for the model.
+              text += '\n【播放记录】' + JSON.stringify(voiceAttribution(row));
             items.push({
               id: crypto.randomUUID(),
               type: 'message',
               role: row.role,
-              // i18n-ignore: Marker in the model history.
-              content: [
-                {
-                  type: 'input_text',
-                  text:
-                    row.source === 'voice-assistant' ? '【实时接话】' + row.content : row.content,
-                },
-              ],
+              content: [{ type: 'input_text', text }],
             });
           }
         user = undefined;
@@ -484,14 +484,17 @@ export class RealtimeVoice {
     this.pendingBytes = 0;
     this.calls.clear();
     this.finished.clear();
+    this.awaitingProgress.clear();
     this.muted = false;
     this.retries = 0;
     this.dictation = undefined;
     const transcript = this.callTranscript;
     this.callTranscript = undefined;
     if (transcript) {
-      const rows = transcript.rows.filter(
-        (row) => row.content.trim() && !sensitiveVoiceText.test(row.content),
+      const rows = transcript.rows.filter((row) =>
+        row.content.trim()
+          ? !sensitiveVoiceText.test(row.content)
+          : row.playbackStarted && row.playbackStatus === 'cancelled',
       );
       if (rows.length) this.options.onCallMemory?.(transcript.id, rows);
     }
@@ -513,10 +516,12 @@ export class RealtimeVoice {
     row: VoiceCallTranscriptRow | undefined,
     status: 'started' | 'ended' | 'cancelled',
     reason?: string,
+    playedMs?: number,
   ) {
     if (!row) return;
     row.playbackStatus = status;
-    if (status === 'started' || status === 'ended') row.playbackStarted = true;
+    if (playedMs !== undefined) row.playedMs = playedMs;
+    if (status === 'started' || status === 'ended' || playedMs) row.playbackStarted = true;
     if (reason) row.playbackReason = reason;
     this.options.onPlayback?.(row);
   }
@@ -574,7 +579,10 @@ export class RealtimeVoice {
           this.write({ type: this.muted ? 'input_audio_mute.commit' : 'input_audio_unmute.commit' })
         );
       case 'response.cancel':
-        this.interrupt(true);
+        this.interrupt(
+          true,
+          event.reason === 'text_interruption' ? 'text_interruption' : 'manual_stop',
+        );
         return true;
       case 'playback.started':
         this.playback(this.playing.get(stringValue(event.responseId))?.transcriptRow, 'started');
@@ -582,6 +590,20 @@ export class RealtimeVoice {
       case 'playback.cancelled':
       case 'playback.ended': {
         const id = stringValue(event.responseId);
+        const { playedMs } = event;
+        if (
+          playedMs !== undefined &&
+          (typeof playedMs !== 'number' || !Number.isSafeInteger(playedMs) || playedMs < 0)
+        )
+          return false;
+        // The renderer stops scheduled audio after playback.clear. Enrich the existing
+        // cancellation, without completing a task twice or changing its original cause.
+        const cancelled = this.awaitingProgress.get(id);
+        if (cancelled) {
+          this.awaitingProgress.delete(id);
+          if (playedMs !== undefined) this.playback(cancelled, 'cancelled', undefined, playedMs);
+          return true;
+        }
         const reply = this.playing.get(id);
         this.playing.delete(id);
         if (reply) {
@@ -595,6 +617,7 @@ export class RealtimeVoice {
             reply.transcriptRow,
             event.type === 'playback.ended' ? 'ended' : 'cancelled',
             stringValue(event.reason),
+            playedMs,
           );
         }
         if (reply && event.type === 'playback.ended') this.playNext();
@@ -628,7 +651,7 @@ export class RealtimeVoice {
           }
           if (activity.barge && playing && !this.barged) {
             this.barged = true;
-            this.interrupt(true);
+            this.interrupt(true, 'speech_interruption');
           }
         }
         return this.write({ type: event.type, audio: event.audio });
@@ -659,7 +682,7 @@ export class RealtimeVoice {
     }, 5_000);
   }
 
-  private interrupt(cancelProvider: boolean, reason = 'user_interruption') {
+  private interrupt(cancelProvider: boolean, reason: string) {
     const reply = this.active;
     const generating = !this.speech && (reply || this.requested || this.responsePending);
     this.clearPlayback(reason);
@@ -686,6 +709,8 @@ export class RealtimeVoice {
     this.announcements = [];
     if (!this.active && !this.playing.size && !requested && !queued.length) return;
     const interrupted = new Set(this.playing.values());
+    for (const reply of interrupted)
+      if (reply.transcriptRow) this.awaitingProgress.set(reply.id, reply.transcriptRow);
     if (this.active && !this.active.hasAudio) interrupted.add(this.active);
     this.playing.clear();
     this.options.emit({ type: 'playback.clear', reason });
@@ -1005,6 +1030,7 @@ export class RealtimeVoice {
       const transcriptRow = this.requested?.row ?? this.transcriptRow('assistant');
       if (transcriptRow && !this.requested) {
         transcriptRow.replyId = 'voice:' + id;
+        transcriptRow.provider = this.sophon ? 'sophon' : 'doubao';
         transcriptRow.playbackStatus = 'not_started';
       }
       this.active = {
@@ -1054,7 +1080,6 @@ export class RealtimeVoice {
       case 'response.output_audio_transcript.done':
         // Wait for response.done to distinguish a complete reply from an interrupted one.
         reply.text = stringValue(event.transcript) || reply.text;
-        if (reply.transcriptRow && reply.hasAudio) reply.transcriptRow.content = reply.text;
         break;
       case 'response.output_text.done': {
         if (reply.finalText) break;
@@ -1165,7 +1190,8 @@ export class RealtimeVoice {
     const base = { role: 'user', turnId: turn.id, itemId: itemId || turn.id };
     if (kind.endsWith('started')) {
       if (this.sophon) {
-        if (this.active || this.playing.size || this.requested) this.interrupt(false);
+        if (this.active || this.playing.size || this.requested)
+          this.interrupt(false, 'speech_interruption');
         clearTimeout(this.asrTimer);
         this.awaitingTranscript = true;
         this.waitForTurn = false;
@@ -1209,7 +1235,7 @@ export class RealtimeVoice {
         this.active?.announcement ||
         (this.active ? this.active.turn !== turn : this.playing.size))
     )
-      this.interrupt(false);
+      this.interrupt(false, 'speech_interruption');
     if (partial) {
       this.watchTranscription();
       turn.text = text;

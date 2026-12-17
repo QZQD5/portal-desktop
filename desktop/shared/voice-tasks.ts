@@ -6,8 +6,10 @@ import {
   voiceContextGuide,
   voiceHistorySnapshot,
   voiceProfileGuide,
+  type VoiceAttribution,
   type VoiceCallTranscriptRow,
   type VoiceEvent,
+  type VoiceHandoff,
   type VoiceHistoryMessage,
   type VoiceProfile,
   type VoiceWorkEntry,
@@ -39,6 +41,7 @@ interface Task {
   objective: string;
   message: string;
   historySeqs?: number[];
+  unmeasuredSeqs?: number[];
   latestInput?: string;
   writesMemory?: true;
   status: TaskStatus;
@@ -71,8 +74,9 @@ interface Options {
   /** Settled means the local write has ended; Heart may still be processing an accepted request. */
   onMemoryChange?(phase: 'pending' | 'settled'): void;
   history?(): readonly VoiceHistoryMessage[];
+  playbackEvents?(): VoiceAttribution[] | undefined;
   profile?(): VoiceProfile | undefined;
-  onHistoryAccepted?(seqs: readonly number[]): void;
+  onHistoryAccepted?(handoff: VoiceHandoff): void;
   /** Desktop chat already discovers callback streams. Browsers poll while a child is outstanding. */
   callbackHost?: boolean;
   textWork?():
@@ -778,7 +782,9 @@ export class VoiceTasks {
       if (call.transcript && call.transcript !== message)
         // i18n-ignore: Verbatim user input marker for Being.
         message += '\n用户本轮原话：' + call.transcript;
-      const { messages, seqs } = voiceHistorySnapshot(this.options.history?.().slice(-8) ?? []);
+      const { messages, seqs, unmeasuredSeqs } = voiceHistorySnapshot(
+        this.options.history?.().slice(-8) ?? [],
+      );
       if (messages.length)
         // i18n-ignore: Prior conversation marker for Being.
         message +=
@@ -794,7 +800,7 @@ export class VoiceTasks {
         scene: this.options.scene(),
         objective,
         ...(name === 'update_being_memory' && { writesMemory: true }),
-        ...(this.options.onHistoryAccepted && { historySeqs: seqs }),
+        ...(this.options.onHistoryAccepted && { historySeqs: seqs, unmeasuredSeqs }),
         message,
         status: 'queued',
         result: '',
@@ -1015,9 +1021,11 @@ export class VoiceTasks {
       this.changed(task, 'task.running');
       // Read the current snapshot at dispatch. Do not persist the profile in the task journal.
       const profile = this.listening && !task.writesMemory && this.options.profile?.();
+      const playbackEvents = task.historySeqs && this.options.playbackEvents?.();
       // i18n-ignore: Voice summary and task receipt protocol.
       const message =
         task.message +
+        (playbackEvents ? '\n' + JSON.stringify({ playbackEvents }).replace(/</g, '\\u003c') : '') +
         (profile
           ? '\n开场资料，仅供参考，以用户最新纠正为准。\n' +
             JSON.stringify(profile).replace(/</g, '\\u003c')
@@ -1035,18 +1043,21 @@ export class VoiceTasks {
         task.id +
         ' -->';
       const response = await this.post('/api/chat/stream', { message, ...task.scene });
-      if (response.status === 202) {
-        if (task.historySeqs) this.options.onHistoryAccepted?.(task.historySeqs);
-        throw new Error(t('received'));
-      }
       if (
-        !response.ok ||
-        !response.body ||
-        !response.headers.get('content-type')?.includes('text/event-stream')
+        response.status !== 202 &&
+        (!response.ok ||
+          !response.body ||
+          !response.headers.get('content-type')?.includes('text/event-stream'))
       )
         throw new Error(t('noStream', { status: response.status }));
-      if (task.historySeqs) this.options.onHistoryAccepted?.(task.historySeqs);
-      const reader = response.body.getReader(),
+      if (task.historySeqs)
+        this.options.onHistoryAccepted?.({
+          seqs: task.historySeqs,
+          unmeasuredSeqs: task.unmeasuredSeqs,
+          playbackEvents,
+        });
+      if (response.status === 202) throw new Error(t('received'));
+      const reader = response.body!.getReader(),
         decoder = new ChatEventDecoder();
       this.reading = { id: task.id, reader };
       let stopped = false;

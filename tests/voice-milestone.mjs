@@ -197,7 +197,7 @@ app.whenReady().then(async()=>{
  binding:()=>({connection:{endpoint:'${endpoint}',token:'heart-test-key'},scene:{scene_id:'fixture-scene',scene_meta:{client:'desktop',scene_label:'Fixture'}}}),emit:e=>{if(!w.isDestroyed()) w.webContents.send('beings:voice-event',e)}});
  const chat=new ChatProxy(()=>({endpoint:'${endpoint}',token:'heart-test-key'}),(url,init)=>voice.fetchChat(url,init),()=>({scene_id:'fixture-scene',scene_meta:{client:'desktop',scene_label:'Fixture'}}));
  chat.localHistory = (route, init) => voice.request(route, init);
- if (!${external}) chat.voiceContext = (endpoint, sceneId) => voice.voiceContext(endpoint, sceneId);
+ if (!${external}) chat.voiceContext = (endpoint, sceneId) => voice.voiceContext(endpoint, sceneId, { interruptForText: true });
  ipcMain.handle('beings:prepare-chat-scene',(_e,...args)=>chat.prepareChatScene(...args));
  const shellURL = () => ${JSON.stringify(url)};
  registerLocalProtocol(__dirname, chat, {shellURL});
@@ -245,6 +245,7 @@ try {
     AudioBufferSourceNode.prototype.start = function (...args) {
       window.audioStarted++;
       this.voiceResponseId = window.lastAudioResponse;
+      this.voiceStartTime = args[0] ?? this.context.currentTime;
       window.audioStartsByResponse[this.voiceResponseId] = (window.audioStartsByResponse[this.voiceResponseId] || 0) + 1;
       window.activeAudio.add(this); this.addEventListener('ended', () => window.activeAudio.delete(this));
       return start.apply(this, args);
@@ -314,7 +315,8 @@ try {
     const history = JSON.parse(requests[0].message.split('\n').find(line => line.startsWith('[{')));
     assert.ok(history.some(row => row.source === 'voice-user' && row.content === 'hello'));
     assert.ok(history.some(row => row.source === 'voice-assistant' &&
-      row.content === '你好，实时语音已经连接。' && row.playbackStatus === 'ended'));
+      row.content === '你好，实时语音已经连接。' && row.provider === 'doubao' &&
+      row.playbackStatus === 'ended' && row.playedMs > 0));
   }
   await page.waitForFunction(() => window.voiceEvents.some(event => event.type === 'task.notification.delivered'), undefined, { timeout: 55000 });
   assert.equal(speech.filter(text => text === spokenReply).length, 1, 'Speak the answer once and preserve the full task reply on screen');
@@ -329,6 +331,8 @@ try {
   mode = 'hold'; needTurn = true;
   await waitForReply('正在播报长回复');
   await page.waitForFunction(() => window.activeAudio.size > 0);
+  if (!external) await page.waitForFunction(id => [...window.activeAudio].some(source =>
+    source.voiceResponseId === id && source.context.currentTime > source.voiceStartTime + 0.1), heldResponse);
   const stops = await page.evaluate(() => window.audioStops);
   const heldStarts = await page.evaluate(id => window.audioStartsByResponse[id], heldResponse);
   assert.ok(heldStarts > 0);
@@ -353,11 +357,15 @@ try {
     assert.ok(requests[1].message.includes('[客户端语音会话背景]'));
     assert.ok(requests[1].message.includes('收到你的问题：方案代号是青石。'));
     assert.ok(!requests[1].message.includes('临时转写'));
-    const { messages } = JSON.parse(requests[1].message.split('\n').at(-2));
+    const { messages, playbackEvents } = JSON.parse(requests[1].message.split('\n').at(-2));
+    assert.ok(!requests[1].message.includes('正在播报长回复'));
+    assert.ok(playbackEvents.some(row => row.replyId === 'voice:' + heldResponse && row.playbackStarted &&
+      row.provider === 'doubao' && row.playbackStatus === 'cancelled' && row.playbackReason === 'text_interruption'));
     forecast = messages.find(row => row.source === 'agent-result');
     assert.equal(forecast?.content, taskReply);
     assert.equal(forecast.spokenText, spokenReply);
     assert.equal(forecast.playbackStatus, 'ended');
+    assert.ok(forecast.playedMs > 0);
     assert.ok(forecast.replyId);
     await page.waitForFunction(() => window.activeAudio.size > 0 && window.voiceEvents.some(event =>
       event.type === 'response.done' && event.origin === 'text'));
@@ -386,7 +394,9 @@ try {
     assert.equal(transcript.filter(row => row.source === 'text-user' && row.content === '文字打断').length, 1);
     assert.ok(transcript.some(row => row.source === 'agent-result' && row.replyId === forecast.replyId &&
       row.content === spokenReply && row.playbackStatus === 'ended'));
-    assert.ok(transcript.some(row => row.source === 'text-being' &&
+    assert.ok(transcript.some(row => row.replyId === 'voice:' + heldResponse && row.content === '' &&
+      row.playbackReason === 'text_interruption' && row.playedMs > 0 && row.playedMs < 10000));
+    assert.ok(transcript.some(row => row.source === 'text-being' && row.playbackReason === 'manual_stop' &&
       row.content === '任务已经由 Being 完成。' && row.playbackStatus === 'cancelled'));
     const historyURL = 'beings://chat/api/local-history?scene=fixture-scene';
     const historyResponse = page.waitForResponse(res => res.url() === historyURL && res.request().method() === 'GET');
@@ -399,6 +409,7 @@ try {
     assert.deepEqual(await receivedHistory.json(), history);
     assert.ok(history.messages.some(row => row.source === 'text-user' && row.content === '文字打断'));
     assert.ok(history.messages.some(row => row.source === 'agent-result' && row.replyId === forecast.replyId));
+    assert.ok(!history.messages.some(row => row.replyId === 'voice:' + heldResponse));
     console.log('PASS: Hanging up sends both sides of the call to the original Being for memory review.');
     const offset = await page.evaluate(() => window.voiceEvents.length);
     await page.getByRole('button', { name: '开启语音通话' }).click();

@@ -13,10 +13,13 @@ import {
   VOICE_ADJUSTMENT_MIN,
   VOICE_ADJUSTMENT_MAX,
   VOICE_PRESETS,
+  voiceAttribution,
   voiceContextGuide,
   voiceHistorySnapshot,
   voiceProfileGuide,
+  type VoiceAttribution,
   type VoiceCallTranscriptRow,
+  type VoiceHandoff,
   type VoiceProfile,
   type VoiceSpeakerPreferences,
   type VoiceSpeakerUpdate,
@@ -78,7 +81,7 @@ interface ChatOptions {
   scenes?(): ChatScene[];
   fetcher: typeof fetch;
   onReply?(sceneId: string, text: string, id: number, user: string): void;
-  onSend?(sceneId: string): void;
+  onSend?(sceneId: string, voicePrepared: boolean): void;
   onAccepted?(sceneId: string, user: string): void;
   onVoiceContinuation?(sceneId: string, streamId: string, text?: string): boolean;
   childStates?(sceneId: string): Record<string, string>;
@@ -123,33 +126,13 @@ function conversationRows(rows: Record<string, unknown>[]) {
         : -1;
     ordered.splice(reply < 0 ? ordered.length : reply, 0, { ...message, seq: Number(row.seq) });
   }
-  return ordered.map(
-    ({
-      seq,
-      role,
-      content,
-      source,
-      replyId,
-      spokenText,
-      speechSource,
-      playbackStatus,
-      playbackStarted,
-      playbackReason,
-      voicePending,
-    }) => ({
-      seq,
-      role: role === 'user' ? ('user' as const) : ('assistant' as const),
-      content: role === 'user' ? spokenUserText(content) : content,
-      source: source === 'portal-callback' ? 'text-being' : source,
-      replyId,
-      spokenText,
-      speechSource,
-      playbackStatus,
-      playbackStarted,
-      playbackReason,
-      voicePending,
-    }),
-  );
+  return ordered.map((row) => ({
+    seq: row.seq,
+    role: row.role === 'user' ? ('user' as const) : ('assistant' as const),
+    content: row.role === 'user' ? spokenUserText(row.content) : row.content,
+    ...voiceAttribution(row),
+    voicePending: row.voicePending,
+  }));
 }
 const openStream = (journal: Journal, events: JournalEvent[] = []): Stream => ({
   journal,
@@ -198,6 +181,7 @@ export class NativeChatGateway {
         createHash('sha256').update(connection.token).digest('hex') === original.tokenHash
         ? original
         : undefined,
+      connection.homeAccountId,
     );
     const previous = history.get<Journal>('chat');
     const runtime: Runtime = {
@@ -303,8 +287,9 @@ export class NativeChatGateway {
   }
 
   recordVoice(identity: string, message: ArchivedMessage, endpoint: string) {
-    if (this.options.binding()?.connection.endpoint !== endpoint) return;
-    const { history, voiceScope } = this.bound();
+    const runtime = this.voiceRuntime(endpoint);
+    if (!runtime) return;
+    const { history, voiceScope } = runtime;
     const seq = history.put(identity, message);
     if (
       message.source !== 'voice-user' &&
@@ -321,8 +306,10 @@ export class NativeChatGateway {
   }
 
   recordPlayback(endpoint: string, scene: string, sessionId: string, row: VoiceCallTranscriptRow) {
-    if (!row.replyId || this.options.binding()?.connection.endpoint !== endpoint) return;
-    const { history } = this.bound();
+    if (!row.replyId) return;
+    const runtime = this.voiceRuntime(endpoint);
+    if (!runtime) return;
+    const { history, voiceScope } = runtime;
     const ref = row.replyId;
     const previous = ref.startsWith('text:')
       ? history.db
@@ -331,8 +318,32 @@ export class NativeChatGateway {
       : history.db
           .prepare('SELECT identity,body FROM history WHERE scene=? AND identity=?')
           .get(scene, ref.startsWith('voice:') ? 'voice:' + sessionId + ':' + ref : ref);
-    // An audio start can precede the final model transcript.
-    if (!previous) return;
+    // Audio can be stopped before a final transcript exists. Never archive a draft
+    // or create a chat message for the device event.
+    if (!previous) {
+      if (
+        row.source === 'voice-assistant' &&
+        row.playbackStarted &&
+        row.playbackStatus === 'cancelled'
+      ) {
+        const key = 'playback-events:' + voiceScope + scene;
+        const pending = history.get<VoiceAttribution[]>(key) ?? [];
+        const {
+          source,
+          provider,
+          replyId,
+          playbackStarted,
+          playbackStatus,
+          playbackReason,
+          playedMs,
+        } = row;
+        history.set(key, [
+          ...pending.filter((item) => item.replyId !== ref).slice(-7),
+          { source, provider, replyId, playbackStarted, playbackStatus, playbackReason, playedMs },
+        ]);
+      }
+      return;
+    }
     const message: ArchivedMessage = JSON.parse(String(previous.body));
     const { playbackStatus, playbackReason, playbackStarted, spokenText } = row;
     this.recordVoice(
@@ -343,6 +354,7 @@ export class NativeChatGateway {
         playbackStatus,
         playbackReason,
         playbackStarted,
+        playedMs: row.playedMs,
         spokenText,
         speechSource: row.speechSource,
         ...(message.voiceKey && {
@@ -351,6 +363,15 @@ export class NativeChatGateway {
       },
       endpoint,
     );
+  }
+
+  pendingPlayback(endpoint: string, scene: string) {
+    const runtime = this.voiceRuntime(endpoint);
+    if (!runtime) return;
+    const events = runtime.history.get<VoiceAttribution[]>(
+      'playback-events:' + runtime.voiceScope + scene,
+    );
+    return events?.length ? events : undefined;
   }
 
   voiceContext(
@@ -362,15 +383,17 @@ export class NativeChatGateway {
     if (this.options.binding()?.connection.endpoint !== endpoint) return;
     const { history, voiceScope } = this.bound();
     const pending = history.get<number[]>(voiceScope + sceneId) ?? [];
-    if (!pending.length && !tasks.length && !call) return;
+    const playbackEvents = this.pendingPlayback(endpoint, sceneId);
+    if (!pending.length && !tasks.length && !call && !playbackEvents) return;
     const rows = history.db
       .prepare(
         'SELECT seq, body FROM history WHERE scene=? AND seq IN (SELECT value FROM json_each(?)) ORDER BY seq',
       )
       .all(sceneId, JSON.stringify(pending));
-    const { messages, seqs } = voiceHistorySnapshot(conversationRows(rows));
+    const { messages, ...handoff } = voiceHistorySnapshot(conversationRows(rows));
     return {
-      seqs,
+      ...handoff,
+      playbackEvents,
       // i18n-ignore: Voice context markers and model instructions must match the history parser.
       suffix:
         '\n\n[客户端语音会话背景]\n' +
@@ -381,6 +404,7 @@ export class NativeChatGateway {
         '\n' +
         JSON.stringify({
           messages,
+          playbackEvents,
           opening_profile: call?.profile,
           ...(tasks.length && { tasks }),
         }).replace(/</g, '\\u003c') +
@@ -388,15 +412,32 @@ export class NativeChatGateway {
     };
   }
 
-  confirmVoiceContext(sceneId: string, seqs: readonly number[]) {
-    if (!seqs.length || !this.runtime) return;
+  confirmVoiceContext(sceneId: string, { seqs, unmeasuredSeqs, playbackEvents }: VoiceHandoff) {
+    if (!this.runtime) return;
     const { history, voiceScope } = this.runtime;
     const key = voiceScope + sceneId;
+    if (playbackEvents) {
+      const eventsKey = 'playback-events:' + key;
+      const pendingEvents = history.get<VoiceAttribution[]>(eventsKey) ?? [];
+      history.set(
+        eventsKey,
+        pendingEvents.filter((row) => !playbackEvents.some((sent) => isDeepStrictEqual(row, sent))),
+      );
+    }
+    if (!seqs.length) return;
     const pending = history.get<number[]>(key) ?? [];
+    // A device progress receipt can arrive between preparing the text and HTTP acceptance.
+    const updated = unmeasuredSeqs
+      ? history.db
+          .prepare(
+            "SELECT seq FROM history WHERE scene=? AND seq IN (SELECT value FROM json_each(?)) AND json_extract(body,'$.playedMs') IS NOT NULL",
+          )
+          .all(sceneId, JSON.stringify(unmeasuredSeqs))
+      : [];
     if (pending.length)
       history.set(
         key,
-        pending.filter((seq) => !seqs.includes(seq)),
+        pending.filter((seq) => !seqs.includes(seq) || updated.some((row) => row.seq === seq)),
       );
   }
 
@@ -469,19 +510,22 @@ export class NativeChatGateway {
     return preferences;
   }
 
+  private voiceRuntime(endpoint: string) {
+    // The final playback receipt and call review precede disposal of the old account.
+    if (this.runtime?.connection.endpoint === endpoint) return this.runtime;
+    if (this.options.binding()?.connection.endpoint === endpoint) return this.bound();
+  }
+
   voiceStateStore(endpoint: string) {
-    // An account change ends the old call after the UI binding has switched.
-    // Its final checkpoint still belongs in the original Being's open database.
-    if (this.runtime?.connection.endpoint === endpoint) return this.runtime.history;
     if (this.options.binding()?.connection.endpoint === endpoint) return this.bound().history;
   }
 
   readVoiceTasks(endpoint: string, sceneId: string): unknown {
-    return this.voiceStateStore(endpoint)?.get('native-voice-tasks:' + sceneId);
+    return this.voiceRuntime(endpoint)?.history.get('native-voice-tasks:' + sceneId);
   }
 
   saveVoiceTasks(endpoint: string, sceneId: string, tasks: unknown) {
-    this.voiceStateStore(endpoint)?.set('native-voice-tasks:' + sceneId, tasks);
+    this.voiceRuntime(endpoint)?.history.set('native-voice-tasks:' + sceneId, tasks);
   }
 
   recentVoiceContext(endpoint: string, sceneId: string) {
@@ -721,7 +765,7 @@ export class NativeChatGateway {
     let stream = rt.current;
     if (stream?.journal.discard_output && !stream.journal.finished)
       return error(t('finishingMessage'), 409);
-    this.options.onSend?.(scene.scene_id);
+    this.options.onSend?.(scene.scene_id, !!voiceContext);
     rt.history.transaction(() => {
       rt.history.put(key, {
         role: 'user',
@@ -769,7 +813,7 @@ export class NativeChatGateway {
         target.typed.set(scene.scene_id, previous ? previous + '\n' + user : user);
         this.options.onAccepted?.(scene.scene_id, user);
       }
-      if (voiceContext) this.confirmVoiceContext(scene.scene_id, voiceContext.seqs);
+      if (voiceContext) this.confirmVoiceContext(scene.scene_id, voiceContext);
       rt.history.set(key, { stream_id: target.journal.stream_id });
       this.save(rt, target);
     };

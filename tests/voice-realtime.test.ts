@@ -122,6 +122,51 @@ it('does not read or sync Being tasks for dictation', async () => {
   c.voice.stop();
 });
 
+it.each(['speech_interruption', 'text_interruption', 'manual_stop'])(
+  'keeps only playback facts for an interrupted draft (%s) and accepts the device progress once',
+  async reason => {
+    const c = await call();
+    c.receive({ type: asr + 'completed', item_id: 'q', text: '你怎么看？' });
+    c.receive({ type: 'response.output_text.delta', response_id: 'a', delta: '未确认的半句' });
+    c.receive({ type: 'response.output_audio.delta', response_id: 'a', audio: 'AAAAAA==' });
+    c.voice.send({ type: 'playback.started', responseId: 'a' });
+    if (reason === 'speech_interruption') c.voice.send({
+      type: 'input_audio_buffer.append', audio: 'AAA=',
+      localActivity: { started: true, speaking: true, barge: true, quietFrames: 0 },
+    });
+    else c.voice.send({ type: 'response.cancel', reason });
+    c.voice.send({ type: 'playback.cancelled', responseId: 'a', playedMs: 238, reason });
+    c.voice.send({ type: 'playback.cancelled', responseId: 'a', playedMs: 0, reason });
+    c.receive({ type: 'response.output_text.done', response_id: 'a', text: '迟到的草稿' });
+    c.voice.stop();
+    expect(c.events.filter(e => e.type === 'playback.cancelled')).toMatchObject([{ reason }]);
+    expect(c.onCallMemory.mock.calls[0][1]).toMatchObject([
+      { role: 'user', content: '你怎么看？' },
+      { source: 'voice-assistant', provider: 'doubao', replyId: 'voice:a', content: '',
+        playbackStarted: true, playbackStatus: 'cancelled', playbackReason: reason, playedMs: 238 },
+    ]);
+  },
+);
+
+it('keeps both device receipts when two interruptions race playback completion', async () => {
+  const c = await call();
+  for (const id of ['a', 'b']) {
+    c.receive({ type: asr + 'completed', item_id: 'q' + id, text: '问题' + id });
+    c.receive({ type: 'response.output_audio.delta', response_id: id, audio: 'AAAAAA==' });
+    c.voice.send({ type: 'playback.started', responseId: id });
+    c.voice.send({ type: 'response.cancel', reason: 'manual_stop' });
+  }
+  expect(c.voice.send({ type: 'playback.ended', responseId: 'a', playedMs: -1 })).toBe(false);
+  c.voice.send({ type: 'playback.ended', responseId: 'a', playedMs: 420 });
+  c.voice.send({ type: 'playback.cancelled', responseId: 'b', playedMs: 170 });
+  c.voice.stop();
+  expect(c.onCallMemory.mock.calls[0][1].filter(row => row.role === 'assistant')).toMatchObject([
+    { replyId: 'voice:a', playbackStatus: 'cancelled', playbackReason: 'manual_stop', playedMs: 420 },
+    { replyId: 'voice:b', playbackStatus: 'cancelled', playbackReason: 'manual_stop', playedMs: 170 },
+  ]);
+  expect(c.events.filter(e => e.type === 'playback.ended')).toHaveLength(0);
+});
+
 it('silently inserts one confirmed typed pair before playback and accepts a spoken follow-up after interruption', async () => {
   const c = await call();
   c.voice.syncTextTurn('选第二个，周五交', '青石，周五交。', 5);
@@ -135,7 +180,7 @@ it('silently inserts one confirmed typed pair before playback and accepts a spok
   c.voice.speak('青石，周五交。', [], 'text', { textSeq: 10 });
   c.receive({ type: 'response.output_audio.delta', response_id: 'tts', audio: 'AAAAAA==' });
   c.voice.send({ type: 'playback.started', responseId: 'tts' });
-  c.voice.send({ type: 'response.cancel' });
+  c.voice.send({ type: 'response.cancel', reason: 'manual_stop' });
   c.receive({ type: asr + 'completed', item_id: 'new', text: '提前一天呢？' });
   c.receive({ type: 'response.output_text.done', response_id: 'reply', text: '青石，周四交。' });
   c.receive({ type: 'response.done', response_id: 'reply' });
@@ -144,7 +189,7 @@ it('silently inserts one confirmed typed pair before playback and accepts a spok
   expect(c.wire.filter(e => e.type === 'conversation.item.create')).toHaveLength(1);
   expect(c.onCallMemory.mock.calls[0][1]).toMatchObject([
     { source: 'text-being', replyId: 'text:10', spokenText: '青石，周五交。', playbackStarted: true,
-      playbackStatus: 'cancelled', playbackReason: 'user_interruption' },
+      playbackStatus: 'cancelled', playbackReason: 'manual_stop' },
     { source: 'voice-user', content: '提前一天呢？' },
     { source: 'voice-assistant', content: '青石，周四交。' },
   ]);
@@ -202,11 +247,11 @@ it('submits final lines in speaking order, including fillers and spoken task res
   c.voice.stop();
   expect(c.onCallMemory.mock.calls).toEqual([[expect.any(String), [
     { role: 'user', source: 'voice-user', content: '请记住我要短回答。' },
-    { role: 'assistant', source: 'voice-assistant', replyId: 'voice:reply', content: '好呀。',
+    { role: 'assistant', source: 'voice-assistant', provider: 'doubao', replyId: 'voice:reply', content: '好呀。',
       playbackStatus: 'cancelled', playbackReason: 'no_audio' },
     { role: 'user', source: 'voice-user', content: '嗯。' },
     { role: 'assistant', source: 'agent-result', replyId: 'task-result:task', content: '任务完成了', spokenText: '任务完成了',
-      playbackStarted: false, playbackStatus: 'cancelled', playbackReason: 'user_interruption' },
+      playbackStarted: false, playbackStatus: 'cancelled', playbackReason: 'speech_interruption' },
   ]]]);
 });
 

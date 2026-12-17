@@ -110,7 +110,10 @@ it('speaks one complete summary with its limitations and keeps the original for 
   const f = fixture(async (_path, init) => init.method === 'POST'
     ? sse(content(result), frame('message_stop', {})) : idle());
   const onHistoryAccepted = vi.fn();
+  const playbackEvents = [{ source: 'voice-assistant', replyId: 'voice:early', playbackStarted: true,
+    playbackStatus: 'cancelled', playbackReason: 'speech_interruption', playedMs: 388 } as const];
   const tasks = new VoiceTasks({ ...f.options, onHistoryAccepted,
+    playbackEvents: () => playbackEvents,
     profile: () => ({ role: '同事', user_address: '阿远', relationship: '搭档', speaking_style: '简短' }),
     history: () => [{ role: 'user', content: '代号青石', seq: 13 }] });
   try {
@@ -120,7 +123,8 @@ it('speaks one complete summary with its limitations and keeps the original for 
     expect(JSON.parse(String(f.post.mock.calls[1][1].body)).message).toContain('必要限制和待确认的问题');
     expect(JSON.parse(String(f.post.mock.calls[1][1].body)).message).toContain('"user_address":"阿远"');
     expect(JSON.stringify(f.options.load())).not.toContain('阿远');
-    expect(onHistoryAccepted).toHaveBeenCalledExactlyOnceWith([13]);
+    expect(JSON.parse(String(f.post.mock.calls[1][1].body)).message).toContain(JSON.stringify({ playbackEvents }));
+    expect(onHistoryAccepted).toHaveBeenCalledExactlyOnceWith({ seqs: [13], playbackEvents });
     expect(f.emit).toHaveBeenCalledWith(expect.objectContaining({
       type: 'task.completed', task: expect.objectContaining({ result }),
     }));

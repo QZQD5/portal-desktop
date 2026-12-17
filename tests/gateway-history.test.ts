@@ -23,6 +23,18 @@ it('keeps Home history local and sends the actual Loom endpoint when an account-
   } finally { home.close(); loom.close(); }
 });
 
+it('does not automatically upload an unowned IndexedDB archive to a linked Home account', async () => {
+  const endpoint = 'https://fixture.test/shared';
+  const databases = vi.fn(async () => [{ name: 'loom-history-' + encodeURIComponent(endpoint) }]);
+  vi.stubGlobal('indexedDB', { databases });
+  const request = vi.fn(async () => Response.json({ messages: [], lastSeq: 0, complete: true }));
+  const history = new GatewayHistory(endpoint, request, 'loom:alice:' + encodeURIComponent(endpoint));
+  await history.read(10);
+  expect(databases).not.toHaveBeenCalled();
+  expect(request).toHaveBeenCalledOnce();
+  history.close();
+});
+
 it('imports legacy history before reads and never writes a second renderer history database', async () => {
   const endpoint = 'https://fixture.test/migration';
   vi.stubGlobal('indexedDB', { databases: async () => [{ name: 'loom-history-' + encodeURIComponent(endpoint) }] });

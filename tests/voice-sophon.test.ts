@@ -143,7 +143,7 @@ it('keeps late ASR before the reply in call memory without cutting playback or d
     c.receive('response.output_audio_transcript.done', { response_id: id, transcript: '回答' + id });
     c.done(id);
     c.receive(asr, { item_id: id, transcript: '问题' + id });
-    c.voice.send({ type: 'playback.ended', responseId: id });
+    c.voice.send({ type: 'playback.ended', responseId: id, playedMs: 520 });
   }
   c.voice.stop();
   expect(c.events.filter(e => e.type === 'audio.delta').map(e => e.audio)).toEqual([pcm, pcm]);
@@ -152,9 +152,9 @@ it('keeps late ASR before the reply in call memory without cutting playback or d
   expect(c.onCallMemory).toHaveBeenCalledTimes(1);
   expect(c.onCallMemory.mock.calls[0][1]).toEqual([
     { role: 'user', source: 'voice-user', content: '问题1' },
-    { role: 'assistant', source: 'voice-assistant', content: '回答1', replyId: 'voice:1', playbackStatus: 'ended', playbackStarted: true },
+    { role: 'assistant', source: 'voice-assistant', provider: 'sophon', content: '回答1', replyId: 'voice:1', playbackStatus: 'ended', playbackStarted: true, playedMs: 520 },
     { role: 'user', source: 'voice-user', content: '问题2' },
-    { role: 'assistant', source: 'voice-assistant', content: '回答2', replyId: 'voice:2', playbackStatus: 'ended', playbackStarted: true },
+    { role: 'assistant', source: 'voice-assistant', provider: 'sophon', content: '回答2', replyId: 'voice:2', playbackStatus: 'ended', playbackStarted: true, playedMs: 520 },
   ]);
 });
 
@@ -217,13 +217,15 @@ it('does not finalize cancelled Live transcripts or resume interrupted notificat
   c.receive('response.output_audio.delta', { response_id: 'r', delta: pcm });
   c.receive('response.output_audio.done', { response_id: 'r' });
   c.receive('response.output_audio_transcript.done', { response_id: 'r', transcript: '半句' });
+  c.voice.send({ type: 'playback.started', responseId: 'r' });
   c.done('r', 'cancelled');
   await Promise.resolve();
   c.voice.stop();
   expect(c.events.filter(e => e.type === 'playback.cancelled')).toHaveLength(2);
   expect(c.events.filter(e => e.type === 'transcript.final').map(e => e.content)).toEqual(['你好']);
   expect(c.onCallMemory.mock.calls[0][1].at(-1)).toMatchObject({
-    content: '半句', source: 'voice-assistant', playbackStatus: 'cancelled', playbackReason: 'provider_cancelled',
+    content: '', source: 'voice-assistant', provider: 'sophon', playbackStarted: true,
+    playbackStatus: 'cancelled', playbackReason: 'provider_cancelled',
   });
   expect(c.wire.map(e => e.type)).toEqual(['session.update']);
 });

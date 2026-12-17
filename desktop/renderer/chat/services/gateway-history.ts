@@ -15,7 +15,7 @@ export class GatewayHistory extends HistoryCache {
   constructor(
     private endpoint: string,
     private request: typeof fetch = globalThis.fetch.bind(globalThis),
-    cacheScope = endpoint,
+    private cacheScope = endpoint,
     epoch?: string | null,
   ) {
     super(cacheScope, epoch);
@@ -33,6 +33,7 @@ export class GatewayHistory extends HistoryCache {
   }
 
   private migrate() {
+    if (this.cacheScope !== this.endpoint) return Promise.resolve();
     if (!migrations.has(this.endpoint)) {
       const migration = (async () => {
         if (typeof indexedDB === 'undefined') return;

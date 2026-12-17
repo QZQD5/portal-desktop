@@ -55,8 +55,22 @@ Live 适配器将 `session.audio.output.voice` 传给原生网关的 `session.vo
 
 `pnpm run test:voice` 使用本机 Being 和语音服务 fixture 验证桌面语音链路。测试手动启动的 Python 路径可使用 `pnpm run test:voice --external`，并设置 `PORTAL_DESKTOP_GATEWAY_ROOT`、`PORTAL_DESKTOP_GATEWAY_PYTHON`。
 
+## 连续通话与播放回执
+
+在同一场景里边说边打字，桌面端会在准备发送文字时停止当前播报，让这一轮请求就能带上停止原因。检测到人声、发送文字和点击「打断回复」分别记为 `speech_interruption`、`text_interruption` 和 `manual_stop`。旧版 `user_interruption` 无法区分具体原因。打断播报不会取消 Being 正在做的任务。
+
+聊天历史保留已确认的正文。实时接话用 `source=voice-assistant` 和 `provider=doubao` 或 `sophon` 标明生成来源。Being 的文字、任务结果和客户端提示各有独立来源。口播稿、摘要出处和回执通过 `replyId` 对应到原回复。若已开始播放就被打断，且没有最终转写，桌面端只传递 `playbackEvents`，通话回顾中该事件的正文为空，聊天窗口不会新增空消息。
+
+`playedMs` 按 Web Audio 的音频时钟估算各片段已播放的时长，排除缓冲空档和排队中的音频。设备回执可能晚于停止事件，已提交的请求保留当时已知的事实，后续背景可补充进度。断线或关停导致回执缺失时，时长保持未知。无法由此判断用户听到了哪几个字、双方是否重叠说话或网络延迟。
+
+验收时可对照 Network 的聊天请求、当前场景的本地历史与挂断回顾。具体字段和两种模型重连时的恢复方式见[连续交互计划](design/BEING-CONVERSATION-CONTINUITY.md#这次通话里发生了什么)。
+
 ## 安装包与数据迁移
 
-桌面分发包包含本地人声检测模型、ONNX Runtime Web 与授权声明。聊天历史继续使用用户数据目录下的 `gateway/<Being 端点摘要>/history.sqlite3`，按场景保留原有消息和序号，兼容旧版 Desktop IndexedDB 和按场景存储的语音记录。首次读取时导入旧记录，保留原数据库。文字流和语音任务的本地状态也写入该 Being 的数据库。Portal 工具执行所用的独立任务运行时由 `build:portal` 准备。
+桌面分发包包含本地人声检测模型、ONNX Runtime Web 与授权声明。Portal 工具执行所用的独立任务运行时由 `build:portal` 准备。
 
-升级时，客户端为启动时已保存的配对读取一次旧 Gateway 的便签、提醒和任务。旧版按 Being 共享的便签归入该配对启动时选中的场景，按场景保存的便签和任务保留原场景。已经提交的工作仅凭匹配的原流回执恢复，缺少回执的工作会在任务记录中提示核对。
+本地聊天历史、文字流、语音任务和音色设置保存在用户数据目录下的 `gateway/<范围摘要>/history.sqlite3`。已关联 Home 的账号按账号和 Being 端点分库，范围与聊天缓存的 `chatCacheScope` 一致。`chat-sessions.json` 中的自定义对话名称和选中状态按相同范围分组。语音通话从当前库按场景读取近期记录。切换账号时，原通话先在原库保存播放回执和待处理的通话回顾。
+
+旧版只按端点保存的数据库无法确认每条记录的账号归属。升级时保留原文件，已关联的 Home 账号使用独立库，不自动导入旧库或旧版 IndexedDB。首次升级后，旧本地记录不会自动出现在已关联账号下，使用 Sophon 的用户可能需要重新选择模型并验证密钥。
+
+未关联 Home 的直连配对沿用原端点目录、消息序号和旧版导入流程。首次读取时导入旧版 Desktop IndexedDB 和按场景存储的语音记录。客户端为启动时已保存的直连配对读取一次旧 Gateway 的便签、提醒和任务。旧版按 Being 共享的便签归入该配对启动时选中的场景，按场景保存的便签和任务保留原场景。已经提交的工作仅凭匹配的原流回执恢复，缺少回执的工作会在任务记录中提示核对。

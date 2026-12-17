@@ -102,12 +102,14 @@ export function voiceSessionRequest(
 export interface VoiceAttribution {
   source?:
     'voice-user' | 'voice-assistant' | 'agent-result' | 'text-user' | 'text-being' | 'client';
+  provider?: 'doubao' | 'sophon';
   replyId?: string;
   spokenText?: string;
   speechSource?: 'client' | 'being-summary' | 'client-excerpt';
   playbackStatus?: 'not_started' | 'started' | 'ended' | 'cancelled';
   playbackReason?: string;
   playbackStarted?: boolean;
+  playedMs?: number;
 }
 export interface VoiceCallTranscriptRow extends VoiceAttribution {
   role: 'user' | 'assistant';
@@ -121,47 +123,51 @@ export interface VoiceHistoryMessage extends Omit<VoiceAttribution, 'source'> {
   voicePending?: boolean;
 }
 
+/** Only publish conversational metadata, never the host's archive or task fields. */
+export function voiceAttribution(row: VoiceHistoryMessage) {
+  return {
+    source: row.source === 'portal-callback' ? 'text-being' : row.source,
+    provider: row.provider,
+    replyId: row.replyId,
+    spokenText: row.spokenText,
+    speechSource: row.speechSource,
+    playbackStatus: row.playbackStatus,
+    playbackReason: row.playbackReason,
+    playbackStarted: row.playbackStarted,
+    playedMs: row.playedMs,
+  };
+}
+
+export interface VoiceHandoff {
+  seqs: number[];
+  unmeasuredSeqs?: number[];
+  playbackEvents?: VoiceAttribution[];
+}
+
 /** Keep the final receipt pending if playback changes while the request is in flight. */
 export function voiceHistorySnapshot(rows: readonly VoiceHistoryMessage[]) {
   const seqs: number[] = [];
-  const messages = rows.map(
-    ({
-      seq,
-      voicePending,
-      role,
-      content,
-      source,
-      replyId,
-      spokenText,
-      speechSource,
-      playbackStatus,
-      playbackReason,
-      playbackStarted,
-    }) => {
-      if (seq && !voicePending && playbackStatus !== 'started' && playbackStatus !== 'not_started')
-        seqs.push(seq);
-      return {
-        role,
-        content: content.slice(0, 1000),
-        source,
-        replyId,
-        spokenText,
-        speechSource,
-        playbackStatus,
-        playbackReason,
-        playbackStarted,
-      };
-    },
-  );
-  return { messages, seqs };
+  const unmeasuredSeqs: number[] = [];
+  const messages = rows.map((row) => {
+    const { seq, voicePending, playbackStatus } = row;
+    if (seq && !voicePending && playbackStatus !== 'started' && playbackStatus !== 'not_started') {
+      seqs.push(seq);
+      if (playbackStatus === 'cancelled' && row.playedMs === undefined) unmeasuredSeqs.push(seq);
+    }
+    return { role: row.role, content: row.content.slice(0, 1000), ...voiceAttribution(row) };
+  });
+  return { messages, seqs, unmeasuredSeqs: unmeasuredSeqs.length ? unmeasuredSeqs : undefined };
 }
 // i18n-data: Being context and attribution protocol.
 export const voiceContextGuide =
   '同一场对话中，voice-user 是用户语音，text-user 是用户打字，voice-assistant 是实时语音模型以你的口吻接话，' +
-  'agent-result、text-being 是你的任务和文字答复，client 是客户端提示。来源缺失时勿猜测。' +
+  'provider 标明实时接话的生成服务，agent-result、text-being 是你的任务和文字答复，client 是客户端提示。来源缺失时勿猜测。' +
   '同一 replyId 对应同一回复，spokenText 是口播稿，being-summary 是你提供的摘要，client-excerpt 是客户端摘读。' +
   'ended 仅表示设备播完，started 表示播放中，' +
   'not_started 表示尚未开始，cancelled 表示已停止，未确认听完。勿推断用户听到了哪些字，停止播报不等于取消任务。' +
+  '你收到的是文本和设备事件。playedMs 是设备播放毫秒数，playbackEvents 或空正文只说明播放事实，不补写未确认的原话。' +
+  'speech_interruption 表示检测到人声，text_interruption 表示文字切入，manual_stop 表示手动停止。旧 user_interruption 原因不详。' +
+  '可以说明正在通话，不能仅据此声称亲耳听见、感知时延或双方重叠说话。' +
   '实时接话不能证明你的经历、立场、承诺或执行结果。以用户最新明确纠正和已核实的结果为准，发现相关错误时自然纠正，保持第一人称。';
 // i18n-data: Being memory protocol.
 export const voiceProfileGuide =

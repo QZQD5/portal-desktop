@@ -96,6 +96,11 @@ it('saves only a verified Sophon key for this Being and keeps Live and Doubao cr
     expect(await failure.text()).toBe('invalid key');
     expect(() => gateway.speakerPreferences(connection.endpoint, { provider: 'sophon', speed: 20 }, ticket)).toThrow('尚未验证');
     expect(gateway.speakerPreferences(connection.endpoint)).toEqual(configured);
+    current = { ...connection, homeAccountId: 'linked-account' };
+    expect.soft((await probe()).status).toBe(401);
+    expect.soft(gateway.speakerPreferences(current.endpoint)).toEqual(DEFAULT_VOICE_PREFERENCES);
+    current = connection;
+    expect(gateway.speakerPreferences(current.endpoint)).toEqual(configured);
     await gateway.shutdown();
     const history = new NativeHistory(opts.directory, connection.endpoint, [scene]);
     const records = JSON.stringify(history.db.prepare('SELECT * FROM state').all());
@@ -591,6 +596,60 @@ it('sends a scene’s tracked task at dial time and its subsequent Being result 
     await gateway.shutdown();
     for (const peer of provider.clients) peer.terminate();
     provider.close();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it('isolates chat history and Doubao context across Home accounts sharing a Being endpoint', async () => {
+  const server = createServer((_request, response) => response.writeHead(204).end());
+  const provider = new WebSocketServer({ server });
+  const contexts: string[] = [];
+  provider.on('connection', peer => {
+    let context = '';
+    peer.on('message', raw => {
+      const event = JSON.parse(raw.toString());
+      if (event.type === 'session.create') peer.send('{"type":"session.created"}');
+      if (event.type === 'conversation.item.create') context += JSON.stringify(event.items);
+      // Doubao receives restored history before the initial microphone state.
+      if (event.type === 'input_audio_unmute.commit') contexts.push(context);
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const host = '127.0.0.1:' + (server.address() as { port: number }).port;
+  const opts = await options({ PORTAL_DESKTOP_VOICE_PROVIDER_URL: 'ws://' + host, DOUBAO_API_KEY: 'fixture' });
+  let homeAccountId = 'account-a';
+  const gateway = new VoiceGateway({ ...opts, binding: () => ({
+    connection: { ...parseConnection(`http://${host}/fixture/?token=token-${homeAccountId}`), homeAccountId }, scene,
+  }) });
+  const history = async () => (await (await gateway.request('/api/history')).json()).messages;
+  const exchange = [{ content: '青石计划哪天交付？' }, { content: '青石计划周五交付。' }];
+  try {
+    await gateway.start();
+    const [peer] = provider.clients;
+    peer.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'u', text: exchange[0].content }));
+    peer.send('{"type":"response.output_audio.delta","response_id":"r","audio":"AAAAAA=="}');
+    peer.send(JSON.stringify({ type: 'response.output_text.done', response_id: 'r', text: exchange[1].content }));
+    peer.send('{"type":"response.done","response_id":"r"}');
+    await vi.waitFor(async () => expect(await history()).toMatchObject(exchange));
+    gateway.send({ type: 'playback.started', responseId: 'r' });
+    homeAccountId = 'account-b';
+    await gateway.syncBinding();
+    await gateway.start();
+    await vi.waitFor(() => expect(contexts).toHaveLength(2));
+    expect.soft(await history()).toEqual([]);
+    for (const { content } of exchange) expect.soft(contexts[1]).not.toContain(content);
+
+    homeAccountId = 'account-a';
+    await gateway.syncBinding();
+    await gateway.start();
+    await vi.waitFor(() => expect(contexts).toHaveLength(3));
+    expect(await history()).toMatchObject([exchange[0], { ...exchange[1], playbackStatus: 'cancelled' }]);
+    for (const { content } of exchange) expect(contexts[2]).toContain(content);
+  } finally {
+    await gateway.shutdown();
+    for (const peer of provider.clients) peer.terminate();
+    await new Promise<void>(resolve => provider.close(() => resolve()));
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
   }

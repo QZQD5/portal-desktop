@@ -7,13 +7,13 @@ import { handleImageGeneration, imageGenerationRoute } from './image-generations
 import { connectionIdentity, type Connection } from './connection';
 import { submittedWorkSplits, type SubmittedWorkSplit } from '../../shared/work/split';
 import type { ChatScene, PreparedChatScene } from '../../shared/chat/scenes';
+import type { VoiceHandoff } from '../../shared/voice';
 import { townDisplayName } from '../../shared/town/identity';
 import { workCommandHint, workPageHint } from '../../shared/work/prompts';
 import { stripScenePortalNotice, withScenePortalNotice } from '../../shared/chat/portal-context';
 
-export interface VoiceContext {
+export interface VoiceContext extends VoiceHandoff {
   suffix: string;
-  seqs: number[];
 }
 export interface ChatGatewayRequest extends RequestInit {
   portalRequestId?: string;

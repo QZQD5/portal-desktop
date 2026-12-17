@@ -49,12 +49,13 @@ function sceneLabel(value: unknown): string {
   return label;
 }
 
-/** Per-Being scene directory. Browsing never rewrites it. */
+/** Scene titles and selection follow the same account scope as chat history. */
 export class ChatSessions {
   private groups: Record<string, SceneGroup> = {};
   constructor(
     private directory: string,
     private fallback: ChatScene,
+    private scope: (endpoint: string) => string = (endpoint) => endpoint,
   ) {}
   async load() {
     try {
@@ -77,8 +78,11 @@ export class ChatSessions {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
   }
+  private group(endpoint?: string) {
+    return endpoint ? this.groups[this.scope(endpoint)] : undefined;
+  }
   list(endpoint?: string): ChatScene[] {
-    const scenes = (endpoint && this.groups[endpoint]?.scenes) || [this.fallback];
+    const scenes = this.group(endpoint)?.scenes ?? [this.fallback];
     const { client, scene_label: mainLabel } = this.fallback.scene_meta;
     return scenes.map((scene, index) => ({
       ...scene,
@@ -91,15 +95,13 @@ export class ChatSessions {
   }
   current(endpoint?: string): ChatScene {
     const scenes = this.list(endpoint);
-    return (
-      scenes.find((scene) => scene.scene_id === (endpoint && this.groups[endpoint]?.active)) ||
-      scenes[0]
-    );
+    const active = this.group(endpoint)?.active;
+    return scenes.find((scene) => scene.scene_id === active) || scenes[0];
   }
   select(endpoint: string, id: string) {
     const scene = this.list(endpoint).find((scene) => scene.scene_id === id);
     if (!scene) throw new Error(t('conversationNotFoundOnThisDevice'));
-    const group = this.groups[endpoint];
+    const group = this.group(endpoint);
     if (group) group.active = id;
     return scene;
   }
@@ -110,13 +112,13 @@ export class ChatSessions {
     };
     const scenes = this.list(endpoint);
     await this.save(endpoint, {
-      active: activate ? scene.scene_id : (this.groups[endpoint]?.active ?? scenes[0].scene_id),
+      active: activate ? scene.scene_id : (this.group(endpoint)?.active ?? scenes[0].scene_id),
       scenes: [...scenes, scene],
     });
     return scene;
   }
   async rename(endpoint: string, id: string, name: string) {
-    const group = this.groups[endpoint];
+    const group = this.group(endpoint);
     if (id === (group?.scenes[0] ?? this.fallback).scene_id)
       throw new Error(t('cannotRenameTheMainConversation'));
     const scene = group?.scenes.find((scene) => scene.scene_id === id);
@@ -132,7 +134,7 @@ export class ChatSessions {
     return renamed;
   }
   async remove(endpoint: string, id: string) {
-    const group = this.groups[endpoint];
+    const group = this.group(endpoint);
     const main = group?.scenes[0] ?? this.fallback;
     if (id === main.scene_id) throw new Error(t('cannotDeleteTheMainConversation'));
     if (!group || !group.scenes.some((scene) => scene.scene_id === id))
@@ -144,7 +146,7 @@ export class ChatSessions {
     });
   }
   private async save(endpoint: string, group: SceneGroup) {
-    const groups = { ...this.groups, [endpoint]: group };
+    const groups = { ...this.groups, [this.scope(endpoint)]: group };
     const file = path.join(this.directory, 'chat-sessions.json');
     await writeFile(file + '.tmp', JSON.stringify({ version: 1, groups }), { mode: 0o600 });
     await rename(file + '.tmp', file);

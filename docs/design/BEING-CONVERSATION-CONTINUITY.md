@@ -8,10 +8,13 @@
 
 | 信息 | 记录方式 |
 | --- | --- |
-| 谁说的 | `voice-user` 和 `text-user` 区分说话与打字。`voice-assistant` 标记实时接话，`agent-result` 和 `text-being` 标记 Being 的任务结果和文字回复，`client` 标记客户端提示。旧记录缺失来源时不推断。 |
+| 谁说的 | `voice-user` 和 `text-user` 区分说话与打字。`voice-assistant` 的 `provider` 标明生成该句的豆包或 Sophon。`agent-result` 和 `text-being` 标记 Being 的任务结果和文字回复，`client` 标记客户端提示。语音合成不改变原作者。旧记录缺失来源时不推断。 |
 | 念了什么 | `replyId` 关联原回复，聊天记录保留正文。`spokenText` 是提交合成的口播稿，`speechSource` 标明 Being 摘要、客户端摘读或提示。挂断转写优先用服务返回的转写，无转写时保留口播稿。 |
-| 是否播完 | `playbackStarted`、`playbackStatus` 和 `playbackReason` 记录设备回执。合成失败、用户打断、服务取消、断线和挂断分开处理。设备播完无法证明用户听见，打断位置不推算到字。 |
+| 是否播完 | `playbackStarted` 和 `playbackStatus` 标明播放状态。`playedMs` 按设备音频时钟累计实际播放的片段，未收到时长回执时省略。设备播完无法证明用户听见，打断位置不推算到字。 |
+| 为何停止 | `playbackReason` 分别标明检测到人声 `speech_interruption`、文字切入 `text_interruption` 和手动停止 `manual_stop`。旧值 `user_interruption` 原因不详。合成失败、服务取消、断线和挂断仍分开处理。 |
 | 哪些可以沿用 | 闲聊直接回应。个人经历、观点、关系立场和承诺按工具指令交给 Being。核实结果独立于声音同步，打断也保留更正。记忆整理排除推测和代答，保留用户在通话中已经受理的文字纠正。 |
+
+同场景的文字发送先打断播报，再生成 Network 可见的请求内容。没有最终转写但已经开始播放的中断，按当前配对和场景单独保留最近 8 条 `playbackEvents`，仅包含播放事实。通话回顾以空正文保留这类事件。上游受理文字或语音任务时只核销已发送的版本，迟到的播放进度仍可随下次请求传递。重连时豆包把播放记录附在原助手回复内，Sophon 通过 `recent_messages` 恢复对应字段。没有正文的待同步事件随 `runtime_context` 传入。
 
 「语音资料」约定使用 `role`、`user_address`、`relationship`、`speaking_style`。读取沿用 Being 只读导出，资料有效时随通话背景提供这四个字段。用户明确要求长期修改或撤回时，单独的记忆写入和后续修正使用用户确认的转写。当前没有独立的服务端资料接口，跨通话的存取和语义路由仍须通过真实账号验证。
 

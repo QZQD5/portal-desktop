@@ -13,6 +13,7 @@ import { withScenePortal } from './scene-portal';
 
 export async function createDesktopChat(options: {
   directory: string;
+  cacheScope(endpoint: string): string;
   store: SettingsStore;
   portal: PortalSupervisor;
   background: BackgroundPortal;
@@ -24,7 +25,7 @@ export async function createDesktopChat(options: {
   let chatSessions: ChatSessions | undefined;
   try {
     chatScene = await loadDesktopScene(directory, app.getVersion());
-    const sessions = new ChatSessions(directory, chatScene);
+    const sessions = new ChatSessions(directory, chatScene, options.cacheScope);
     await sessions.load();
     chatSessions = sessions;
   } catch {

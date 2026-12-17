@@ -103,6 +103,41 @@ it('repairs stale Sophon settings on read without changing the Doubao voice', ()
   expect(storage.get('voice-speaker')).toEqual(repaired);
 });
 
+it('keeps linked history, tasks and speaker settings separate even with the same token', async () => {
+  let current = { ...connection, homeAccountId: 'alice' };
+  const { gateway, get } = fixture(vi.fn(), { binding: () => ({ scene, connection: current }) });
+  const { endpoint } = connection;
+  gateway.speakerPreferences(endpoint, { provider: 'sophon' });
+  gateway.saveVoiceTasks(endpoint, 'shared-key', [{ id: 'alice-task' }]);
+  gateway.recordVoice('a', { ...scene, role: 'user', content: 'Alice' }, endpoint);
+  current = { ...connection, homeAccountId: 'bob' };
+  gateway.ensure();
+  expect.soft(gateway.readVoiceTasks(endpoint, 'shared-key')).toBeUndefined();
+  expect.soft(gateway.speakerPreferences(endpoint)).toEqual(DEFAULT_VOICE_PREFERENCES);
+  expect.soft((await (await get('history')).json()).messages).toEqual([]);
+  current = { ...connection, homeAccountId: 'alice', token: 'rotated' };
+  expect((await (await get('history')).json()).messages).toMatchObject([{ content: 'Alice' }]);
+});
+
+it('leaves unowned old voice records with the direct pairing when a Home account signs in', async () => {
+  let current: typeof connection = { ...connection, homeAccountId: 'alice' };
+  const { directory, get, post } = fixture(vi.fn(), { binding: () => ({ scene, connection: current }) });
+  const id = createHash('sha256').update(connection.endpoint + '\n' + scene.scene_id).digest('hex');
+  const folder = path.join(directory, 'voice', id);
+  mkdirSync(folder, { recursive: true });
+  const db = new DatabaseSync(path.join(folder, 'gateway.sqlite3'));
+  db.exec('CREATE TABLE messages(id INTEGER PRIMARY KEY, body TEXT NOT NULL)');
+  db.prepare('INSERT INTO messages VALUES(1,?)').run(JSON.stringify({
+    sessionId: 'old-call', id: 'v', role: 'user', content: '旧配对语音',
+  }));
+  db.close();
+  expect.soft((await (await get('local-history')).json()).messages).toEqual([]);
+  const stale = await post('local-history/import', { source: 'heart-indexeddb', messages: [] });
+  expect.soft(stale.status).toBe(409);
+  current = connection;
+  expect((await (await get('local-history')).json()).messages).toMatchObject([{ content: '旧配对语音' }]);
+});
+
 it('keeps Home relay credentials in the Heart header and uses the new credential after rotation', async () => {
   let binding = { ...connection, token: '', relaySecret: 'first-secret', authMode: 'relay_header' as const, homeAccountId: 'account' };
   const credentials: (string | null)[] = [];
@@ -199,7 +234,7 @@ it('keeps late ASR ahead of its own reply in both directions and only confirms t
   const restored = gateway.recentVoiceContext(endpoint, sceneId);
   expect(restored.map(row => row.content)).toEqual(['问题1', '回答1', '问题2', '回答2']);
   expect(gateway.voiceContext(endpoint, sceneId)?.suffix).toMatch(/问题1.*回答1.*问题2.*回答2/);
-  gateway.confirmVoiceContext(sceneId, restored.slice(0, 2).map(row => row.seq));
+  gateway.confirmVoiceContext(sceneId, { seqs: restored.slice(0, 2).map(row => row.seq) });
   const remaining = gateway.voiceContext(endpoint, sceneId)?.suffix;
   expect(remaining).not.toMatch(/问题1|回答1/);
   expect(remaining).toMatch(/问题2.*回答2/);
@@ -218,13 +253,41 @@ it('retains a correction across redial and delivers the final interruption after
   const first = gateway.voiceContext(endpoint, sceneId)!;
   expect(first.suffix).toContain('"playbackStatus":"started"');
   gateway.recordPlayback(endpoint, sceneId, 'call', { ...row, playbackStatus: 'cancelled', playbackReason: 'user_interruption' });
-  gateway.confirmVoiceContext(sceneId, first.seqs);
+  gateway.confirmVoiceContext(sceneId, first);
   const final = gateway.voiceContext(endpoint, sceneId)!;
   expect(JSON.parse(final.suffix.split('\n').at(-2)!).messages).toMatchObject([{
     replyId: id, content: '核实后是周四。周五不对。', spokenText: row.spokenText,
     playbackStatus: 'cancelled', playbackReason: 'user_interruption',
   }]);
-  gateway.confirmVoiceContext(sceneId, final.seqs);
+  gateway.recordPlayback(endpoint, sceneId, 'call', { ...row, playbackStatus: 'cancelled',
+    playbackReason: 'user_interruption', playedMs: 388 });
+  gateway.confirmVoiceContext(sceneId, final);
+  const measured = gateway.voiceContext(endpoint, sceneId)!;
+  expect(JSON.parse(measured.suffix.split('\n').at(-2)!).messages).toMatchObject([{ replyId: id, playedMs: 388 }]);
+  gateway.confirmVoiceContext(sceneId, measured);
+  expect(gateway.voiceContext(endpoint, sceneId)).toBeUndefined();
+});
+
+it('keeps only playback facts for a cut-off draft until the matching handoff is accepted', () => {
+  const { gateway } = fixture(vi.fn());
+  gateway.ensure();
+  const { endpoint } = connection;
+  const sceneId = scene.scene_id;
+  const row = { role: 'assistant', source: 'voice-assistant', provider: 'doubao', replyId: 'voice:early',
+    content: '临时转写', spokenText: '未确认的口播稿', playbackStarted: true, playbackStatus: 'cancelled',
+    playbackReason: 'text_interruption' } as const;
+  gateway.recordPlayback(endpoint, sceneId, 'call', row);
+  expect(gateway.recentVoiceContext(endpoint, sceneId)).toEqual([]);
+  expect(gateway.voiceContext(endpoint, 'other')).toBeUndefined();
+  const first = gateway.voiceContext(endpoint, sceneId)!;
+  const expected = { source: 'voice-assistant', provider: 'doubao', replyId: row.replyId,
+    playbackStarted: true, playbackStatus: 'cancelled', playbackReason: 'text_interruption' };
+  expect(JSON.parse(first.suffix.split('\n').at(-2)!)).toEqual({ messages: [], playbackEvents: [expected] });
+  gateway.recordPlayback(endpoint, sceneId, 'call', { ...row, playedMs: 253 });
+  gateway.confirmVoiceContext(sceneId, first);
+  const final = gateway.voiceContext(endpoint, sceneId)!;
+  expect(final.playbackEvents).toEqual([{ ...expected, playedMs: 253 }]);
+  gateway.confirmVoiceContext(sceneId, final);
   expect(gateway.voiceContext(endpoint, sceneId)).toBeUndefined();
 });
 

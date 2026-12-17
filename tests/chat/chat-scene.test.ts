@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { initializeLocale, locale } from '../../desktop/shared/i18n';
+import { chatCacheScope } from '../../desktop/shared/chat/history';
 import { ChatSessions, loadDesktopScene } from '../../desktop/main/chat/scene';
 import { ChatProxy } from '../../desktop/main/chat/proxy';
 import { parseConnection } from '../../desktop/main/chat/connection';
@@ -100,6 +101,30 @@ describe('desktop scene request scope', () => {
 });
 
 describe('multiple sessions for one Being', () => {
+  it('isolates custom titles and the selected voice scene between linked accounts', async () => {
+    const directory = await profile();
+    const main = await loadDesktopScene(directory, 'test');
+    const endpoint = 'https://fixture.test/being';
+    let accountId = 'alice';
+    const scope = (url: string) => chatCacheScope(url, { desktopAccess: 'linked', accountId });
+    const sessions = new ChatSessions(directory, main, scope);
+    const first = await sessions.create(endpoint, 'Alice 的项目');
+    accountId = 'bob';
+    expect(sessions.current(endpoint)).toEqual(main);
+    expect(sessions.list(endpoint)).toEqual([main]);
+    expect(() => sessions.select(endpoint, first.scene_id)).toThrow();
+    await expect(sessions.rename(endpoint, first.scene_id, '改名')).rejects.toThrow();
+    await expect(sessions.remove(endpoint, first.scene_id)).rejects.toThrow();
+    const second = await sessions.create(endpoint, 'Bob 的项目');
+    accountId = 'alice';
+    expect(sessions.current(endpoint)).toEqual(first);
+    const restored = new ChatSessions(directory, main, scope);
+    await restored.load();
+    expect(restored.list(endpoint)).toEqual([main, first]);
+    accountId = 'bob';
+    expect(restored.list(endpoint)).toEqual([main, second]);
+  });
+
   it('translates only the generated main title, including when a user title matches its old text', async () => {
     const previous = locale;
     const directory = await profile();

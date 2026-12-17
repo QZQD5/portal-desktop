@@ -17,12 +17,12 @@ import { ActivityDetector } from './activity';
 import { createSophonAudio } from './sophon-audio';
 
 interface Playback {
-  sources: Set<AudioBufferSourceNode>;
+  sources: Map<AudioBufferSourceNode, number>;
+  playedSeconds: number;
   resampler: ReturnType<typeof createStreamingResampler>;
   adjust?: ReturnType<typeof createSophonAudio>;
   done: boolean;
   started: boolean;
-  timer?: ReturnType<typeof setTimeout>;
 }
 
 export class VoiceSession {
@@ -83,7 +83,16 @@ export class VoiceSession {
       this.ready = true;
       if (!this.mode) this.presentation.tick(this.context.currentTime);
       this.presentationTimer = setInterval(() => {
-        if (!this.mode) this.presentation.tick(this.context?.currentTime || 0);
+        if (!this.mode) {
+          const now = this.context?.currentTime || 0;
+          // A suspended output device can leave the audio clock behind the wall clock.
+          for (const [id, item] of this.playing) {
+            if (item.started) continue;
+            const at = item.sources.values().next().value;
+            if (at !== undefined && now > at) this.started(id, item);
+          }
+          this.presentation.tick(now);
+        }
         this.publishInputLevel(this.inputLevel.read());
       }, 80);
       this.capture = createMicrophoneCaptureLifecycle({
@@ -257,20 +266,25 @@ export class VoiceSession {
     this.inputLevel.reset();
     this.publishInputLevel(0);
   }
-  private receipt(type: string, responseId: string, reason?: string) {
-    void this.api.send({ type, responseId, ...(reason ? { reason } : {}) }).catch(() => {});
+  private receipt(type: string, responseId: string, playedSeconds?: number, reason?: string) {
+    void this.api
+      .send({
+        type,
+        responseId,
+        ...(playedSeconds !== undefined && { playedMs: Math.round(playedSeconds * 1000) }),
+        ...(reason && { reason }),
+      })
+      .catch(() => {});
   }
   private started(id: string, item: Playback) {
     if (this.playing.get(id) !== item || item.started) return;
     item.started = true;
-    clearTimeout(item.timer);
     this.receipt('playback.started', id);
   }
   private finish(id: string, item: Playback) {
     if (this.playing.get(id) !== item || !item.done || item.sources.size) return;
-    clearTimeout(item.timer);
     this.playing.delete(id);
-    this.receipt('playback.ended', id);
+    this.receipt('playback.ended', id, item.playedSeconds);
     if (!this.playing.size) this.queue.reset();
     this.presentation.ended(id);
     this.presentation.tick(this.context?.currentTime || 0);
@@ -286,7 +300,8 @@ export class VoiceSession {
     let item = this.playing.get(id);
     if (!item) {
       item = {
-        sources: new Set(),
+        sources: new Map(),
+        playedSeconds: 0,
         resampler: createStreamingResampler(),
         done: false,
         started: false,
@@ -339,18 +354,14 @@ export class VoiceSession {
     const at = Math.max(this.nextTime, context.currentTime + audioSchedulingLeadSeconds());
     this.nextTime = at + buffer.duration;
     this.presentation.audio(id, at, buffer.duration);
-    playback.sources.add(source);
-    if (!playback.started && !playback.timer)
-      playback.timer = setTimeout(
-        () => this.started(id, playback),
-        Math.max(0, (at - context.currentTime) * 1000),
-      );
+    playback.sources.set(source, at);
     source.onended = () => {
       source.disconnect();
       if (this.playing.get(id) !== playback) return;
       this.queuedBytes -= bytes;
       this.started(id, playback);
       playback.sources.delete(source);
+      playback.playedSeconds += buffer.duration;
       this.finish(id, playback);
     };
     source.start(at);
@@ -393,21 +404,23 @@ export class VoiceSession {
     this.event(event);
     this.presentation.tick(this.context?.currentTime || 0);
   }
-  clear(reason = 'user_interruption', preservePresentation = false) {
+  clear(reason = 'manual_stop', preservePresentation = false) {
     if (!preservePresentation) this.presentation.clear();
     this.queue.reset();
     const items = [...this.playing];
+    const now = this.context?.currentTime ?? 0;
     this.playing.clear();
     this.nextTime = 0;
     this.queuedBytes = 0;
     for (const [id, item] of items) {
       this.suppressed.add(id);
-      clearTimeout(item.timer);
-      for (const source of item.sources) {
+      // Count each scheduled segment separately so buffering gaps never count as speech.
+      for (const [source, at] of item.sources) {
+        item.playedSeconds += Math.max(0, Math.min(source.buffer!.duration, now - at));
         source.stop();
         source.disconnect();
       }
-      this.receipt('playback.cancelled', id, reason);
+      this.receipt('playback.cancelled', id, item.playedSeconds, reason);
     }
     while (this.suppressed.size > 256)
       this.suppressed.delete(this.suppressed.values().next().value!);
@@ -420,7 +433,7 @@ export class VoiceSession {
     void this.api.send({ type: value ? 'input.mute' : 'input.unmute' }).catch(() => {});
   }
   interrupt() {
-    void this.api.send({ type: 'response.cancel' }).catch(() => {});
+    void this.api.send({ type: 'response.cancel', reason: 'manual_stop' }).catch(() => {});
     this.clear();
   }
   private failMicrophone(message: string) {

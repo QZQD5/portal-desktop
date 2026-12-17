@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { chatCacheScope } from '../../shared/chat/history';
 import type { ChatScene } from '../../shared/chat/scenes';
 import type { VoiceHistoryMessage } from '../../shared/voice';
 import { importLegacyVoiceState } from './legacy-voice-state';
@@ -23,8 +24,10 @@ export class NativeHistory {
     endpoint: string,
     scenes: ChatScene[],
     original?: { tokenHash: string; scene: ChatScene },
+    private readonly homeAccountId?: string,
   ) {
-    const scope = createHash('sha256').update(endpoint).digest('hex');
+    const owner = chatCacheScope(endpoint, { desktopAccess: 'linked', accountId: homeAccountId });
+    const scope = createHash('sha256').update(owner).digest('hex');
     const parent = path.join(directory, 'gateway', scope);
     mkdirSync(parent, { recursive: true });
     this.db = new DatabaseSync(path.join(parent, 'history.sqlite3'));
@@ -35,6 +38,8 @@ export class NativeHistory {
         CREATE INDEX IF NOT EXISTS history_scene ON history(scene, seq);
         CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, body TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS chat_events (seq INTEGER PRIMARY KEY, body TEXT NOT NULL);`);
+      // Legacy Gateway files identify a Being, but have no Home account owner.
+      if (homeAccountId) return;
       if (original)
         importLegacyVoiceState(
           this,
@@ -133,6 +138,7 @@ export class NativeHistory {
   async handle(url: URL, init: RequestInit): Promise<Response> {
     if (url.pathname.endsWith('/import')) {
       if (init.method !== 'POST') return new Response(null, { status: 405 });
+      if (this.homeAccountId) return Response.json({ error: t('switchedBeing') }, { status: 409 });
       const body = await new Response(init.body).json().catch(() => null);
       if (init.signal?.aborted)
         return Response.json({ error: t('switchedBeing') }, { status: 409 });

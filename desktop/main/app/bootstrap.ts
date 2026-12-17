@@ -294,7 +294,15 @@ export function createDesktopApplication(options: DesktopOptions) {
       portal.state = { phase: 'error', message: startupNotice, logs: [] };
     }
     if (!background.state.supported) store.settings.backgroundEnabled = false;
-    const chat = await createDesktopChat({ directory, store, portal, background, errorLog });
+    const cacheScope = (endpoint: string) => chatCacheScope(endpoint, home?.state);
+    const chat = await createDesktopChat({
+      directory,
+      store,
+      portal,
+      background,
+      errorLog,
+      cacheScope,
+    });
     proxy = chat.proxy;
     const chatSessions = chat.sessions;
     const assets = options.assets;
@@ -381,13 +389,18 @@ export function createDesktopApplication(options: DesktopOptions) {
       scenes: () => chatSessions?.list(store.connection?.endpoint) || [],
       binding: () => {
         const scene = chat.currentScene();
-        return store.connection && scene
-          ? {
-              connection: store.connection,
-              scene,
-              beingName: proxy.beingName || home?.matchedBeingName,
-            }
-          : null;
+        const connection = store.connection;
+        if (!connection || !scene) return null;
+        // A manually paired link can also be verified against the signed-in Home account.
+        const accountId = home?.state.desktopAccess === 'linked' ? home.state.accountId : undefined;
+        return {
+          connection:
+            accountId && !connection.homeAccountId
+              ? { ...connection, homeAccountId: accountId }
+              : connection,
+          scene,
+          beingName: proxy.beingName || home?.matchedBeingName,
+        };
       },
       emit: (event) => sendDesktopEvent(lifecycle.window?.webContents, 'beings:voice-event', event),
     });
@@ -405,7 +418,8 @@ export function createDesktopApplication(options: DesktopOptions) {
         : net.fetch(url as string, init);
     });
     proxy.localHistory = (route, init) => voice!.request(route, init);
-    proxy.voiceContext = (endpoint, sceneId) => voice!.voiceContext(endpoint, sceneId);
+    proxy.voiceContext = (endpoint, sceneId) =>
+      voice!.voiceContext(endpoint, sceneId, { interruptForText: true });
     if (store.connection)
       void voice
         .ensure()
@@ -506,7 +520,7 @@ export function createDesktopApplication(options: DesktopOptions) {
       return voice?.syncBinding();
     };
     const commands = await createDesktopCommands({
-      chatCacheScope: (endpoint) => chatCacheScope(endpoint, home?.state),
+      chatCacheScope: cacheScope,
       workContext: (id, signal, sceneId) => workNetwork.context(id, signal, sceneId),
       homeWeb: (args, signal) => homeWeb(args, signal),
       directory,
