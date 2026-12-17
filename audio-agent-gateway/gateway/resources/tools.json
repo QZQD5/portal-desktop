@@ -2,7 +2,7 @@
   {
     "type": "function",
     "name": "update_agent_task",
-    "description": "用户纠正刚才的误解、替换对象或修改正在执行的工作条件时，更新同一项工作并立即发送修正，不新建排队任务，不取消原任务。只有 accepted 表示执行方收到修正，尚不代表已切换或完成；unknown 时不得重发或声称修改成功。新增独立要求仍用 spawn_thinking。",
+    "description": "仅用于纠正正在执行的工作、替换其对象或修改其条件。立即发送修正，不新建排队任务，不取消原任务。只有 accepted 表示执行方收到修正，尚不代表已切换或完成。unknown 时不得重发或声称修改成功。新增独立要求仍用 spawn_thinking。",
     "parameters": {
       "type": "object",
       "properties": {
@@ -16,7 +16,7 @@
   {
     "type": "function",
     "name": "spawn_thinking",
-    "description": "委派给 Being 并获取实际结果。用于查询长期记忆、读取小镇私信、查看篝火最新消息、查询围炉成员、核实 Town 配对状态、代发消息，以及联网搜索、新闻查询、网页读取和来源核验、访问或操作用户环境、设备、文件、屏幕、应用和代码、媒体创作、持续执行和制作交付物。身份和长期记忆写入用 update_being_memory。仅询问功能含义或一般用法可以直接解释。在既有工作结束后，可根据用户补充信息、选择或确认续办。纠正仍在执行的工作必须用 update_agent_task，不要新建排队任务。",
+    "description": "委派给 Being 并获取实际结果。用于查询长期记忆、核实未知身份信息或个人经历、请 Being 本人表达个人观点、表明关系立场或作出承诺。也用于读取小镇私信、查看篝火最新消息、查询围炉成员、核实 Town 配对状态、代发消息，以及联网搜索、新闻查询、网页读取和来源核验、访问或操作用户环境、设备、文件、屏幕、应用和代码、媒体创作、持续执行和制作交付物。单独写入身份和长期记忆用 update_being_memory。仅询问功能含义或一般用法可以直接解释。在既有工作结束后，可根据用户补充信息、选择或确认续办。纠正仍在执行的工作必须用 update_agent_task，不要新建排队任务。",
     "parameters": {
       "type": "object",
       "properties": {
@@ -46,7 +46,7 @@
     "parameters": {
       "type": "object",
       "properties": {
-        "objective": {"type": "string", "description": "你听清的本轮要求。Gateway 原样提交。仅在本轮后台需求全是身份或长期记忆写入时使用。"},
+        "objective": {"type": "string", "description": "保留用户明确授权的原话和范围。仅在本轮后台需求全是身份或长期记忆写入时使用。"},
         "input_refs": {"type": "array", "items": {"type": "string"}, "maxItems": 8,
           "description": "学习请求依赖此前轮次的附件时，填写对应的 input_N。"}
       },

@@ -205,6 +205,29 @@ it('keeps late ASR ahead of its own reply in both directions and only confirms t
   expect(remaining).toMatch(/问题2.*回答2/);
 });
 
+it('retains a correction across redial and delivers the final interruption after a pending snapshot was accepted', () => {
+  const { gateway } = fixture(async () => new Response(null, { status: 204 }));
+  const { endpoint } = connection;
+  const sceneId = scene.scene_id;
+  const id = 'task-result:date';
+  gateway.recordVoice(id, { scene_id: sceneId, role: 'assistant', source: 'agent-result',
+    voiceKey: 'agent:date', voicePending: true, content: '核实后是周四。周五不对。' }, endpoint);
+  expect(gateway.recentVoiceContext(endpoint, sceneId)).toMatchObject([{ source: 'agent-result', voicePending: true }]);
+  const row = { role: 'assistant' as const, content: '更正为周四。', spokenText: '更正为周四。', replyId: id, playbackStarted: true };
+  gateway.recordPlayback(endpoint, sceneId, 'call', { ...row, playbackStatus: 'started' });
+  const first = gateway.voiceContext(endpoint, sceneId)!;
+  expect(first.suffix).toContain('"playbackStatus":"started"');
+  gateway.recordPlayback(endpoint, sceneId, 'call', { ...row, playbackStatus: 'cancelled', playbackReason: 'user_interruption' });
+  gateway.confirmVoiceContext(sceneId, first.seqs);
+  const final = gateway.voiceContext(endpoint, sceneId)!;
+  expect(JSON.parse(final.suffix.split('\n').at(-2)!).messages).toMatchObject([{
+    replyId: id, content: '核实后是周四。周五不对。', spokenText: row.spokenText,
+    playbackStatus: 'cancelled', playbackReason: 'user_interruption',
+  }]);
+  gateway.confirmVoiceContext(sceneId, final.seqs);
+  expect(gateway.voiceContext(endpoint, sceneId)).toBeUndefined();
+});
+
 it('scopes bounded handoff to the credential and hides client-only text when restoring a call', async () => {
   let binding = connection;
   const { gateway, post } = fixture(async () =>

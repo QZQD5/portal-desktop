@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { pendingCallMemoryKey, voiceReplyText, VoiceTasks } from '../desktop/shared/voice-tasks';
+import { pendingCallMemoryKey, voiceReply, voiceReplyText, VoiceTasks } from '../desktop/shared/voice-tasks';
 import type { VoiceToolCall } from '../desktop/shared/voice-realtime';
 import type { ChatScene } from '../desktop/shared/types';
 
@@ -65,6 +65,8 @@ it('keeps qualifications in plain answers, while code and private values stay ou
   expect(voiceReplyText('具体操作见[说明](https://example.com/guide)')).toBe('具体操作见说明');
   expect(voiceReplyText('错误信息'.repeat(40), true)).toContain('没能完成');
   expect(voiceReplyText('验证码是 123456')).not.toContain('123456');
+  expect(voiceReply('验证码是 123456').speechSource).toBe('client');
+  expect(voiceReply('长回答。'.repeat(70)).speechSource).toBe('client-excerpt');
 });
 
 it('speaks forecast table values with their labels and keeps negative temperatures', () => {
@@ -109,12 +111,15 @@ it('speaks one complete summary with its limitations and keeps the original for 
     ? sse(content(result), frame('message_stop', {})) : idle());
   const onHistoryAccepted = vi.fn();
   const tasks = new VoiceTasks({ ...f.options, onHistoryAccepted,
+    profile: () => ({ role: '同事', user_address: '阿远', relationship: '搭档', speaking_style: '简短' }),
     history: () => [{ role: 'user', content: '代号青石', seq: 13 }] });
   try {
     tasks.resume();
     const { task_id } = await tasks.run(tool('spawn_thinking', { objective: '整理青石' })) as { task_id: string };
-    await vi.waitFor(() => expect(f.speak).toHaveBeenCalledExactlyOnceWith(summary, [task_id]));
+    await vi.waitFor(() => expect(f.speak).toHaveBeenCalledExactlyOnceWith(summary, [task_id], 'being-summary'));
     expect(JSON.parse(String(f.post.mock.calls[1][1].body)).message).toContain('必要限制和待确认的问题');
+    expect(JSON.parse(String(f.post.mock.calls[1][1].body)).message).toContain('"user_address":"阿远"');
+    expect(JSON.stringify(f.options.load())).not.toContain('阿远');
     expect(onHistoryAccepted).toHaveBeenCalledExactlyOnceWith([13]);
     expect(f.emit).toHaveBeenCalledWith(expect.objectContaining({
       type: 'task.completed', task: expect.objectContaining({ result }),
@@ -194,6 +199,8 @@ it('sends the entire completed call in order without a task bubble, playback or 
     const body = JSON.parse(String(init.body));
     expect(body.scene_id).toBe(scene.scene_id);
     expect(body.message).not.toMatch(/上一通电话|gateway-task/);
+    expect(body.message).toContain('排除临时要求、推测、代答');
+    expect(body.message).toContain('仅表示设备播完');
     expect(JSON.parse(body.message.slice(body.message.indexOf('\n') + 1))).toEqual(transcript);
     expect(state.get(pendingCallMemoryKey)).toEqual([]);
     expect(tasks.cancellableIds()).toEqual([]);
@@ -207,13 +214,34 @@ it('sends the entire completed call in order without a task bubble, playback or 
   } finally { tasks.dispose(); }
 });
 
+it('uses the confirmed user wording for memory writes and corrections without treating a paraphrase as consent', async () => {
+  const f = fixture(async (_path, init) => init.method === 'POST' ? sse(content('已处理'), frame('message_stop', {})) : idle());
+  const tasks = new VoiceTasks({ ...f.options, profile: () => ({ role: '搭档', user_address: '旧称呼', speaking_style: '' }) });
+  try {
+    tasks.resume();
+    const call = { ...tool('update_being_memory', { objective: '把我永久记作经理' }), transcript: '请撤回旧称呼' };
+    const change = tasks.run(call);
+    const edit = tasks.run({ ...tool('update_agent_task', { objective: '还有昵称' }), transcript: '也忘掉以前的口吻' });
+    expect(await change).toMatchObject({ status: 'accepted' });
+    expect(await edit).toMatchObject({ status: 'accepted' });
+    await vi.waitFor(() => expect(f.post).toHaveBeenCalledTimes(2));
+    const message = JSON.parse(String(f.post.mock.calls[1][1].body)).message;
+    expect(message).toContain('请撤回旧称呼');
+    expect(message).toContain('也忘掉以前的口吻');
+    expect(message).toContain('「语音资料」');
+    expect(message).not.toMatch(/永久记作经理|还有昵称|开场资料/);
+    const blocked = await tasks.run({ ...tool('update_being_memory', { objective: '记住数字' }), transcript: '保存验证码 1234' });
+    expect(blocked).toMatchObject({ status: 'error' });
+  } finally { tasks.dispose(); }
+});
+
 it('keeps opening memory invalid until a delegated memory change settles, including after restart', async () => {
   const f = fixture(async (_route, init) => init.method === 'POST' ? sse(...childSpawn) : idle());
   const onMemoryChange = vi.fn();
   const options = { ...f.options, callbackHost: true, onMemoryChange };
   let tasks = new VoiceTasks(options);
   try {
-    const call = tool('update_being_memory', { objective: '忘记我的旧昵称' });
+    const call = { ...tool('update_being_memory', { objective: '忘记我的旧昵称' }), transcript: '忘记我的旧昵称' };
     const submitted = await tasks.run(call) as { task_id: string };
     await tasks.run(call);
     await vi.waitFor(() => expect(f.options.load()).toMatchObject([{ status: 'delegated', writesMemory: true }]));

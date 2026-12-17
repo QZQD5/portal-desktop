@@ -3,7 +3,7 @@ import WebSocket from 'ws';
 import type { ChatScene } from '../../shared/types';
 import { DEFAULT_SOPHON_VOICE, voiceHandshakeFailure, type VoiceEvent, type VoiceSpeakerUpdate } from '../../shared/voice';
 import { RealtimeVoice, type VoiceWireHandlers } from '../../shared/voice-realtime';
-import { pendingCallMemoryKey, voiceReplyText, VoiceTasks } from '../../shared/voice-tasks';
+import { pendingCallMemoryKey, voiceReply, VoiceTasks } from '../../shared/voice-tasks';
 import { sensitiveVoiceText } from '../../shared/voice-utilities';
 import { NativeChatGateway } from '../chat/native-gateway';
 import type { ArchivedMessage } from '../chat/native-history';
@@ -132,11 +132,15 @@ export class VoiceGateway {
         this.openingMemory?.invalidate(afterTextChat);
         if (scene === this.voiceScene) this.conversation?.send({ type: 'response.cancel' });
       },
+      onAccepted: (scene, user) => {
+        if (scene === this.voiceScene) this.conversation?.recordTypedInput(user);
+      },
       onReply: (scene, text, seq, user) => {
         this.openingMemory?.schedule(afterTextChat);
         if (scene !== this.voiceScene || !this.conversation) return;
         if (!sensitiveVoiceText.test(text)) this.conversation.syncTextTurn(user, text, seq);
-        this.conversation.speak(voiceReplyText(text), [], 'text');
+        const speech = voiceReply(text);
+        this.conversation.speak(speech.text, [], 'text', { textSeq: seq, speechSource: speech.speechSource });
       },
       onVoiceContinuation: (scene, stream, text) => this.tasks.get(scene)?.attachText(stream, text) ?? false,
       childStates: scene =>
@@ -188,12 +192,19 @@ export class VoiceGateway {
     await this.syncBinding();
     return this.chat.fetchChat(input, init);
   }
+  private get voiceProfile() {
+    const memory = this.openingMemory?.current();
+    if (!memory || memory !== this.callMemory || this.account !== this.identity) return;
+    const { user_address, role, relationship, speaking_style } = memory;
+    return { user_address, role, relationship, speaking_style };
+  }
   voiceContext(endpoint: string, sceneId: string) {
     if (this.legacy) return;
     const tasks = this.account === this.identity ? this.tasks.get(sceneId)?.taskContext()
       .filter(task => ['queued', 'running', 'delegated'].includes(task.status))
       .map(({ objective, status }) => ({ objective, status })) : undefined;
-    return this.chat.voiceContext(endpoint, sceneId, tasks);
+    const inCall = this.account === this.identity && sceneId === this.voiceScene && !!this.conversation;
+    return this.chat.voiceContext(endpoint, sceneId, tasks, inCall ? { profile: this.voiceProfile } : undefined);
   }
   async request(pathname: string, init: RequestInit = {}) {
     if (this.legacy) return this.legacy.request(pathname, init);
@@ -303,6 +314,7 @@ export class VoiceGateway {
         } else openingMemory?.schedule();
       },
       history: () => this.chat.recentVoiceContext(connection.endpoint, id),
+      profile: () => this.voiceScene === id ? this.voiceProfile : undefined,
       onHistoryAccepted: seqs => {
         if (this.account === this.identity && this.tasks.get(id) === tasks) this.chat.confirmVoiceContext(id, seqs);
       },
@@ -314,20 +326,20 @@ export class VoiceGateway {
       emit: event => {
         if (this.voiceScene === id && this.conversation) this.options.emit(event);
       },
-      speak: (text, ids) => {
-        if (this.voiceScene === id) this.conversation?.speak(text, ids);
+      speak: (text, ids, speechSource) => {
+        if (this.voiceScene === id) this.conversation?.speak(text, ids, 'announcement', { speechSource });
       },
       onTask: task => {
         if (this.voiceScene === id) this.conversation?.refreshTaskContext();
         if (task.status !== 'completed' || !task.result) return;
-        this.chat.recordVoice(
+        const seq = this.chat.recordVoice(
           'task-result:' + task.id,
           {
             role: 'assistant',
             content: task.result,
             ...scene,
             scene_label: scene.scene_meta?.scene_label,
-            source: 'agent-result',
+            source: task.schedule?.type === 'reminder' ? 'client' : 'agent-result',
             taskId: task.id,
             voiceKey: 'agent:' + task.id,
             at: new Date(task.completedAt ?? task.createdAt).toISOString(),
@@ -335,6 +347,11 @@ export class VoiceGateway {
           },
           connection.endpoint,
         );
+        // TTS can be interrupted or use a separate socket. Keep Being's correction in the live model either way.
+        if (seq && this.voiceScene === id && task.notificationStatus === 'queued' && task.schedule?.type !== 'reminder') {
+          const answer = voiceReply(task.result);
+          if (answer.speechSource !== 'client') this.conversation?.syncTextTurn('', answer.text, seq, 'agent-result');
+        }
       },
     });
     this.tasks.set(id, tasks);
@@ -351,7 +368,6 @@ export class VoiceGateway {
     }
     const tasks = this.sceneTasks(binding),
       sessionId = randomUUID();
-    const pending = new Map<string, ArchivedMessage>();
     // Ordinary typed turns invalidate the next call's cache, not this conversation's opening profile.
     this.callMemory = this.openingMemory?.current();
     const voice = new RealtimeVoice({
@@ -365,29 +381,14 @@ export class VoiceGateway {
       captureTargets: () => tasks.cancellableIds(),
       tools: tasks.tools,
       runTool: call => tasks.run(call),
+      onPlayback: row => this.chat.recordPlayback(connection.endpoint, scene.scene_id, sessionId, row),
       onCallMemory: (callId, transcript) => tasks.saveCallMemory(callId, transcript),
       emit: event => {
         if (this.conversation !== voice) return;
         if (event.type === 'voice.ready') tasks.resume();
         if (event.type === 'desktop.voice' && (event.state === 'connecting' || event.state === 'error')) tasks.suspend();
-        if (event.type === 'playback.requested') tasks.playback(event);
-        if (event.type === 'playback.ended' || event.type === 'playback.cancelled') {
+        if (event.type === 'playback.requested' || event.type === 'playback.ended' || event.type === 'playback.cancelled')
           tasks.playback(event);
-          const key = 'voice:' + event.responseId,
-            message = pending.get(key);
-          if (message) {
-            this.chat.recordVoice(
-              'voice:' + sessionId + ':' + key,
-              {
-                ...message,
-                voicePending: false,
-                playbackStatus: event.type === 'playback.ended' ? 'ended' : 'cancelled',
-              },
-              connection.endpoint,
-            );
-            pending.delete(key);
-          }
-        }
         if (
           event.type === 'transcript.final' &&
           typeof event.content === 'string' &&
@@ -408,9 +409,10 @@ export class VoiceGateway {
             turnId: event.turnId,
             source: assistant ? 'voice-assistant' : 'voice-user',
             at: new Date().toISOString(),
-            ...(assistant && { voiceKey: key, voicePending: true, playbackStatus: 'not_started' }),
+            ...(assistant && { voiceKey: key, replyId: key, voicePending: true,
+              playbackStarted: event.playbackStarted === true,
+              playbackStatus: event.playbackStarted ? 'started' : 'not_started' }),
           };
-          if (assistant) pending.set(key, row);
           this.chat.recordVoice('voice:' + sessionId + ':' + key, row, connection.endpoint);
         }
         this.options.emit(event);

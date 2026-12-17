@@ -151,9 +151,24 @@ it('keeps late ASR before the reply in call memory without cutting playback or d
   expect(c.events.filter(e => e.type === 'transcript.final')).toHaveLength(4);
   expect(c.onCallMemory).toHaveBeenCalledTimes(1);
   expect(c.onCallMemory.mock.calls[0][1]).toEqual([
-    { role: 'user', content: '问题1' }, { role: 'assistant', content: '回答1' },
-    { role: 'user', content: '问题2' }, { role: 'assistant', content: '回答2' },
+    { role: 'user', source: 'voice-user', content: '问题1' },
+    { role: 'assistant', source: 'voice-assistant', content: '回答1', replyId: 'voice:1', playbackStatus: 'ended', playbackStarted: true },
+    { role: 'user', source: 'voice-user', content: '问题2' },
+    { role: 'assistant', source: 'voice-assistant', content: '回答2', replyId: 'voice:2', playbackStatus: 'ended', playbackStarted: true },
   ]);
+});
+
+it('records a synthesis failure without attributing a user interruption or inventing playback', async () => {
+  const c = await call({ synthesize: async () => { throw Error('不可用'); } });
+  c.voice.speak('更正为周四。', ['confirm']);
+  await vi.waitFor(() => expect(c.events).toContainEqual(expect.objectContaining({
+    type: 'playback.cancelled', reason: 'synthesis_failed', taskIds: ['confirm'],
+  })));
+  c.voice.stop();
+  expect(c.onCallMemory.mock.calls[0][1]).toEqual([{
+    role: 'assistant', source: 'agent-result', content: '更正为周四。', spokenText: '更正为周四。',
+    replyId: 'task-result:confirm', playbackStatus: 'cancelled', playbackReason: 'synthesis_failed', playbackStarted: false,
+  }]);
 });
 
 it('waits for both Live response completion and the user transcript before dispatching a task once', async () => {
@@ -207,5 +222,8 @@ it('does not finalize cancelled Live transcripts or resume interrupted notificat
   c.voice.stop();
   expect(c.events.filter(e => e.type === 'playback.cancelled')).toHaveLength(2);
   expect(c.events.filter(e => e.type === 'transcript.final').map(e => e.content)).toEqual(['你好']);
+  expect(c.onCallMemory.mock.calls[0][1].at(-1)).toMatchObject({
+    content: '半句', source: 'voice-assistant', playbackStatus: 'cancelled', playbackReason: 'provider_cancelled',
+  });
   expect(c.wire.map(e => e.type)).toEqual(['session.update']);
 });

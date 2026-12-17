@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { RealtimeVoice, voiceToolCatalog, type VoiceWireHandlers, type RealtimeVoiceOptions } from '../desktop/shared/voice-realtime';
-import type { VoiceCallTranscriptRow, VoiceEvent } from '../desktop/shared/voice';
+import type { VoiceCallTranscriptRow, VoiceEvent, VoiceHistoryMessage } from '../desktop/shared/voice';
 
 function opening(seedHistory = false, dictation = false, taskContext?: RealtimeVoiceOptions['taskContext']) {
   const connections: VoiceWireHandlers[] = [];
@@ -8,7 +8,7 @@ function opening(seedHistory = false, dictation = false, taskContext?: RealtimeV
     events: VoiceEvent[] = [];
   const runTool = vi.fn(async () => ({ status: 'accepted' }));
   const onCallMemory = vi.fn<(id: string, rows: readonly VoiceCallTranscriptRow[]) => void>();
-  const history: { role: string; content: string; seq?: number }[] = seedHistory ? [
+  const history: VoiceHistoryMessage[] = seedHistory ? [
     { role: 'assistant', content: 'orphan' },
     { role: 'user', content: 'question' },
     { role: 'assistant', content: 'answer' },
@@ -132,8 +132,9 @@ it('silently inserts one confirmed typed pair before playback and accepts a spok
   ] })]);
   c.receive({ type: 'response.output_text.done', response_id: 'echo', text: '收到。' });
   expect(c.events.some(e => e.type === 'response.started')).toBe(false);
-  c.voice.speak('青石，周五交。', [], 'text');
+  c.voice.speak('青石，周五交。', [], 'text', { textSeq: 10 });
   c.receive({ type: 'response.output_audio.delta', response_id: 'tts', audio: 'AAAAAA==' });
+  c.voice.send({ type: 'playback.started', responseId: 'tts' });
   c.voice.send({ type: 'response.cancel' });
   c.receive({ type: asr + 'completed', item_id: 'new', text: '提前一天呢？' });
   c.receive({ type: 'response.output_text.done', response_id: 'reply', text: '青石，周四交。' });
@@ -141,7 +142,12 @@ it('silently inserts one confirmed typed pair before playback and accepts a spok
   c.voice.stop();
   expect(c.wire.filter(e => e.type === 'speech_text_buffer.commit')).toHaveLength(1);
   expect(c.wire.filter(e => e.type === 'conversation.item.create')).toHaveLength(1);
-  expect(c.onCallMemory.mock.calls[0][1].map(row => row.content)).toEqual(['提前一天呢？', '青石，周四交。']);
+  expect(c.onCallMemory.mock.calls[0][1]).toMatchObject([
+    { source: 'text-being', replyId: 'text:10', spokenText: '青石，周五交。', playbackStarted: true,
+      playbackStatus: 'cancelled', playbackReason: 'user_interruption' },
+    { source: 'voice-user', content: '提前一天呢？' },
+    { source: 'voice-assistant', content: '青石，周四交。' },
+  ]);
 });
 
 it('keeps typed background separate from queued audio when interrupting an unrelated spoken answer', async () => {
@@ -195,11 +201,41 @@ it('submits final lines in speaking order, including fillers and spoken task res
   c.voice.stop();
   c.voice.stop();
   expect(c.onCallMemory.mock.calls).toEqual([[expect.any(String), [
-    { role: 'user', content: '请记住我要短回答。' },
-    { role: 'assistant', content: '好呀。' },
-    { role: 'user', content: '嗯。' },
-    { role: 'assistant', content: '任务完成了' },
+    { role: 'user', source: 'voice-user', content: '请记住我要短回答。' },
+    { role: 'assistant', source: 'voice-assistant', replyId: 'voice:reply', content: '好呀。',
+      playbackStatus: 'cancelled', playbackReason: 'no_audio' },
+    { role: 'user', source: 'voice-user', content: '嗯。' },
+    { role: 'assistant', source: 'agent-result', replyId: 'task-result:task', content: '任务完成了', spokenText: '任务完成了',
+      playbackStarted: false, playbackStatus: 'cancelled', playbackReason: 'user_interruption' },
   ]]]);
+});
+
+it('keeps a later typed withdrawal in order at hangup and excludes sensitive turns', async () => {
+  const c = await call();
+  c.receive({ type: asr + 'completed', item_id: '1', text: '以后叫我小雨' });
+  c.receive({ type: asr + 'completed', item_id: '2', text: '验证码 123456' });
+  c.voice.recordTypedInput('不要再用这个称呼了');
+  c.voice.stop();
+  expect(c.onCallMemory.mock.calls[0][1]).toEqual([
+    { role: 'user', content: '以后叫我小雨', source: 'voice-user' },
+    { role: 'user', content: '不要再用这个称呼了', source: 'text-user' },
+  ]);
+});
+
+it('restores a verified correction after a realtime acknowledgement on the same turn', async () => {
+  const c = opening();
+  c.history.push({ role: 'user', content: '确认一下交付日' },
+    { role: 'assistant', content: '是周五吧', source: 'voice-assistant' },
+    { role: 'assistant', content: '更正，周四交付', source: 'agent-result' });
+  c.connections[0].open();
+  c.receive({ type: 'session.created' });
+  await c.joined;
+  expect(c.wire[1].items).toMatchObject([
+    { role: 'user' }, { role: 'assistant', content: [{ text: '【实时接话】是周五吧' }] },
+    { role: 'user', content: [{ text: expect.stringContaining('仅作背景') }] },
+    { role: 'assistant', content: [{ text: '更正，周四交付' }] },
+  ]);
+  c.voice.stop();
 });
 
 it('keeps the current call across reconnects, excludes restored history and separates a redial', async () => {

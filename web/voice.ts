@@ -40,7 +40,7 @@ export function createWebVoice(connection: WebConnection, account: string, scene
       return request("/api/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ stream_id: id }) });
     },
     emit,
-    speak: (text, ids) => realtime.speak(text, ids),
+    speak: (text, ids, speechSource) => realtime.speak(text, ids, "announcement", { speechSource }),
   });
   const connect: RealtimeVoiceOptions["connect"] = handlers => {
     const beingId = new URL(connection.endpoint).pathname.replace(/^\/+|\/+$/g, "");

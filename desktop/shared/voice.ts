@@ -86,9 +86,52 @@ export function voiceSessionRequest(
     },
   };
 }
-export interface VoiceCallTranscriptRow {
+export interface VoiceAttribution {
+  source?: 'voice-user' | 'voice-assistant' | 'agent-result' | 'text-user' | 'text-being' | 'client';
+  replyId?: string;
+  spokenText?: string;
+  speechSource?: 'client' | 'being-summary' | 'client-excerpt';
+  playbackStatus?: 'not_started' | 'started' | 'ended' | 'cancelled';
+  playbackReason?: string;
+  playbackStarted?: boolean;
+}
+export interface VoiceCallTranscriptRow extends VoiceAttribution {
   role: 'user' | 'assistant';
   content: string;
+}
+export interface VoiceHistoryMessage extends Omit<VoiceAttribution, 'source'> {
+  role: string;
+  content: string;
+  source?: string;
+  seq?: number;
+  voicePending?: boolean;
+}
+
+/** Keep the final receipt pending if playback changes while the request is in flight. */
+export function voiceHistorySnapshot(rows: readonly VoiceHistoryMessage[]) {
+  const seqs: number[] = [];
+  const messages = rows.map(({ seq, voicePending, role, content, source, replyId, spokenText, speechSource,
+    playbackStatus, playbackReason, playbackStarted }) => {
+    if (seq && !voicePending && playbackStatus !== 'started' && playbackStatus !== 'not_started') seqs.push(seq);
+    return { role, content: content.slice(0, 1000), source, replyId, spokenText, speechSource, playbackStatus, playbackReason, playbackStarted };
+  });
+  return { messages, seqs };
+}
+export const voiceContextGuide =
+  '同一场对话中，voice-user 是用户语音，text-user 是用户打字，voice-assistant 是实时语音模型以你的口吻接话，' +
+  'agent-result、text-being 是你的任务和文字答复，client 是客户端提示。来源缺失时勿猜测。' +
+  '同一 replyId 对应同一回复，spokenText 是口播稿，being-summary 是你提供的摘要，client-excerpt 是客户端摘读。' +
+  'ended 仅表示设备播完，started 表示播放中，' +
+  'not_started 表示尚未开始，cancelled 表示已停止，未确认听完。勿推断用户听到了哪些字，停止播报不等于取消任务。' +
+  '实时接话不能证明你的经历、立场、承诺或执行结果。以用户最新明确纠正和已核实的结果为准，发现相关错误时自然纠正，保持第一人称。';
+export const voiceProfileGuide =
+  '仅当用户明确要求长期保存、修改或遗忘时，按固定名称「语音资料」更新或清除对应字段' +
+  '（user_address 用户称呼、role 你的身份、relationship 双方关系、speaking_style 口吻）。临时要求不写入，撤回后不得从旧记录恢复。';
+export interface VoiceProfile {
+  role: string;
+  user_address: string;
+  relationship?: string;
+  speaking_style: string;
 }
 export function voiceHandshakeFailure(status: number): [message: string, retryable: boolean] {
   if (status === 401 || status === 403)

@@ -85,7 +85,7 @@ it('restores scheduled reminders, waits for playback, and cancels a recurring se
     await vi.advanceTimersByTimeAsync(1500);
     expect(speak).not.toHaveBeenCalled();
     tasks.resume();
-    expect(speak).toHaveBeenCalledExactlyOnceWith('起身活动', [receipt.task_id]);
+    expect(speak).toHaveBeenCalledExactlyOnceWith('起身活动', [receipt.task_id], 'client');
     tasks.playback({ type: 'playback.ended', taskIds: [receipt.task_id] });
     tasks.suspend();
     tasks.resume();

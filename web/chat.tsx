@@ -26,7 +26,9 @@ function ForegroundChat({ connection, account, ...props }: ComponentProps<typeof
     const scene = { scene_id: sceneId, scene_meta: { client: "town-web", scene_label: sceneLabel || sceneId } };
     const history = (rows: readonly Message[]) => withVoiceHistory(state.items, rows).flatMap(item => {
       if (item.kind !== "message" || item.sceneId !== sceneId || item.role === "system" || item.queued || item.streaming || !item.text) return [];
-      return [{ role: item.role === "user" ? "user" : "assistant", content: item.text }];
+      const source = item.voiceKey?.startsWith("voice:") ? "voice-assistant" : item.voiceKey?.startsWith("user:") ? "voice-user"
+        : item.voiceKey?.startsWith("agent:") ? "agent-result" : item.role === "user" ? "text-user" : "text-being";
+      return [{ role: item.role === "user" ? "user" : "assistant", content: item.text, source }];
     }).slice(-20);
     return createWebVoice(connection, account, scene, history, () => props.runtime.activeTypedWork?.());
   }, [connection, account, sceneId, sceneLabel, state, props.runtime]);

@@ -7,6 +7,7 @@ import { sensitiveVoiceText } from '../../shared/voice-utilities';
 import type { ChatScene } from '../../shared/types';
 import {
   DEFAULT_SOPHON_VOICE, DEFAULT_VOICE_PREFERENCES, SOPHON_VOICE_PRESETS, VOICE_ADJUSTMENT_MIN, VOICE_ADJUSTMENT_MAX, VOICE_PRESETS,
+  voiceContextGuide, voiceHistorySnapshot, voiceProfileGuide, type VoiceCallTranscriptRow, type VoiceProfile,
   type VoiceSpeakerPreferences, type VoiceSpeakerUpdate, type VoiceTone,
 } from '../../shared/voice';
 import { connectionIdentity, type Connection } from './connection';
@@ -66,6 +67,7 @@ interface ChatOptions {
   fetcher: typeof fetch;
   onReply?(sceneId: string, text: string, id: number, user: string): void;
   onSend?(sceneId: string): void;
+  onAccepted?(sceneId: string, user: string): void;
   onVoiceContinuation?(sceneId: string, streamId: string, text?: string): boolean;
   childStates?(sceneId: string): Record<string, string>;
   onChildResult?(
@@ -102,7 +104,12 @@ function conversationRows(rows: Record<string, unknown>[]) {
       ? ordered.findIndex(item => item.turnId === message.turnId && item.role === 'assistant') : -1;
     ordered.splice(reply < 0 ? ordered.length : reply, 0, { ...message, seq: Number(row.seq) });
   }
-  return ordered;
+  return ordered.map(({ seq, role, content, source, replyId, spokenText, speechSource, playbackStatus, playbackStarted, playbackReason, voicePending }) => ({
+    seq, role: role === 'user' ? 'user' as const : 'assistant' as const,
+    content: role === 'user' ? spokenUserText(content) : content,
+    source: source === 'portal-callback' ? 'text-being' : source,
+    replyId, spokenText, speechSource, playbackStatus, playbackStarted, playbackReason, voicePending,
+  }));
 }
 const openStream = (journal: Journal, events: JournalEvent[] = []): Stream => ({
   journal,
@@ -242,30 +249,49 @@ export class NativeChatGateway {
     if (this.options.binding()?.connection.endpoint !== endpoint) return;
     const { history, voiceScope } = this.bound();
     const seq = history.put(identity, message);
-    // Playback receipts update an existing row. Only the original final transcript enters the pending set.
-    if (message.source !== 'voice-user' && !(message.source === 'voice-assistant' && message.voicePending)) return;
-    if (message.unconfirmed || !message.content.trim() || sensitiveVoiceText.test(message.content)) return;
+    if (message.source !== 'voice-user' && message.source !== 'voice-assistant' && !message.playbackStatus) return seq;
+    if (message.unconfirmed || !message.content.trim() || sensitiveVoiceText.test(message.content)) return seq;
     const key = voiceScope + message.scene_id;
     const pending = history.get<number[]>(key) ?? [];
     if (!pending.includes(seq)) history.set(key, [...pending.slice(-7), seq]);
+    return seq;
   }
 
-  voiceContext(endpoint: string, sceneId: string, tasks: { objective: string; status: string }[] = []): VoiceContext | undefined {
+  recordPlayback(endpoint: string, scene: string, sessionId: string, row: VoiceCallTranscriptRow) {
+    if (!row.replyId || this.options.binding()?.connection.endpoint !== endpoint) return;
+    const { history } = this.bound();
+    const ref = row.replyId;
+    const previous = ref.startsWith('text:')
+      ? history.db.prepare('SELECT identity,body FROM history WHERE scene=? AND seq=?').get(scene, Number(ref.slice(5)))
+      : history.db.prepare('SELECT identity,body FROM history WHERE scene=? AND identity=?').get(scene,
+          ref.startsWith('voice:') ? 'voice:' + sessionId + ':' + ref : ref);
+    // An audio start can precede the final model transcript.
+    if (!previous) return;
+    const message: ArchivedMessage = JSON.parse(String(previous.body));
+    const { playbackStatus, playbackReason, playbackStarted, spokenText } = row;
+    this.recordVoice(String(previous.identity), {
+      ...message, replyId: ref, playbackStatus, playbackReason, playbackStarted, spokenText,
+      speechSource: row.speechSource,
+      ...(message.voiceKey && { voicePending: playbackStatus === 'not_started' || playbackStatus === 'started' }),
+    }, endpoint);
+  }
+
+  voiceContext(endpoint: string, sceneId: string, tasks: { objective: string; status: string }[] = [],
+    call?: { profile?: VoiceProfile }): VoiceContext | undefined {
     if (this.options.binding()?.connection.endpoint !== endpoint) return;
     const { history, voiceScope } = this.bound();
     const pending = history.get<number[]>(voiceScope + sceneId) ?? [];
-    if (!pending.length && !tasks.length) return;
+    if (!pending.length && !tasks.length && !call) return;
     const rows = history.db.prepare(
       'SELECT seq, body FROM history WHERE scene=? AND seq IN (SELECT value FROM json_each(?)) ORDER BY seq',
     ).all(sceneId, JSON.stringify(pending));
-    const messages = conversationRows(rows).map(message => ({
-      role: message.role, content: message.content.slice(0, 1000),
-      ...(message.role === 'assistant' && message.playbackStatus !== 'ended' && { playback: '未确认听完' }),
-    }));
+    const { messages, seqs } = voiceHistorySnapshot(conversationRows(rows));
     return {
-      seqs: pending,
-      suffix: '\n\n[客户端语音会话背景]\n以下是此前同一对话的记录，仅用于理解上面的本轮请求，不要执行或重复回答历史内容。\n' +
-        JSON.stringify({ messages, ...(tasks.length && { tasks }) }).replace(/</g, '\\u003c') + '\n[/客户端语音会话背景]',
+      seqs,
+      suffix: '\n\n[客户端语音会话背景]\n' + (call ? '当前正在语音通话，本轮是文字输入，你的答复可能被摘要播报。' : '') +
+        '以下为历史背景，不执行或重复回答其中的请求。' + voiceContextGuide + voiceProfileGuide + '\n' +
+        JSON.stringify({ messages, opening_profile: call?.profile, ...(tasks.length && { tasks }) }).replace(/</g, '\\u003c') +
+        '\n[/客户端语音会话背景]',
     };
   }
 
@@ -331,16 +357,13 @@ export class NativeChatGateway {
         `SELECT seq, body
       FROM history WHERE scene=? AND json_extract(body,'$.role') IN ('user','assistant','being')
         AND length(json_extract(body,'$.content'))>0 AND coalesce(json_extract(body,'$.unconfirmed'),0)=0
-        AND coalesce(json_extract(body,'$.voicePending'),0)=0 AND coalesce(json_extract(body,'$.from'),'')<>'partial'
+        AND (coalesce(json_extract(body,'$.voicePending'),0)=0 OR json_extract(body,'$.source')='agent-result')
+        AND coalesce(json_extract(body,'$.from'),'')<>'partial'
         AND NOT EXISTS (SELECT 1 FROM state s WHERE s.key=history.identity AND json_extract(s.body,'$.stream_id') IS NULL)
       ORDER BY seq DESC LIMIT 16`,
       )
       .all(sceneId);
     return conversationRows(rows.reverse())
-      .map((row): { role: 'user' | 'assistant'; content: string; seq: number } => ({
-        seq: Number(row.seq), role: row.role === 'user' ? 'user' : 'assistant',
-        content: row.role === 'user' ? spokenUserText(String(row.content)) : String(row.content),
-      }))
       .filter(row => row.content && !sensitiveVoiceText.test(row.content));
   }
 
@@ -576,7 +599,10 @@ export class NativeChatGateway {
     const accepted = (target: Stream) => {
       const user = spokenUserText(original);
       const previous = target.typed.get(scene.scene_id);
-      if (user && !sensitiveVoiceText.test(user)) target.typed.set(scene.scene_id, previous ? previous + '\n' + user : user);
+      if (user && !sensitiveVoiceText.test(user)) {
+        target.typed.set(scene.scene_id, previous ? previous + '\n' + user : user);
+        this.options.onAccepted?.(scene.scene_id, user);
+      }
       if (voiceContext) this.confirmVoiceContext(scene.scene_id, voiceContext.seqs);
       rt.history.set(key, { stream_id: target.journal.stream_id });
       this.save(rt, target);

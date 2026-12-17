@@ -100,8 +100,11 @@ wss.on('connection', ws => {
   };
   ws.on('message', raw => {
     const event = JSON.parse(raw);
-    if (event.type === 'conversation.item.create' && event.items?.some(item =>
-      item.role === 'user' && item.content[0].text === '文字打断')) textUpdates.push(event.items);
+    if (event.type === 'conversation.item.create') {
+      event.items?.forEach((item, index) => {
+        if (item.role === 'user' && item.content[0].text === '文字打断') textUpdates.push(event.items.slice(index, index + 2));
+      });
+    }
     if (event.type === 'session.create' || event.type === 'session.update') send({ type: event.type === 'session.create' ? 'session.created' : 'session.updated' });
     if (event.type === 'input_audio_buffer.append') {
       audioInputs++;
@@ -305,6 +308,12 @@ try {
   await page.waitForFunction(expected => window.voiceState.task.includes(expected), taskReply.split('\n')[0]);
   await waitForReply(taskReply, 55000);
   assert.equal(requests.length, 1); assert.equal(requests[0].scene_id, 'fixture-scene');
+  if (!external) {
+    const history = JSON.parse(requests[0].message.split('\n').find(line => line.startsWith('[{')));
+    assert.ok(history.some(row => row.source === 'voice-user' && row.content === 'hello'));
+    assert.ok(history.some(row => row.source === 'voice-assistant' &&
+      row.content === '你好，实时语音已经连接。' && row.playbackStatus === 'ended'));
+  }
   await page.waitForFunction(() => window.voiceEvents.some(event => event.type === 'task.notification.delivered'), undefined, { timeout: 55000 });
   assert.equal(speech.filter(text => text === spokenReply).length, 1, 'Speak the answer once and preserve the full task reply on screen');
   if (!external) console.log('PASS: TTS received the forecast, temperature range and umbrella advice while chat retained the source.');
@@ -334,13 +343,21 @@ try {
   assert.ok(cancelledResponses.includes(heldResponse), 'Text cancels provider speech generation');
   assert.deepEqual(stoppedTasks, [], 'Interrupting speech does not stop Being tasks');
   assert.equal(requests.length, 2); assert.ok(requests[1].message.startsWith('文字打断'));
+  let forecast;
   if (!external) {
     assert.deepEqual(receipt.request().postDataJSON(), requests[1]);
     assert.equal(await receipt.text(), await page.evaluate(() => window.textResult));
     assert.ok(requests[1].message.includes('[客户端语音会话背景]'));
     assert.ok(requests[1].message.includes('收到你的问题：方案代号是青石。'));
     assert.ok(!requests[1].message.includes('临时转写'));
-    await page.waitForFunction(() => window.voiceEvents.some(event => event.type === 'response.started' && event.origin === 'text'));
+    const { messages } = JSON.parse(requests[1].message.split('\n').at(-2));
+    forecast = messages.find(row => row.source === 'agent-result');
+    assert.equal(forecast?.content, taskReply);
+    assert.equal(forecast.spokenText, spokenReply);
+    assert.equal(forecast.playbackStatus, 'ended');
+    assert.ok(forecast.replyId);
+    await page.waitForFunction(() => window.activeAudio.size > 0 && window.voiceEvents.some(event =>
+      event.type === 'response.done' && event.origin === 'text'));
     assert.deepEqual(textUpdates.map(items => items.map(item => [item.role, item.content[0].text])),
       [[['user', '文字打断'], ['assistant', '任务已经由 Being 完成。']]]);
     console.log('PASS: Network matches upstream and both voice and text carry the other turn on the same call.');
@@ -362,6 +379,12 @@ try {
     assert.equal(review.scene_id, 'fixture-scene');
     assert.ok(review.message.includes('hello') && review.message.includes('你好，实时语音已经连接。'));
     assert.ok(!review.message.includes('临时转写'));
+    const transcript = JSON.parse(review.message.split('\n').at(-1));
+    assert.equal(transcript.filter(row => row.source === 'text-user' && row.content === '文字打断').length, 1);
+    assert.ok(transcript.some(row => row.source === 'agent-result' && row.replyId === forecast.replyId &&
+      row.content === spokenReply && row.playbackStatus === 'ended'));
+    assert.ok(transcript.some(row => row.source === 'text-being' &&
+      row.content === '任务已经由 Being 完成。' && row.playbackStatus === 'cancelled'));
     console.log('PASS: Hanging up sends both sides of the call to the original Being for memory review.');
     const offset = await page.evaluate(() => window.voiceEvents.length);
     await page.getByRole('button', { name: '开启语音通话' }).click();

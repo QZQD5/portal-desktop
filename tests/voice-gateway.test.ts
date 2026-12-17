@@ -304,7 +304,8 @@ it('keeps the opening profile on the same Sophon call, syncs the typed exchange 
   const storage = secretStorage();
   const store = new NativeHistory(opts.directory, connection.endpoint, [scene]);
   const scope = createHash('sha256').update(connection.token).digest('hex') + ':';
-  const memory = { role: '阅读搭档', user_address: '阿远', speaking_style: '简洁', preferences: [], agreements: [] };
+  const memory = { role: '阅读搭档', user_address: '阿远', relationship: '同事', speaking_style: '简洁',
+    preferences: ['开场偏好'], agreements: ['旧约定'] };
   store.set('voice-speaker', { ...DEFAULT_VOICE_PREFERENCES, provider: 'sophon' });
   store.set(scope + 'sophon-api-key', storage.encryptString(sophonKey).toString('base64'));
   store.set(scope + 'voice-opening-memory', storage.encryptString(JSON.stringify({ at: Date.now(), memory })).toString('base64'));
@@ -314,13 +315,28 @@ it('keeps the opening profile on the same Sophon call, syncs the typed exchange 
   try {
     await gateway.start();
     expect(updates).toMatchObject([{ being_name: '清河', being_memory: memory }]);
+    const opening = gateway.voiceContext(connection.endpoint, scene.scene_id)!.suffix;
+    expect(opening).toContain('当前正在语音通话');
+    expect(opening).toContain('"user_address":"阿远"');
+    expect(opening).toContain('"relationship":"同事"');
+    expect(opening).not.toMatch(/开场偏好|旧约定/);
     const response = await gateway.fetchChat(connection.endpoint + '/api/chat/stream', {
       method: 'POST', body: JSON.stringify({ message: question, ...scene }),
     });
     expect(await response.text()).toContain(JSON.stringify(answer));
     await vi.waitFor(() => expect(events.some(event => event.type === 'response.done')).toBe(true));
     const reply = events.find(event => event.type === 'response.done')!;
+    gateway.send({ type: 'playback.started', responseId: reply.responseId });
+    const playing = gateway.voiceContext(connection.endpoint, scene.scene_id)!;
+    expect(playing.suffix).toContain('"playbackStatus":"started"');
+    expect(playing.seqs).toEqual([]);
     gateway.send({ type: 'playback.ended', responseId: reply.responseId });
+    const played = gateway.voiceContext(connection.endpoint, scene.scene_id)!;
+    expect(played.suffix).not.toContain('opening_profile');
+    expect(JSON.parse(played.suffix.split('\n').at(-2)!).messages).toMatchObject([{
+      source: 'text-being', content: answer, spokenText: summary, speechSource: 'being-summary',
+      replyId: 'text:' + played.seqs[0], playbackStatus: 'ended',
+    }]);
     expect(updates).toHaveLength(2);
     expect(updates[1]).toMatchObject({ being_name: '清河', being_memory: memory, recent_messages: [
       { role: 'user', content: question }, { role: 'assistant', content: answer.slice(0, 400) },
@@ -565,6 +581,7 @@ it('sends a scene’s tracked task at dial time and its subsequent Being result 
     expect(openings[0]).toContain('核对库存');
     finishTask();
     await vi.waitFor(() => expect(updates.some(text => text.includes('job-in-original-scene') && text.includes('completed'))).toBe(true));
+    await vi.waitFor(() => expect(updates.filter(text => text.includes('核对完成'))).toHaveLength(1));
     gateway.disconnect();
     selected = { ...scene, scene_id: 'other-scene' };
     await gateway.start();

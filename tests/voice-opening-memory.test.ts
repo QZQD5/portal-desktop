@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { exportOpeningMemory } from '../desktop/main/voice/opening-memory';
 
 const profile = {
-  role: '阅读伙伴', user_address: '阿远', speaking_style: '简短', preferences: ['先说结论'], agreements: [],
+  role: '阅读伙伴', user_address: '阿远', relationship: '朋友', speaking_style: '简短', preferences: ['先说结论'], agreements: [],
 };
 const frame = (event: string, data: object) => 'event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n';
 const content = (text: string) => frame('content_block_delta', { delta: { text } });
@@ -34,12 +34,23 @@ it('takes only the confirmed export for its own scene and request, across UTF-8 
       content(value.slice(0, 23)) + content(value.slice(23)) + end;
   });
   expect(await exportOpeningMemory(request, signal)).toEqual(profile);
+  const { message } = JSON.parse(String(request.mock.calls[1][1].body));
+  expect(message).toContain('「语音资料」');
+  expect(message).toContain('"relationship":""');
+  expect(message).toContain('只读取');
+  expect(message).toContain('已清空的字段保持为空');
+  expect(message).not.toMatch(/豆包|Sophon/);
 });
 
 it('accepts an explicitly empty current profile after the user forgets their preferences', async () => {
-  const empty = { role: '', user_address: '', speaking_style: '', preferences: [], agreements: [] };
+  const empty = { role: '', user_address: '', relationship: '', speaking_style: '', preferences: [], agreements: [] };
   expect(await exportOpeningMemory(fixture(id => content(JSON.stringify({ ...empty, export_id: id })) + end), signal))
     .toEqual(empty);
+});
+
+it.each(['密钥 123', ['朋友']])('rejects an invalid relationship field %j', async relationship => {
+  const request = fixture(id => content(JSON.stringify({ ...profile, relationship, export_id: id })) + end);
+  expect(await exportOpeningMemory(request, signal)).toBeUndefined();
 });
 
 it.each(['wrong ID', 'missing stop', 'provider error', 'sensitive data', 'incomplete schema'])(

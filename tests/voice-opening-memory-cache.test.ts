@@ -5,9 +5,9 @@ import { exportOpeningMemory, type OpeningMemory } from '../desktop/main/voice/o
 vi.mock('../desktop/main/voice/opening-memory', () => ({ exportOpeningMemory: vi.fn() }));
 const exportMemory = vi.mocked(exportOpeningMemory);
 const profile: OpeningMemory = {
-  role: '阅读伙伴', user_address: '旧称呼', speaking_style: '', preferences: [], agreements: [],
+  role: '阅读伙伴', user_address: '旧称呼', relationship: '朋友', speaking_style: '', preferences: [], agreements: [],
 };
-const forgotten = { ...profile, user_address: '' };
+const forgotten = { ...profile, user_address: '', relationship: '' };
 
 function fixture(hasKeyring = true) {
   const state = new Map<string, unknown>();
@@ -103,7 +103,8 @@ it('keeps the snapshot in memory when the OS keyring is unavailable', async () =
 });
 
 it('renews a forgotten preference while the app stays open without another dial', async () => {
-  const cache = new VoiceOpeningMemory(fixture());
+  const options = fixture();
+  const cache = new VoiceOpeningMemory(options);
   exportMemory.mockResolvedValueOnce(profile).mockResolvedValueOnce(forgotten);
   try {
     cache.schedule(0);
@@ -113,6 +114,8 @@ it('renews a forgotten preference while the app stays open without another dial'
     expect(cache.current()).toEqual(forgotten);
     expect(exportMemory).toHaveBeenCalledTimes(2);
   } finally { cache.dispose(); }
+  const restored = new VoiceOpeningMemory(options);
+  try { expect(restored.current()).toEqual(forgotten); } finally { restored.dispose(); }
 });
 
 it('recovers after an offline preflight and a busy Heart without another user action', async () => {

@@ -3,11 +3,11 @@ import { existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { ChatScene } from '../../shared/types';
+import type { VoiceHistoryMessage } from '../../shared/voice';
 import { importLegacyVoiceState } from './legacy-voice-state';
 
-export interface ArchivedMessage {
-  role: string;
-  content: string;
+export interface ArchivedMessage extends VoiceHistoryMessage {
+  voiceKey?: string;
   scene_id: string;
   scene_label?: string;
   [key: string]: unknown;

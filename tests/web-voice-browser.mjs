@@ -147,6 +147,7 @@ try {
   const [review] = await afterCall;
   assert.match(review, /帮我总结/);
   assert.match(review, /好的，我来总结。/);
+  assert.match(review, /"source":"voice-assistant"/);
   assert.deepEqual(await frame.locator("body").evaluate(() => window.fixtureMicrophones.map(track => track.readyState)),
     ["ended", "ended"], "Cancelling dictation and leaving chat stop both microphone tracks");
   await page.getByRole("navigation", { name: "底部导航", exact: true }).getByRole("button", { name: "对话" }).click();
@@ -199,7 +200,7 @@ try {
   seeded = [];
   await frame.getByRole("button", { name: "开启语音通话" }).click();
   await frame.getByRole("button", { name: "暂停收音" }).waitFor();
-  assert.deepEqual(seeded, [["user", "帮我总结"], ["assistant","好的，我来总结。"]]);
+  assert.deepEqual(seeded, [["user", "帮我总结"], ["assistant","【实时接话】好的，我来总结。"]]);
   await frame.getByRole("button", { name: "结束语音通话" }).click();
   await waitForHangup();
   await input.fill("原有草稿");
@@ -238,7 +239,8 @@ try {
     const value = localStorage[key], group = JSON.parse(value);
     group.active = "fixture-other-scene";
     group.scope = "current";
-    group.scenes.push({ scene_id: group.active, scene_meta: { client:"town-web", scene_label:"另一场景" } });
+    // Web always opens the first (main) scene on reload.
+    group.scenes.unshift({ scene_id: group.active, scene_meta: { client:"town-web", scene_label:"另一场景" } });
     localStorage[key] = JSON.stringify(group);
     return { key, value };
   });
