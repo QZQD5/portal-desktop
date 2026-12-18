@@ -256,3 +256,51 @@ test('an old batch timer cannot bypass the reserve being rebuilt after an underr
   assert.deepEqual(queue.responseIds(), [])
 })
 
+test('adaptive playback uses available PCM at low water and protects later replies after a real gap', () => {
+  const flushed = [], timers = new Set()
+  const queue = createPcmPlaybackQueue({
+    remote: true, adaptive: true, onFlush: items => flushed.push(...items),
+    schedule: callback => { timers.add(callback); return callback },
+    cancel: timer => timers.delete(timer),
+  })
+  const push = (ms, ahead = 0) => queue.push({
+    samples: new Float32Array(ms), sampleRate: 1000, responseId: 'r', duration: ms / 1000,
+  }, { timelineAheadSeconds: ahead / 1000 })
+  push(160)
+  assert.equal(flushed.length, 1)
+  push(40, 140)
+  assert.equal(timers.size, 1)
+  push(40, 100)
+  assert.equal(timers.size, 0)
+  assert.equal(flushed[1].samples.length, 80)
+
+  push(40, 160)
+  push(40, -30)
+  assert.equal(timers.size, 0)
+  push(200, -50)
+  assert.equal(flushed.length, 2)
+  push(40, -60)
+  assert.equal(flushed[2].samples.length, 320)
+  queue.finish()
+  queue.reset()
+
+  // An interrupted attempt and a short reply cannot count as stable streaming.
+  push(160)
+  queue.reset()
+  assert.equal(flushed.length, 3)
+  push(80)
+  queue.finish()
+  queue.reset()
+  assert.equal(flushed[3].samples.length, 80)
+  for (const reserve of [400, 320, 240, 160, 160]) {
+    const count = flushed.length
+    push(reserve - 40)
+    assert.equal(flushed.length, count)
+    push(40)
+    assert.equal(flushed.at(-1).samples.length, reserve)
+    push(120, 140)
+    queue.finish()
+    queue.reset()
+  }
+})
+

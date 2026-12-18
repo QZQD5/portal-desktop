@@ -331,6 +331,79 @@
   }
 }
 
+.call[open][data-tasks='true'] {
+  grid-template-rows: 54px minmax(0, 1fr) 13% auto 114px;
+  .person {
+    padding-top: 0;
+    h2 {
+      font-size: 24px;
+    }
+  }
+  .portrait {
+    width: min(11dvh, 74px);
+    margin-bottom: 18px;
+    font-size: 38px;
+  }
+  .actions {
+    padding-bottom: 34px;
+  }
+}
+
+.tasks {
+  box-sizing: border-box;
+  margin: 0 22px 8px;
+  padding: 6px 14px;
+  max-height: 194px;
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #ffffff40 transparent;
+  border-radius: 16px;
+  background: rgb(255 255 255 / 7%);
+  font-size: 13px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  &:focus-visible {
+    outline: 2px solid var(--call-mint);
+    outline-offset: 2px;
+  }
+  ol {
+    padding: 0;
+    list-style: none;
+    margin: 0;
+  }
+  li {
+    display: grid;
+    align-items: center;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    column-gap: 10px;
+    min-height: 26px;
+  }
+  li + li {
+    border-top: 1px solid rgb(255 255 255 / 10%);
+  }
+  span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  strong {
+    color: var(--call-mint);
+    font-weight: 500;
+  }
+  [data-status='queued'] strong,
+  [data-status='cancelled'] strong {
+    color: rgb(241 251 255 / 76%);
+  }
+  p,
+  [data-status='failed'] strong,
+  [data-status='unconfirmed'] strong {
+    color: #ffca99;
+  }
+  p {
+    margin: 3px 0;
+  }
+}
+
 .mini {
   position: fixed;
   z-index: 90;
@@ -483,6 +556,52 @@
   }
   .call[open] {
     grid-template-rows: 42px minmax(0, 1fr) 18% 90px;
+  }
+}
+@media (max-height: 650px) {
+  .call[open][data-tasks='true'] {
+    grid-template-rows: 44px minmax(72px, 1fr) 14% minmax(0, auto) clamp(90px, 19.5dvh, 104px);
+    .person {
+      flex-flow: row wrap;
+      align-content: center;
+      gap: 4px 12px;
+      padding: 0 16px;
+      h2 {
+        max-width: calc(100% - 56px);
+        font-size: 21px;
+      }
+    }
+    .portrait {
+      width: 44px;
+      font-size: 20px;
+      margin-bottom: 0;
+    }
+    .status {
+      width: 100%;
+    }
+    .rings {
+      display: none;
+    }
+    .middle {
+      margin: 0 12px;
+      .subtitles {
+        font-size: 14px;
+        line-height: 1.5;
+      }
+    }
+    .tasks {
+      margin: 0 12px 6px;
+      padding: 3px 10px;
+      li {
+        min-height: clamp(20px, 4.4dvh, 26px);
+      }
+      p {
+        margin: 2px 0;
+      }
+    }
+    .actions {
+      padding-bottom: 28px;
+    }
   }
 }
 @media (prefers-reduced-motion: reduce) {

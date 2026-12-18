@@ -13,13 +13,14 @@ import { createMicrophoneCaptureLifecycle } from './microphone-capture.js';
 import { createPlaybackOutputFollow } from './playback-lifecycle.js';
 import { VoicePresentationStream } from './presentation';
 import { MicrophoneInputLevel } from './input-level';
-import { ActivityDetector } from './activity';
+import { ActivityDetector, type VoiceActivity } from './activity';
 import { createSophonAudio } from './sophon-audio';
 import type { CallTones } from './call-tones';
 
 interface Playback {
   sources: Map<AudioBufferSourceNode, number>;
   playedSeconds: number;
+  speechDuringPlayback?: true;
   resampler: ReturnType<typeof createStreamingResampler>;
   adjust?: ReturnType<typeof createSophonAudio>;
   done: boolean;
@@ -28,17 +29,15 @@ interface Playback {
 
 export class VoiceSession {
   private context?: AudioContext;
+  private replyGain?: GainNode;
+  private ducked = false;
   private capture?: ReturnType<typeof createMicrophoneCaptureLifecycle>;
   private flushMicrophone?: () => Promise<void>;
   private follow?: ReturnType<typeof createPlaybackOutputFollow>;
   private unsubscribe?: () => void;
   private playing = new Map<string, Playback>();
   private speaking = false;
-  // The local Gateway still delivers cloud audio with network jitter.
-  private queue = createPcmPlaybackQueue({
-    remote: true,
-    onFlush: (items) => items.forEach((item) => this.schedule(item)),
-  });
+  private queue: ReturnType<typeof createPcmPlaybackQueue>;
   private suppressed = new Set<string>();
   private nextTime = 0;
   private queuedBytes = 0;
@@ -58,6 +57,12 @@ export class VoiceSession {
     readonly mode?: 'dictation',
     private callTones?: CallTones,
   ) {
+    // The local Gateway still delivers cloud audio with network jitter.
+    this.queue = createPcmPlaybackQueue({
+      remote: true,
+      adaptive: !!callTones && !mode,
+      onFlush: (items) => items.forEach((item) => this.schedule(item)),
+    });
     this.presentation = new VoicePresentationStream(sceneId, (presentation) =>
       this.event({ type: 'desktop.presentation', presentation }),
     );
@@ -69,6 +74,10 @@ export class VoiceSession {
     this.context = new AudioContext();
     try {
       if (!this.mode) this.callTones?.ring(this.context);
+      if (!this.mode && this.callTones && this.api.localActivity) {
+        this.replyGain = this.context.createGain();
+        this.replyGain.connect(this.context.destination);
+      }
       // The provider may finish its handshake while the local audio runtime is still loading.
       let upstreamReady: VoiceEvent | undefined;
       this.unsubscribe = this.api.onEvent((event) => {
@@ -144,20 +153,65 @@ export class VoiceSession {
       resetActivity = true;
     let pausedForDelivery = false;
     let waitingFor = 'capture';
+    let backlog: { since: number; peak: number; reason: string; pausedAt?: number } | undefined;
     let delivery: Promise<void> | undefined;
+    const observe = (localActivity: VoiceActivity) => {
+      if (this.replyGain && this.ready) {
+        if (localActivity.started) {
+          this.event({ type: 'desktop.speech-started' });
+          // Measure only a local onset observed inside an audible segment.
+          // Queued buffers and gaps between chunks are not playback.
+          if (!pausedForDelivery && this.context?.state === 'running') {
+            const now = this.context.currentTime;
+            for (const item of this.playing.values()) {
+              for (const [source, at] of item.sources) {
+                if (at >= now) break;
+                if (now < at + source.buffer!.duration) {
+                  item.speechDuringPlayback = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        this.duckReplies(!pausedForDelivery && localActivity.speaking && this.playing.size > 0);
+      }
+    };
+    // Keep the unacknowledged packet in the five-second budget. Silero can
+    // process its successor while IPC is pending, but sends must stay ordered.
+    let inFlight = 0;
+    const prepare = () => {
+      const available = size - inFlight;
+      const length = Math.min(available - (available % 640), 4 * 640);
+      const batch = epoch;
+      const audio = pcmBase64(buffer.subarray(inFlight, inFlight + length));
+      const activity = this.detector
+        ?.analyze(audio, resetActivity)
+        .then((result) => {
+          if (!closed && batch === this.microphoneEpoch) observe(result);
+          return result;
+        })
+        .catch((error) => {
+          if (!closed && batch === this.microphoneEpoch) this.failMicrophone(error.message);
+        });
+      resetActivity = false;
+      return { batch, audio, length, activity };
+    };
+    let next: ReturnType<typeof prepare> | undefined;
+    const prepareAhead = () => {
+      if (!this.mode && this.detector && inFlight && !next && size - inFlight >= 640)
+        next = prepare();
+    };
     const drain = async () => {
       sending = true;
       while (!closed && epoch === this.microphoneEpoch && size >= 640) {
-        // A delayed IPC call can catch up without feeding a whole second to VAD in one event.
-        const length = Math.min(size - (size % 640), 4 * 640),
-          batch = epoch;
-        const audio = pcmBase64(buffer.subarray(0, length));
+        const { batch, audio, length, activity } = next ?? prepare();
+        next = undefined;
         waitingFor = 'voice-activity';
-        const localActivity = this.detector
-          ? await this.detector.analyze(audio, resetActivity)
-          : undefined;
+        const localActivity = activity ? await activity : undefined;
         if (closed || batch !== this.microphoneEpoch) continue;
-        resetActivity = false;
+        inFlight = length;
+        prepareAhead();
         const event = {
           type: 'input_audio_buffer.append',
           audio,
@@ -169,8 +223,10 @@ export class VoiceSession {
         while (sent === false && !closed && batch === this.microphoneEpoch) {
           waitingFor = 'send-refused';
           await new Promise((resolve) => setTimeout(resolve, 40));
-          if (!closed && batch === this.microphoneEpoch)
+          if (!closed && batch === this.microphoneEpoch) {
+            waitingFor = 'send-ack';
             sent = await this.api.send(event).catch(() => null);
+          }
         }
         if (closed || batch !== this.microphoneEpoch) continue;
         if (sent === null) {
@@ -179,6 +235,14 @@ export class VoiceSession {
         }
         buffer.copyWithin(0, length, size);
         size -= length;
+        inFlight = 0;
+      }
+      if (backlog && !closed && epoch === this.microphoneEpoch && size < 640) {
+        const now = performance.now();
+        console.info(
+          `[voice-input] Microphone delivery recovered, waitingFor=${backlog.reason} peakQueuedMs=${Math.round(backlog.peak / 16)} recoveryMs=${Math.round(now - backlog.since)} pausedMs=${Math.round(now - (backlog.pausedAt ?? now))}`,
+        );
+        backlog = undefined;
       }
       if (pausedForDelivery && !size && !closed && epoch === this.microphoneEpoch) {
         pausedForDelivery = false;
@@ -194,7 +258,6 @@ export class VoiceSession {
       closed = true;
       size = 0;
       if (this.flushMicrophone === flush) this.flushMicrophone = undefined;
-      this.resetInputLevel();
       media.getTracks().forEach((track) => track.stop());
       source?.disconnect();
       processor?.close();
@@ -224,6 +287,9 @@ export class VoiceSession {
           if (epoch !== this.microphoneEpoch) {
             epoch = this.microphoneEpoch;
             size = 0;
+            inFlight = 0;
+            next = undefined;
+            backlog = undefined;
             resetActivity = true;
             resampler.reset();
             if (pausedForDelivery) {
@@ -234,6 +300,14 @@ export class VoiceSession {
           if (pausedForDelivery) return;
           this.inputLevel.add(samples);
           const chunk = resampler.process(samples, context.sampleRate, 16000);
+          const queued = Math.min(buffer.length, size + chunk.length);
+          if (queued >= 16000) {
+            backlog ??= { since: performance.now(), peak: queued, reason: waitingFor };
+            if (queued > backlog.peak) {
+              backlog.peak = queued;
+              backlog.reason = waitingFor;
+            }
+          }
           if (size + chunk.length > buffer.length) {
             console.warn(
               `[voice-input] Microphone buffer full, queuedMs=${Math.round(size / 16)} waitingFor=${waitingFor}`,
@@ -245,12 +319,14 @@ export class VoiceSession {
             buffer.set(chunk.subarray(0, buffer.length - size), size);
             size = buffer.length;
             pausedForDelivery = true;
+            if (backlog) backlog.pausedAt = performance.now();
             this.resetInputLevel();
             this.event({ type: 'desktop.microphone', state: 'backpressure' });
           } else {
             buffer.set(chunk, size);
             size += chunk.length;
           }
+          prepareAhead();
           if (!sending && size >= 640)
             delivery = drain().catch((error) => {
               if (!closed) this.failMicrophone(error.message);
@@ -275,13 +351,26 @@ export class VoiceSession {
   private resetInputLevel() {
     this.inputLevel.reset();
     this.publishInputLevel(0);
+    this.duckReplies(false);
   }
-  private receipt(type: string, responseId: string, playedSeconds?: number, reason?: string) {
+  // Leave the reply running through short acknowledgements. Only the realtime session
+  // decides whether to interrupt it, so playback progress and captions stay in sync.
+  private duckReplies(active: boolean) {
+    if (!this.replyGain || !this.context || active === this.ducked) return;
+    this.ducked = active;
+    const now = this.context.currentTime;
+    const { gain } = this.replyGain;
+    gain.cancelAndHoldAtTime(now);
+    gain.linearRampToValueAtTime(active ? 0.4 : 1, now + (active ? 0.04 : 0.12));
+  }
+  private receipt(type: string, responseId: string, item?: Playback, reason?: string) {
+    const playedMs = item && Math.round(item.playedSeconds * 1000);
     void this.api
       .send({
         type,
         responseId,
-        ...(playedSeconds !== undefined && { playedMs: Math.round(playedSeconds * 1000) }),
+        ...(playedMs !== undefined && { playedMs }),
+        ...(playedMs && item?.speechDuringPlayback && { speechDuringPlayback: true }),
         ...(reason && { reason }),
       })
       .catch(() => {});
@@ -299,8 +388,9 @@ export class VoiceSession {
   private finish(id: string, item: Playback) {
     if (this.playing.get(id) !== item || !item.done || item.sources.size) return;
     this.playing.delete(id);
-    this.receipt('playback.ended', id, item.playedSeconds);
+    this.receipt('playback.ended', id, item);
     if (!this.playing.size) {
+      this.duckReplies(false);
       this.publishPlayback(false);
       this.queue.reset();
     }
@@ -317,6 +407,7 @@ export class VoiceSession {
     if (!samples.length) return;
     let item = this.playing.get(id);
     if (!item) {
+      this.callTones?.cancel();
       item = {
         sources: new Map(),
         playedSeconds: 0,
@@ -368,7 +459,7 @@ export class VoiceSession {
     buffer.copyToChannel(Float32Array.from(samples), 0);
     const source = context.createBufferSource();
     source.buffer = buffer;
-    source.connect(context.destination);
+    source.connect(this.replyGain ?? context.destination);
     const at = Math.max(this.nextTime, context.currentTime + audioSchedulingLeadSeconds());
     this.nextTime = at + buffer.duration;
     this.presentation.audio(id, at, buffer.duration);
@@ -428,6 +519,7 @@ export class VoiceSession {
     const items = [...this.playing];
     const now = this.context?.currentTime ?? 0;
     this.playing.clear();
+    this.duckReplies(false);
     this.publishPlayback(false);
     this.nextTime = 0;
     this.queuedBytes = 0;
@@ -439,7 +531,7 @@ export class VoiceSession {
         source.stop();
         source.disconnect();
       }
-      this.receipt('playback.cancelled', id, item.playedSeconds, reason);
+      this.receipt('playback.cancelled', id, item, reason);
     }
     while (this.suppressed.size > 256)
       this.suppressed.delete(this.suppressed.values().next().value!);
@@ -496,6 +588,8 @@ export class VoiceSession {
     this.unsubscribe = undefined;
     const context = this.context;
     this.context = undefined;
+    this.replyGain?.disconnect();
+    this.replyGain = undefined;
     this.callTones?.cancel();
     const close =
       connected && hangUp && this.callTones

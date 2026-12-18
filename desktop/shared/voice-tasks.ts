@@ -3,6 +3,7 @@ import { marked, type Token, type Tokens } from 'marked';
 import { ChatEventDecoder } from './chat-sse';
 import type { ChatScene } from './chat/scenes';
 import {
+  maxImmediateTasks,
   voiceContextGuide,
   voiceHistorySnapshot,
   voiceProfileGuide,
@@ -15,6 +16,14 @@ import {
   type VoiceWorkEntry,
 } from './voice';
 import { voiceToolCatalog, type VoiceToolCall } from './voice-realtime';
+import { voiceFailure, voiceFailureReply } from './voice-failure';
+import {
+  isReadOnlyVoiceQuery,
+  isTaskCorrection,
+  isTaskStatusQuestion,
+  isVagueTaskCorrection,
+  progressTarget,
+} from './voice-dispatch';
 import {
   nextOccurrence,
   sensitiveVoiceText,
@@ -33,9 +42,19 @@ import {
 } from './subagent-receipts';
 
 type TaskStatus =
-  'scheduled' | 'queued' | 'running' | 'delegated' | 'completed' | 'cancelled' | 'failed';
+  | 'scheduled'
+  | 'queued'
+  | 'submitting'
+  | 'accepted'
+  | 'running'
+  | 'delegated'
+  | 'completed'
+  | 'cancelled'
+  | 'failed'
+  | 'unconfirmed';
 interface Task {
   id: string;
+  taskNumber?: number;
   turnId: string;
   scene: ChatScene;
   objective: string;
@@ -49,7 +68,11 @@ interface Task {
   startedAt?: number;
   completedAt?: number;
   streamId?: string;
+  // The first event of an appended task follows this server-supplied cursor.
+  streamAfter?: number;
   submitted?: boolean;
+  retryRead?: boolean;
+  readRetried?: true;
   notificationStatus?: 'queued' | 'pending' | 'interrupted' | 'delivered';
   result: string;
   error?: string;
@@ -61,10 +84,20 @@ interface Task {
   callbackStreamId?: string;
 }
 interface Options {
+  /** All scenes of a desktop Being share a single foreground stream. */
+  runExclusive?(work: () => Promise<void>): Promise<void>;
+  textInFlight?(): boolean;
   scene(): ChatScene;
   request(route: string, init: RequestInit): Promise<Response>;
   emit(event: VoiceEvent): void;
-  speak(text: string, ids: string[], speechSource?: VoiceCallTranscriptRow['speechSource']): void;
+  onTiming?(phase: string, turnId: string): void;
+  onWait?(turnId: string, text: string): void;
+  speak(
+    text: string,
+    ids: string[],
+    speechSource?: VoiceCallTranscriptRow['speechSource'],
+    delivery?: { turnId: string },
+  ): void;
   load?(): unknown;
   save?(tasks: readonly Task[]): void;
   read?(key: string): unknown;
@@ -75,6 +108,7 @@ interface Options {
   onMemoryChange?(phase: 'pending' | 'settled'): void;
   history?(): readonly VoiceHistoryMessage[];
   playbackEvents?(): VoiceAttribution[] | undefined;
+  callSpeech?(turnId: string): VoiceCallTranscriptRow[] | undefined;
   profile?(): VoiceProfile | undefined;
   onHistoryAccepted?(handoff: VoiceHandoff): void;
   /** Desktop chat already discovers callback streams. Browsers poll while a child is outstanding. */
@@ -99,7 +133,8 @@ const names = new Set([
   'get_agent_task_status',
   'get_current_time',
 ]);
-const open = (task: Task) => task.status === 'queued' || task.status === 'running';
+const open = (task: Task) =>
+  task.status === 'queued' || task.status === 'submitting' || task.status === 'running';
 const pending = (task: Task) =>
   open(task) || task.status === 'scheduled' || task.status === 'delegated';
 const fail = (message: string) => ({ status: 'error', message });
@@ -107,6 +142,25 @@ const textTarget = (text: { stream_id: string; order?: number }) =>
   'text:' + (text.order ?? '') + ':' + text.stream_id;
 
 const summaryTarget = 120;
+const progressEvents = new Set([
+  'meta',
+  'tool_use',
+  'tool_result',
+  'thinking',
+  'reasoning',
+  'content_block_delta',
+  'message_stop',
+]);
+// A rejected request is distinct from a lost response. Only a rejection can
+// qualify a read-only query for a single retry of the original task.
+class ServiceRejection extends Error {
+  constructor(
+    message: string,
+    readonly status?: number,
+  ) {
+    super(message);
+  }
+}
 
 // Keep the answer and its units. Links, code blocks and formatting belong to the chat bubble.
 function spokenMarkdown(tokens: Token[] = []): string {
@@ -161,6 +215,8 @@ export function voiceReply(
   text: string,
   failed = false,
 ): { text: string; speechSource?: VoiceCallTranscriptRow['speechSource'] } {
+  const failure = failed ? voiceFailure(text) : voiceFailureReply(text);
+  if (failure) return { text: failure.text, speechSource: 'client' };
   if (sensitiveVoiceText.test(text)) return { text: t('sensitiveReply'), speechSource: 'client' };
   // GFM would treat two temperature ranges on the same line as strikethrough.
   // i18n-ignore: Pronunciation of numeric ranges in Chinese speech.
@@ -188,8 +244,6 @@ export function voiceReply(
     .join('\n')
     .replace(/(?<![。！？!?，,：:；;])\n/g, '。')
     .replace(/\n/g, '');
-  if (failed && (!body || body.length > summaryTarget))
-    return { text: t('failureDetails'), speechSource: 'client' };
   if (!body) return { text: t('cannotRead'), speechSource: 'client' };
   if (body.length <= summaryTarget * 2) return { text: body };
   // Prefer complete sentences even when the service omitted the summary.
@@ -205,6 +259,17 @@ export function voiceReply(
 
 export function voiceReplyText(text: string, failed = false) {
   return voiceReply(text, failed).text;
+}
+
+function taskFailureText(task: Task) {
+  const failure = voiceFailure(task.error);
+  if (
+    task.readRetried &&
+    task.status === 'failed' &&
+    (failure.kind === 'connection' || failure.kind === 'busy')
+  )
+    return t('voiceReadFailedAgain');
+  return failure.text;
 }
 
 function taskProgress(task: Task) {
@@ -244,6 +309,9 @@ export class VoiceTasks {
   private memoryTimer?: ReturnType<typeof setTimeout>;
   private lifetime = new AbortController();
   private listening = false;
+  private waitNotice?: ReturnType<typeof setTimeout>;
+  private recentTaskMs?: number;
+  private controls = new Map<string, { signature: string; receipt: Promise<unknown> }>();
   private timer?: ReturnType<typeof setTimeout>;
   private callbackTimer?: ReturnType<typeof setTimeout>;
   private cancellations = new Map<
@@ -251,6 +319,9 @@ export class VoiceTasks {
     Promise<{ status: string; message?: string; task_id?: string }>
   >();
   private reading?: { id: string; reader: ReadableStreamDefaultReader<Uint8Array> };
+  // One scene runs one stream at a time. Only previews are rate-limited.
+  private nextThoughtAt = 0;
+  private preview?: { task: Task; timer: ReturnType<typeof setTimeout> };
   constructor(private options: Options) {
     this.tools = voiceToolCatalog.filter(
       (tool) =>
@@ -282,11 +353,16 @@ export class VoiceTasks {
   }
   private changed(task: Task, type: string) {
     if (this.lifetime.signal.aborted) return;
+    if (this.preview?.task === task && (!open(task) || task.status === 'queued')) {
+      clearTimeout(this.preview.timer);
+      this.preview = undefined;
+    }
     this.options.save?.(this.tasks);
+    const settled = !pending(task) && type === 'task.' + task.status;
+    if (settled && task.turnId && !task.schedule) this.options.onTiming?.(type, task.turnId);
     if (task.writesMemory) {
-      if (type === 'task.accepted') this.options.onMemoryChange?.('pending');
-      else if (!pending(task) && type === 'task.' + task.status)
-        this.options.onMemoryChange?.('settled');
+      if (type === 'task.queued') this.options.onMemoryChange?.('pending');
+      else if (settled) this.options.onMemoryChange?.('settled');
     }
     this.options.onTask?.(task);
     if (this.listening) this.options.emit({ type, task: { ...task } });
@@ -299,6 +375,8 @@ export class VoiceTasks {
   }
   suspend() {
     this.listening = false;
+    clearTimeout(this.waitNotice);
+    this.controls.clear();
     this.interruptPendingAnnouncements();
   }
   private interruptPendingAnnouncements() {
@@ -310,6 +388,8 @@ export class VoiceTasks {
   }
   dispose() {
     this.suspend();
+    clearTimeout(this.preview?.timer);
+    this.preview = undefined;
     clearTimeout(this.timer);
     clearTimeout(this.callbackTimer);
     clearTimeout(this.memoryTimer);
@@ -361,11 +441,16 @@ export class VoiceTasks {
       this.tasks.some((task) => task.writesMemory && pending(task))
     );
   }
+  private serialize(work: () => Promise<void>) {
+    this.queue = this.queue.then(() =>
+      this.options.runExclusive ? this.options.runExclusive(work) : work(),
+    );
+  }
   private queueCallMemory() {
     if (this.memoryScheduled || this.lifetime.signal.aborted || !this.pendingCalls.length) return;
     clearTimeout(this.memoryTimer);
     this.memoryScheduled = true;
-    this.queue = this.queue.then(async () => {
+    this.serialize(async () => {
       const call = this.pendingCalls[0];
       let retryDelay = 0;
       try {
@@ -377,7 +462,7 @@ export class VoiceTasks {
         retryDelay = 30_000;
         const active = await this.active();
         if (this.lifetime.signal.aborted) return;
-        if (active && !active.finished) {
+        if ((active && !active.finished) || this.options.textInFlight?.()) {
           retryDelay = 1_000;
           return;
         }
@@ -440,6 +525,7 @@ export class VoiceTasks {
                 }
               },
             }),
+            { signal: AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(60_000)]) },
           );
           if (failed || !stopped) this.options.onCallMemoryError?.(call.id, t('memoryResult'));
         } else {
@@ -500,14 +586,27 @@ export class VoiceTasks {
   }
   private announce(task: Task) {
     if (!this.listening || task.notificationStatus !== 'queued') return;
-    const failed = task.status === 'failed';
-    const text = failed ? task.error || t('failure') : task.result;
+    const failed =
+      task.status === 'failed' || task.status === 'unconfirmed' || task.status === 'accepted';
     const speech =
-      task.schedule?.type === 'reminder'
-        ? { text, speechSource: 'client' as const }
-        : voiceReply(text, failed);
-    const source = failed ? 'client' : speech.speechSource;
-    if (source) this.options.speak(speech.text, [task.id], source);
+      failed || task.schedule?.type === 'reminder'
+        ? { text: failed ? taskFailureText(task) : task.result, speechSource: 'client' as const }
+        : voiceReply(task.result);
+    const source = speech.speechSource;
+    // Only routine results can wait for a conversational pause. A question needs a reply.
+    if (
+      this.options.callbackHost &&
+      task.status === 'completed' &&
+      task.turnId &&
+      !task.schedule &&
+      !task.writesMemory &&
+      source !== 'client' &&
+      !/[?？]|请[你您]?(?:确认|选择|补充|提供|回复|授权)|\bplease (?:confirm|choose|provide|reply|authorize)\b/i.test(
+        speech.text,
+      )
+    )
+      this.options.speak(speech.text, [task.id], source, { turnId: task.turnId });
+    else if (source) this.options.speak(speech.text, [task.id], source);
     else this.options.speak(speech.text, [task.id]);
   }
   childStates(): Record<string, string> {
@@ -517,6 +616,8 @@ export class VoiceTasks {
     const task = this.tasks.find((task) => task.streamId === streamId);
     if (!task) return false;
     if (text) {
+      task.retryRead = false;
+      delete task.readRetried;
       task.latestInput = text.slice(0, 160);
       this.changed(task, 'task.updated');
     }
@@ -529,16 +630,44 @@ export class VoiceTasks {
       .sort((a, b) => (b.completedAt ?? b.createdAt) - (a.completedAt ?? a.createdAt))
       .slice(0, 2);
   }
+  private position(task: Task) {
+    const queued = task.status === 'queued' && this.tasks.filter((row) => row.status === 'queued');
+    return {
+      ...(task.taskNumber && { task_number: task.taskNumber }),
+      ...(queued && { queue_position: queued.indexOf(task) + 1 }),
+    };
+  }
+  private currentBatch() {
+    const start = this.tasks.findLastIndex((task) => task.taskNumber === 1);
+    return start < 0 ? [] : this.tasks.slice(start).filter((task) => task.taskNumber);
+  }
   taskContext() {
     const active = this.tasks.filter(pending).reverse();
     const inFlight = (task: Task) => task.status === 'running' || task.status === 'delegated';
-    active.sort((a, b) => Number(inFlight(b)) - Number(inFlight(a)));
-    return [...active.slice(0, 4), ...this.recentFinished()].map((task) => ({
+    active.sort(
+      (a, b) =>
+        Number(!!a.schedule) - Number(!!b.schedule) ||
+        Number(inFlight(b)) - Number(inFlight(a)) ||
+        (a.status === 'queued' && b.status === 'queued'
+          ? (a.taskNumber ?? 0) - (b.taskNumber ?? 0)
+          : 0),
+    );
+    const batch = this.currentBatch();
+    const recent =
+      batch.length > 1
+        ? batch
+            .filter((task) => !pending(task))
+            .slice(-maxImmediateTasks)
+            .reverse()
+        : this.recentFinished().filter((task) => !task.taskNumber || batch.includes(task));
+    return [...active.slice(0, maxImmediateTasks), ...recent].map((task) => ({
       id: task.id,
+      ...this.position(task),
       objective: sensitiveVoiceText.test(task.objective)
         ? t('sensitiveTask')
         : task.objective.slice(0, 160),
-      ...(task.latestInput && { latest_input: task.latestInput }),
+      ...(task.latestInput &&
+        !sensitiveVoiceText.test(task.latestInput) && { latest_input: task.latestInput }),
       status: task.status,
       progress: taskProgress(task),
     }));
@@ -588,7 +717,11 @@ export class VoiceTasks {
     task.callbackStreamId = streamId;
     task.completedAt = Date.now();
     task.result = task.status === 'completed' ? text.trim() || t('completed') : '';
-    if (task.status === 'failed') task.error = text.trim() || t('childFailed');
+    if (task.status === 'completed' && voiceFailureReply(task.result)) {
+      task.status = 'failed';
+      task.error = task.result;
+      task.result = '';
+    } else if (task.status === 'failed') task.error = text.trim() || t('childFailed');
     if (task.status !== 'cancelled') task.notificationStatus = 'queued';
     this.changed(task, 'task.' + task.status);
     this.announce(task);
@@ -639,6 +772,26 @@ export class VoiceTasks {
   async run(call: VoiceToolCall): Promise<unknown> {
     if (this.lifetime.signal.aborted) return fail(t('switched'));
     const { name, args } = call;
+    if (
+      this.options.callbackHost &&
+      name !== 'get_agent_task_status' &&
+      name !== 'get_current_time'
+    ) {
+      // Providers sometimes turn a follow-up into a new request. The confirmed
+      // utterance limits what can be executed even when tool arguments disagree.
+      if (isTaskStatusQuestion(call.transcript)) return fail(t('voiceCheckProgress'));
+      if (
+        name !== 'spawn_thinking' &&
+        isReadOnlyVoiceQuery(call.transcript, !!call.targets?.length)
+      )
+        return fail(t('unconfirmed'));
+      if (isTaskCorrection(call.transcript)) {
+        const scope = call.targets ?? this.cancellableIds();
+        if (scope.length > 1) return fail(t('whichTask'));
+        if (isVagueTaskCorrection(call.transcript)) return fail(t('needChange'));
+        if (name !== 'update_agent_task' || !scope.length) return fail(t('selectTask'));
+      }
+    }
     if (name === 'get_current_time')
       return {
         status: 'ok',
@@ -718,6 +871,28 @@ export class VoiceTasks {
       name === 'cancel_agent_task' || name === 'update_agent_task'
         ? new Set(call.targets ?? this.cancellableIds())
         : undefined;
+    if (!scope || !this.options.callbackHost) return this.taskRequest(call, scope);
+
+    // A provider can repeat a tool under a different call ID. A second model
+    // paraphrase is not a second spoken instruction to change or stop work.
+    const signature = JSON.stringify([
+      name,
+      args.task_id,
+      args.stream_id,
+      args.series_id,
+      args.all,
+      args.objective,
+    ]);
+    const control = this.controls.get(call.turnId);
+    if (control) return control.signature === signature ? control.receipt : fail(t('oneScope'));
+    const receipt = this.taskRequest(call, scope);
+    this.controls.set(call.turnId, { signature, receipt });
+    if (this.controls.size > 32) this.controls.delete(this.controls.keys().next().value!);
+    return receipt;
+  }
+  private async taskRequest(call: VoiceToolCall, scope?: Set<string>): Promise<unknown> {
+    if (this.lifetime.signal.aborted) return fail(t('switched'));
+    const { name, args } = call;
     const text = this.options.textWork?.();
     const textWork =
       text?.scene_id === this.options.scene().scene_id &&
@@ -739,21 +914,47 @@ export class VoiceTasks {
               : pending(task),
       );
     if (name === 'get_agent_task_status') {
+      const overview = this.options.callbackHost && progressTarget(call.transcript) === 'all';
       const recent =
         !args.task_id && !args.series_id && !args.stream_id && !args.list_all
           ? this.recentFinished().slice(0, 1)
           : [];
+      let visible = [...targets, ...recent].slice(-32);
+      if (overview) {
+        const active = targets.filter((task) => !task.schedule);
+        const done = this.currentBatch()
+          .filter((task) => !pending(task))
+          .reverse();
+        visible = [...active, ...done]
+          .slice(0, maxImmediateTasks)
+          .sort((a, b) => (a.taskNumber ?? 0) - (b.taskNumber ?? 0));
+      }
+      const uncertain = visible.find(
+        (task) => task.status === 'accepted' || task.status === 'unconfirmed',
+      );
+      if (uncertain) await this.checkReceipt(uncertain);
       return {
         active_count: targets.filter(pending).length + Number(!!textWork),
         textWork,
         queued_count: targets.filter((task) => task.status === 'queued').length,
-        tasks: [...targets, ...recent].slice(-32).map((task) => ({
+        tasks: visible.map((task) => ({
           id: task.id,
+          ...this.position(task),
           objective: sensitiveVoiceText.test(task.objective) ? t('sensitiveTask') : task.objective,
-          ...(task.latestInput && { latest_input: task.latestInput }),
-          result: task.result,
+          ...(task.latestInput &&
+            !sensitiveVoiceText.test(task.latestInput) && { latest_input: task.latestInput }),
+          result: overview
+            ? ''
+            : sensitiveVoiceText.test(task.result)
+              ? t('sensitiveReply')
+              : (voiceFailureReply(task.result)?.text ?? task.result),
           result_is_final: task.status === 'completed',
-          error: task.error,
+          ...(!overview &&
+            task.status === 'completed' &&
+            task.result.trim() && {
+              spoken_result: voiceReplyText(task.result),
+            }),
+          error: task.error ? taskFailureText(task) : undefined,
           status: task.status,
           progress: taskProgress(task),
           series_id: task.schedule?.seriesId,
@@ -761,14 +962,24 @@ export class VoiceTasks {
         })),
       };
     }
-    // A live model's paraphrase cannot expand the user's consent to a memory write.
+    // Single, explicit lookups and corrections use the caller's exact scope,
+    // just as memory writes do. A tool must not turn "weather" into "inbox".
     const memoryWrite =
       name === 'update_being_memory' ||
       (name === 'update_agent_task' &&
         !textWork &&
         targets.length === 1 &&
         targets[0].writesMemory);
-    const objective = memoryWrite
+    const readRequest =
+      name === 'spawn_thinking' &&
+      this.options.callbackHost &&
+      isReadOnlyVoiceQuery(call.transcript, !!call.targets?.length);
+    const correction =
+      name === 'update_agent_task' &&
+      this.options.callbackHost &&
+      isTaskCorrection(call.transcript);
+    const useTranscript = memoryWrite || readRequest || correction;
+    const objective = useTranscript
       ? call.transcript.trim()
       : typeof args.objective === 'string'
         ? args.objective.trim()
@@ -776,8 +987,31 @@ export class VoiceTasks {
     if (memoryWrite && sensitiveVoiceText.test(objective)) return fail(t('unsafeMemory'));
     if (name === 'spawn_thinking' || name === 'update_being_memory') {
       const prior = this.tasks.find((task) => task.turnId === call.turnId && !task.schedule);
-      if (prior) return { status: 'already_submitted', task_id: prior.id };
+      if (prior) return { status: 'already_submitted', task_id: prior.id, phase: prior.status };
       if (!objective) return fail(t('needObjective'));
+      const instant = this.tasks.filter((task) => !task.schedule && pending(task));
+      if (readRequest) {
+        const existing = instant.find((task) => task.objective === objective && !task.latestInput);
+        if (existing)
+          return {
+            status: 'already_submitted',
+            task_id: existing.id,
+            phase: existing.status,
+            ...this.position(existing),
+          };
+      }
+      if (this.options.callbackHost && instant.length >= maxImmediateTasks) {
+        if (this.listening)
+          this.options.emit({ type: 'task.queue_full', limit: maxImmediateTasks });
+        return {
+          status: 'rejected',
+          reason: 'queue_full',
+          user_message: t('voiceQueueFull', { limit: maxImmediateTasks }),
+        };
+      }
+      const previous = this.tasks.findLast((task) => task.taskNumber);
+      const taskNumber = instant.length ? (previous?.taskNumber ?? instant.length) + 1 : 1;
+      const ahead = this.tasks.filter(open).length + Number(!!this.options.textInFlight?.());
       let message = objective;
       if (call.transcript && call.transcript !== message)
         // i18n-ignore: Verbatim user input marker for Being.
@@ -797,9 +1031,13 @@ export class VoiceTasks {
       const task: Task = {
         id: crypto.randomUUID(),
         turnId: call.turnId,
+        ...(this.options.callbackHost && { taskNumber }),
         scene: this.options.scene(),
         objective,
         ...(name === 'update_being_memory' && { writesMemory: true }),
+        ...(readRequest &&
+          typeof args.objective === 'string' &&
+          isReadOnlyVoiceQuery(args.objective) && { retryRead: true }),
         ...(this.options.onHistoryAccepted && { historySeqs: seqs, unmeasuredSeqs }),
         message,
         status: 'queued',
@@ -808,9 +1046,13 @@ export class VoiceTasks {
         createdAt: Date.now(),
       };
       this.tasks.push(task);
-      this.changed(task, 'task.accepted');
+      this.options.onTiming?.('task.queued', task.turnId);
+      this.changed(task, 'task.queued');
+      if (this.listening && this.options.onWait) this.scheduleNotice(task);
       this.enqueue(task);
-      return { status: 'accepted', task_id: task.id };
+      return this.options.callbackHost
+        ? { status: 'queued', task_id: task.id, ...this.position(task), ahead_count: ahead }
+        : { status: 'accepted', task_id: task.id };
     }
     if (!scope) return fail(t('toolUnavailable'));
     const selectors = [args.task_id, args.series_id, args.stream_id, args.all].filter(Boolean);
@@ -826,9 +1068,11 @@ export class VoiceTasks {
       if (args.all === true || args.series_id) {
         const results = [];
         for (const task of targets)
-          results.push(await this.run({ ...call, args: { task_id: task.id } }));
+          results.push(await this.taskRequest({ ...call, args: { task_id: task.id } }, scope));
         if (args.all === true && textWork)
-          results.push(await this.run({ ...call, args: { stream_id: textWork.stream_id } }));
+          results.push(
+            await this.taskRequest({ ...call, args: { stream_id: textWork.stream_id } }, scope),
+          );
         if (!results.length) return fail(t('nothingToCancel'));
         return {
           status: results.every((result) => (result as { status: string }).status === 'cancelled')
@@ -859,17 +1103,23 @@ export class VoiceTasks {
       this.cancellations.set(task.id, stopped);
       return stopped;
     }
+    if (task.status === 'scheduled' && correction) return fail(t('voiceScheduledChange'));
+    task.retryRead = false;
     if (!task.submitted) {
-      task.objective = objective;
       // i18n-ignore: Task correction marker for Being.
       task.message = task.schedule ? objective : task.message + '\n用户最新修正：' + objective;
     } else {
       if (!task.streamId) return fail(t('noStreamId'));
       const active = await this.active();
       if (
+        this.lifetime.signal.aborted ||
+        !open(task) ||
+        task.parentFinished ||
+        this.cancellations.has(task.id) ||
         !active ||
         active.stream_id !== task.streamId ||
         active.finished ||
+        (active.client_task_id != null && active.client_task_id !== task.id) ||
         (active.scene_id && active.scene_id !== task.scene.scene_id)
       )
         return fail(t('streamChanged'));
@@ -879,20 +1129,29 @@ export class VoiceTasks {
         message: '用户修正当前工作的要求：\n' + objective,
       });
       await receipt.body?.cancel();
-      if (receipt.status !== 202) return fail(t('changePending'));
-      task.objective = objective;
+      if (receipt.status !== 202 || !open(task) || this.lifetime.signal.aborted)
+        return fail(t('changePending'));
     }
+    // "Move it to Wednesday" supplements the original subject. It is not
+    // a standalone objective when the caller asks for progress later.
+    if (!correction) task.objective = objective;
+    delete task.readRetried;
+    task.latestInput = objective.slice(0, 160);
     this.changed(task, 'task.updated');
-    return { status: 'accepted', task_id: task.id };
+    return { status: task.submitted ? 'accepted' : 'updated', task_id: task.id };
   }
   private async cancel(task: Task) {
     if (task.submitted && !task.parentFinished) {
       if (!task.streamId) return fail(t('noStreamId'));
       const active = await this.active();
       if (
+        this.lifetime.signal.aborted ||
+        !open(task) ||
+        task.parentFinished ||
         !active ||
         active.stream_id !== task.streamId ||
         active.finished ||
+        (active.client_task_id != null && active.client_task_id !== task.id) ||
         (active.scene_id && active.scene_id !== task.scene.scene_id)
       )
         return fail(t('streamChanged'));
@@ -908,6 +1167,10 @@ export class VoiceTasks {
       const failure = await cancelChildTasks(task.being, task.scene, (route, body) =>
         this.post(route, body),
       );
+      if (!pending(task) || this.lifetime.signal.aborted) {
+        await failure?.body?.cancel();
+        return fail(t('streamChanged'));
+      }
       if (failure) {
         await failure.body?.cancel();
         this.changed(task, 'task.progress');
@@ -951,7 +1214,7 @@ export class VoiceTasks {
             this.announce(next);
           } else {
             next.status = 'queued';
-            this.changed(next, 'task.accepted');
+            this.changed(next, 'task.queued');
             this.enqueue(next);
           }
           if (repeat) this.changed(repeat, 'task.scheduled');
@@ -964,24 +1227,110 @@ export class VoiceTasks {
   private async active(after?: number) {
     const response = await this.options.request(
       '/api/stream/active' + (after === undefined ? '' : '?after=' + after),
-      { signal: this.lifetime.signal },
+      { signal: AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(8_000)]) },
     );
     if (!response.ok) throw new Error(t('readFailed', { status: response.status }));
     return response.status === 204 ? null : await response.json();
   }
-  private post(route: string, body: object) {
-    return this.options.request(route, {
-      method: 'POST',
-      signal: this.lifetime.signal,
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+  /** A spoken follow-up reads the original result. It never sends a second POST.
+   * The status tool itself answers this turn, so don't enqueue a second TTS. */
+  private async checkReceipt(task: Task) {
+    const previous = task.status;
+    let cursor = task.streamAfter ?? 0;
+    const active = await this.active(cursor).catch(() => null);
+    if (
+      !active?.finished ||
+      !Array.isArray(active.events) ||
+      typeof active.stream_id !== 'string' ||
+      !active.stream_id ||
+      (active.scene_id && active.scene_id !== task.scene.scene_id) ||
+      (active.client_task_id != null && active.client_task_id !== task.id) ||
+      (task.streamId
+        ? task.streamId !== active.stream_id
+        : (active.client_task_id ?? active.task_id) !== task.id) ||
+      this.lifetime.signal.aborted ||
+      task.status !== previous
+    )
+      return;
+    let result = '';
+    let error = '';
+    let stopped = false;
+    for (const item of active.events) {
+      if (item?.seq <= cursor) continue;
+      if (item?.seq !== cursor + 1 || !item.data) return;
+      cursor = item.seq;
+      const { data, event } = item;
+      if (data.client_task_id != null && data.client_task_id !== task.id) return;
+      if (data.scene_id && data.scene_id !== task.scene.scene_id) return;
+      if (event === 'meta' && data.stream_id && data.stream_id !== active.stream_id) return;
+      if (event === 'content_block_delta' && typeof data.delta?.text === 'string') {
+        result += data.delta.text;
+        stopped = false;
+      } else if (event === 'message_stop') {
+        stopped = true;
+        result += '\n\n';
+      } else if (event === 'error') {
+        error = (typeof data.message === 'string' && data.message) || t('taskFailed');
+        break;
+      } else if (event === 'tool_use' && data.name === 'portal_subagent_spawn') return;
+    }
+    result = result.trim();
+    if (!error && (!stopped || !result)) return;
+    if (!error && voiceFailureReply(result)) error = result;
+    task.status = error ? 'failed' : 'completed';
+    task.streamId = active.stream_id;
+    task.error = error || undefined;
+    task.result = error ? '' : result;
+    task.completedAt = Date.now();
+    task.notificationStatus = undefined;
+    this.changed(task, 'task.' + task.status);
+  }
+  private async post(route: string, body: object) {
+    const headers = new AbortController();
+    const timeout = setTimeout(() => headers.abort(), 15_000);
+    try {
+      return await this.options.request(route, {
+        method: 'POST',
+        signal: AbortSignal.any([this.lifetime.signal, headers.signal]),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    } finally {
+      clearTimeout(timeout);
+    }
   }
   private enqueue(task: Task) {
-    this.queue = this.queue.then(async () => {
+    this.serialize(async () => {
       try {
         if (!open(task) || this.lifetime.signal.aborted) return;
-        await this.execute(task);
+        try {
+          await this.execute(task);
+          if (voiceFailureReply(task.result)) throw new ServiceRejection(task.result);
+        } catch (error) {
+          if (!(error instanceof ServiceRejection) || !task.retryRead) throw error;
+          const failure = voiceFailure(error, error.status);
+          if (
+            failure.kind === 'busy' ||
+            !failure.retryable ||
+            task.activity.length ||
+            !open(task) ||
+            this.lifetime.signal.aborted ||
+            this.cancellations.has(task.id)
+          )
+            throw error;
+          task.retryRead = false;
+          task.submitted = false;
+          task.streamId = undefined;
+          task.streamScene = undefined;
+          task.result = '';
+          task.status = 'queued';
+          this.changed(task, 'task.retrying');
+          await new Promise((resolve) => setTimeout(resolve, 600));
+          if (!open(task) || this.lifetime.signal.aborted || this.cancellations.has(task.id))
+            return;
+          await this.execute(task, true);
+          if (voiceFailureReply(task.result)) throw new ServiceRejection(task.result);
+        }
         await this.cancellations.get(task.id)?.catch(() => {});
         if (!open(task) || this.lifetime.signal.aborted) return;
         task.parentFinished = true;
@@ -998,34 +1347,95 @@ export class VoiceTasks {
       } catch (error) {
         await this.cancellations.get(task.id)?.catch(() => {});
         if (!open(task) || this.lifetime.signal.aborted) return;
-        task.status = 'failed';
-        task.error = error instanceof Error ? error.message : t('taskFailed');
+        // There is no proof of failure if the connection disappeared after
+        // submission. Do not replay a write or present partial text as success.
+        const received = task.status === 'running' || !!task.streamId;
+        const uncertain = task.submitted && !(error instanceof ServiceRejection);
+        task.status = uncertain ? 'unconfirmed' : 'failed';
+        task.error = uncertain
+          ? received
+            ? t('voiceUnknownResult')
+            : t('maybeSent')
+          : error instanceof ServiceRejection
+            ? error.message
+            : t('voiceNotSent');
+        task.result = '';
       }
-      task.completedAt = Date.now();
-      task.notificationStatus = 'queued';
-      this.changed(task, 'task.' + task.status);
-      this.announce(task);
+      this.finish(task);
     });
   }
-  private async execute(task: Task) {
+  private finish(task: Task) {
+    task.completedAt = Date.now();
+    task.notificationStatus = 'queued';
+    if (this.listening && !task.schedule && !task.writesMemory && task.status === 'completed') {
+      // Track recent end-to-end time in this scene only. Limit the influence
+      // of an exceptionally slow job and forget it as quicker results arrive.
+      const elapsed = Math.min(12_000, Math.max(0, task.completedAt - task.createdAt));
+      this.recentTaskMs = this.recentTaskMs == null ? elapsed : (this.recentTaskMs + elapsed) / 2;
+    }
+    this.changed(task, 'task.' + task.status);
+    this.announce(task);
+  }
+  private scheduleNotice(task: Task) {
+    clearTimeout(this.waitNotice);
+    // Slow recent answers merit earlier feedback. For fast services, stay
+    // quiet longer to avoid speaking over an answer that is almost ready.
+    const delay = Math.max(3_000, 6_000 - Math.max(0, (this.recentTaskMs ?? 0) - 3_000) / 2);
+    const notice = () => {
+      if (!this.listening || !pending(task)) return;
+      const key =
+        task.status === 'queued' && task.startedAt == null
+          ? 'voicePendingQueue'
+          : task.status === 'submitting'
+            ? 'voicePendingSubmit'
+            : task.status === 'delegated' || task.activity.length || task.result
+              ? 'voicePendingWork'
+              : 'voicePendingResult';
+      this.options.onWait?.(task.turnId, t(key));
+    };
+    this.waitNotice = setTimeout(() => {
+      // A result may arrive one chunk before message_stop. Give it a short
+      // grace period once, but don't let a stalled stream suppress feedback.
+      if (task.result && open(task)) this.waitNotice = setTimeout(notice, 1_200);
+      else notice();
+    }, delay);
+  }
+  private async execute(task: Task, retry = false) {
+    this.nextThoughtAt = 0;
     if (!task.submitted) {
+      const waitUntil = Date.now() + 30_000;
       while (true) {
         const active = await this.active();
-        if (!open(task)) return;
-        if (!active || active.finished) break;
+        if (!open(task) || this.lifetime.signal.aborted) return;
+        if ((!active || active.finished) && !this.options.textInFlight?.()) break;
+        // A busy stream is a positive signal that a different job still owns
+        // the channel. Keep the bounded desktop queue cancellable until it clears.
+        if (!this.options.callbackHost && Date.now() >= waitUntil)
+          throw new ServiceRejection(t('voiceQueueTimeout'));
         await new Promise((resolve) => setTimeout(resolve, 1000));
+        if (!open(task) || this.lifetime.signal.aborted) return;
       }
-      task.status = 'running';
+      task.status = 'submitting';
       task.submitted = true;
       task.startedAt = Date.now();
-      this.changed(task, 'task.running');
-      // Read the current snapshot at dispatch. Do not persist the profile in the task journal.
-      const profile = this.listening && !task.writesMemory && this.options.profile?.();
+      if (retry && !task.latestInput) {
+        task.readRetried = true;
+        this.options.onTiming?.('task.retry', task.turnId);
+      }
+      this.options.onTiming?.('task.submit', task.turnId);
+      this.changed(task, 'task.submitting');
+      // Read call-local context at dispatch. Never persist it in the task journal.
+      const inCall = this.listening && !task.writesMemory;
+      const profile = inCall && this.options.profile?.();
+      const callSpeech = inCall && task.turnId && this.options.callSpeech?.(task.turnId);
       const playbackEvents = task.historySeqs && this.options.playbackEvents?.();
       // i18n-ignore: Voice summary and task receipt protocol.
       const message =
         task.message +
         (playbackEvents ? '\n' + JSON.stringify({ playbackEvents }).replace(/</g, '\\u003c') : '') +
+        (callSpeech && callSpeech.length
+          ? '\n' + JSON.stringify({ callSpeech }).replace(/</g, '\\u003c')
+          : '') +
         (profile
           ? '\n开场资料，仅供参考，以用户最新纠正为准。\n' +
             JSON.stringify(profile).replace(/</g, '\\u003c')
@@ -1034,6 +1444,10 @@ export class VoiceTasks {
         (this.listening
           ? '用户正在通话，实时模型可先接话，你的回复可能被摘要播报。'
           : '这是语音会话发起的工作。') +
+        (this.listening && this.options.callbackHost
+          ? '用你平时和对方说话的口吻接着聊，第一句直接说结果。避免重复问候、承接语或汇报任务流程。' +
+            '需要用户补充或确认时，把具体问题放在口播部分，以问号结尾。'
+          : '') +
         voiceContextGuide +
         voiceProfileGuide +
         '先用自然口语直接回答问题。查询类回答先说查到的事实、关键数字和单位，来源链接另起一段。' +
@@ -1043,33 +1457,79 @@ export class VoiceTasks {
         task.id +
         ' -->';
       const response = await this.post('/api/chat/stream', { message, ...task.scene });
+      if (!open(task) || this.lifetime.signal.aborted) {
+        await response.body?.cancel();
+        return;
+      }
       if (
         response.status !== 202 &&
         (!response.ok ||
           !response.body ||
           !response.headers.get('content-type')?.includes('text/event-stream'))
-      )
-        throw new Error(t('noStream', { status: response.status }));
-      if (task.historySeqs)
+      ) {
+        await response.body?.cancel();
+        if (response.ok) throw new Error(t('maybeSent'));
+        throw new ServiceRejection(t('noStream', { status: response.status }), response.status);
+      }
+      this.options.onTiming?.('task.received', task.turnId);
+      if (task.historySeqs) {
         this.options.onHistoryAccepted?.({
           seqs: task.historySeqs,
           unmeasuredSeqs: task.unmeasuredSeqs,
           playbackEvents,
         });
-      if (response.status === 202) throw new Error(t('received'));
+        task.historySeqs = undefined;
+      }
+      if (response.status === 202) {
+        // Joining a stream is not a failure. An arbitrary active stream might
+        // belong to another turn, so require an explicit correlation.
+        task.retryRead = false;
+        const receipt = await readAcceptedReceipt(response, this.lifetime.signal);
+        if (this.lifetime.signal.aborted || !open(task)) return;
+        if (
+          typeof receipt?.stream_id === 'string' &&
+          receipt.stream_id.trim() &&
+          (receipt.client_task_id == null || receipt.client_task_id === task.id) &&
+          (receipt.after == null || (Number.isSafeInteger(receipt.after) && receipt.after >= 0)) &&
+          (!receipt.scene_id || receipt.scene_id === task.scene.scene_id)
+        ) {
+          task.streamId = receipt.stream_id;
+          if (receipt.after) task.streamAfter = receipt.after;
+        } else {
+          task.status = 'accepted';
+          task.error = t('received');
+          this.finish(task);
+          return;
+        }
+        task.status = 'running';
+        this.changed(task, 'task.running');
+        return this.followStream(task);
+      }
+      task.status = 'running';
+      this.changed(task, 'task.running');
       const reader = response.body!.getReader(),
         decoder = new ChatEventDecoder();
       this.reading = { id: task.id, reader };
       let stopped = false;
+      let lastProgress = Date.now();
       try {
         while (open(task) && !this.lifetime.signal.aborted) {
-          const chunk = await reader.read();
+          // A missing EOF must not keep the whole scene queue locked. A
+          // message_stop can precede another answer block on the same stream.
+          const remaining = (stopped ? 1500 : 30_000) - (Date.now() - lastProgress);
+          if (remaining <= 0) {
+            if (stopped) return;
+            break;
+          }
+          const timeout = setTimeout(() => void reader.cancel().catch(() => {}), remaining);
+          const chunk = await reader.read().finally(() => clearTimeout(timeout));
           if (!open(task) || this.lifetime.signal.aborted || task.parentFinished) return;
           if (chunk.done) {
             if (stopped) return;
             break;
           }
           for (const frame of decoder.push(chunk.value)) {
+            if (progressEvents.has(frame.event)) lastProgress = Date.now();
             if (frame.event === 'message_stop') stopped = true;
             if (frame.event === 'content_block_delta') stopped = false;
             this.consume(task, frame.event, JSON.parse(frame.data));
@@ -1084,10 +1544,15 @@ export class VoiceTasks {
       }
     }
     if (!open(task) || this.lifetime.signal.aborted || task.parentFinished) return;
+    return this.followStream(task);
+  }
+  private async followStream(task: Task) {
     if (!task.streamId) throw new Error(t('maybeSent'));
-    let cursor = 0,
+    let cursor = task.streamAfter ?? 0,
+      stopped = false,
       reset = true,
-      retries = 0;
+      retries = 0,
+      lastProgress = Date.now();
     while (open(task) && !this.lifetime.signal.aborted) {
       let active;
       try {
@@ -1099,7 +1564,13 @@ export class VoiceTasks {
         await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** (retries - 1)));
         continue;
       }
-      if (!active || active.stream_id !== task.streamId) throw new Error(t('streamEnded'));
+      if (
+        !active ||
+        active.stream_id !== task.streamId ||
+        (active.client_task_id != null && active.client_task_id !== task.id) ||
+        (active.scene_id && active.scene_id !== task.scene.scene_id)
+      )
+        throw new Error(t('streamEnded'));
       if (!open(task) || this.lifetime.signal.aborted || task.parentFinished) return;
       if (reset) {
         task.result = '';
@@ -1112,14 +1583,40 @@ export class VoiceTasks {
         if (item.seq <= cursor) continue;
         if (item.seq !== cursor + 1) throw new Error(t('partialReplay'));
         cursor = item.seq;
+        if (progressEvents.has(item.event)) lastProgress = Date.now();
         this.consume(task, item.event, item.data);
+        if (task.streamScene !== undefined && task.streamScene !== task.scene.scene_id) continue;
+        if (item.event === 'message_stop') stopped = true;
+        if (item.event === 'content_block_delta') stopped = false;
       }
-      if (active.finished) return;
+      if (active.finished) {
+        if (!stopped && !(task.being && pendingChildren(task.being)))
+          throw new Error(t('partialReplay'));
+        return;
+      }
+      // A positively matched running stream can be waiting on a slow tool.
+      // Don't mark it lost at the first quiet interval and strand its result.
+      if (Date.now() - lastProgress >= (this.options.callbackHost ? 120_000 : 30_000))
+        throw new Error(t('maybeSent'));
       await new Promise((resolve) => setTimeout(resolve, 500));
     }
   }
+  private publishOutput(task: Task) {
+    if (!this.listening || !open(task) || this.preview) return;
+    const length = task.result.length;
+    this.options.emit({ type: 'task.output.delta', taskId: task.id, content: task.result });
+    this.preview = {
+      task,
+      timer: setTimeout(() => {
+        this.preview = undefined;
+        if (task.result.length > length) this.publishOutput(task);
+      }, 100),
+    };
+  }
   private consume(task: Task, event: string, data: ChatEventData) {
     if (!data || typeof data !== 'object') return;
+    if (data.client_task_id != null && data.client_task_id !== task.id)
+      throw new Error(t('newStream'));
     if (event === 'meta' && typeof data.stream_id === 'string') {
       if (task.streamId && task.streamId !== data.stream_id) throw new Error(t('newStream'));
       task.streamId = data.stream_id;
@@ -1128,9 +1625,9 @@ export class VoiceTasks {
     if (event === 'meta') this.changed(task, 'task.running');
     if (task.streamScene !== undefined && task.streamScene !== task.scene.scene_id) return;
     if (event === 'content_block_delta' && typeof data.delta?.text === 'string') {
+      if (!task.result) this.options.onTiming?.('task.first-text', task.turnId);
       task.result += data.delta.text;
-      if (this.listening)
-        this.options.emit({ type: 'task.output.delta', taskId: task.id, content: task.result });
+      this.publishOutput(task);
     } else if (
       event === 'tool_use' ||
       event === 'tool_result' ||
@@ -1144,10 +1641,41 @@ export class VoiceTasks {
         text: typeof data.text === 'string' ? data.text.slice(0, 2000) : undefined,
         ts: Date.now(),
       });
+      // Saving a task serializes the entire scene into SQLite synchronously.
+      // Keep every frame in memory, but never make mic IPC wait for a database
+      // write per token. Tool receipts and state transitions still save now.
+      if (event === 'thinking' || event === 'reasoning') {
+        if (Date.now() < this.nextThoughtAt) return;
+        this.nextThoughtAt = Date.now() + 100;
+      }
       this.changed(task, 'task.progress');
     } else if (event === 'message_stop' && task.result) task.result += '\n\n';
     else if (event === 'error')
-      throw new Error(typeof data.message === 'string' ? data.message : t('taskFailed'));
+      throw new ServiceRejection(typeof data.message === 'string' ? data.message : t('taskFailed'));
+  }
+}
+
+// A 202 can be bodyless. Do not let an optional receipt keep a scene busy.
+async function readAcceptedReceipt(response: Response, signal: AbortSignal) {
+  if (!response.body) return;
+  const reader = response.body.getReader();
+  const cancel = () => void reader.cancel().catch(() => {});
+  const timer = setTimeout(cancel, 3000);
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    const decoder = new TextDecoder();
+    let text = '';
+    while (text.length < 8192 && !signal.aborted) {
+      const chunk = await reader.read();
+      if (chunk.done) return text ? JSON.parse(text + decoder.decode()) : undefined;
+      text += decoder.decode(chunk.value, { stream: true });
+    }
+  } catch {
+    // A malformed or interrupted body does not invalidate the HTTP receipt.
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', cancel);
+    cancel();
   }
 }
 

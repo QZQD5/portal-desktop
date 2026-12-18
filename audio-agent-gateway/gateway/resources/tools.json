@@ -16,7 +16,7 @@
   {
     "type": "function",
     "name": "spawn_thinking",
-    "description": "委派给 Being 并获取实际结果。用于查询长期记忆、核实未知身份信息或个人经历、请 Being 本人表达个人观点、表明关系立场或作出承诺。也用于读取小镇私信、查看篝火最新消息、查询围炉成员、核实 Town 配对状态、代发消息，以及联网搜索、新闻查询、网页读取和来源核验、访问或操作用户环境、设备、文件、屏幕、应用和代码、媒体创作、持续执行和制作交付物。单独写入身份和长期记忆用 update_being_memory。仅询问功能含义或一般用法可以直接解释。在既有工作结束后，可根据用户补充信息、选择或确认续办。纠正仍在执行的工作必须用 update_agent_task，不要新建排队任务。",
+    "description": "委派给 Being 并获取实际结果。用于查询长期记忆、核实未知身份信息或个人经历、请 Being 本人表达个人观点、表明关系立场或作出承诺。也用于读取小镇私信、查看篝火最新消息、查询围炉成员、核实 Town 配对状态、代发消息，以及联网搜索、新闻查询、网页读取和来源核验、访问或操作用户环境、设备、文件、屏幕、应用和代码、媒体创作、持续执行和制作交付物。单独写入身份和长期记忆用 update_being_memory。仅询问功能含义或一般用法可以直接解释。前一件事没结束时，独立的新要求另行委派，只传新要求。纠正原工作用 update_agent_task。工作结束后，可根据用户补充信息、选择或确认续办。queued 只表示已排入，queue_full 表示本次未排入。",
     "parameters": {
       "type": "object",
       "properties": {
@@ -42,7 +42,7 @@
   {
     "type": "function",
     "name": "update_being_memory",
-    "description": "把用户明确要求的身份或长期记忆写入交给 Being 后台处理。适用于单独修改 Being 显示名、保存长期偏好、记住或学习信息、纠正或遗忘长期记忆。先用一句日常短语自然接话，再立即调用工具。收到 accepted 或 already_submitted 后结束接话，实际结果不等待也不自动播报。本轮还需要查询长期记忆或执行其他后台任务时，只调用一次 spawn_thinking 委派整轮原话。",
+    "description": "把用户明确要求的身份或长期记忆写入交给 Being 后台处理。适用于单独修改 Being 显示名、保存长期偏好、记住或学习信息、纠正或遗忘长期记忆。当轮立即调用。收到 accepted 或 already_submitted 后结束接话，实际结果不等待也不自动播报。本轮还需要查询长期记忆或执行其他后台任务时，只调用一次 spawn_thinking 委派整轮原话。",
     "parameters": {
       "type": "object",
       "properties": {
@@ -98,7 +98,7 @@
   {
     "type": "function",
     "name": "cancel_agent_task",
-    "description": "用户明确要求取消且目标清楚时，在自然简短接话的同一轮立即调用。只有一个可取消目标时可省略 ID，多项时指定目标，目标不明先询问。accepted 表示停止请求已受理。实际停止在后台处理，已接话时无需再确认。",
+    "description": "用户明确要求取消且目标清楚时，当轮立即调用。只有一个可取消目标时可省略 ID，多项时指定目标，目标不明先询问。accepted 表示停止请求已受理。实际停止在后台处理，已接话时无需再确认。",
     "parameters": {
       "type": "object",
       "properties": {
@@ -125,7 +125,7 @@
   {
     "type": "function",
     "name": "get_agent_task_status",
-    "description": "用户询问当前有哪些任务、还有几项工作或工作进度时调用。列表查询用 list_all: true，只根据回执说明当前场景的活动任务及状态。指定 task_id 可查对应未丢弃的结果。",
+    "description": "用户询问任务进度时调用。问多件事的进度或数量时用 list_all: true，按回执分开说明。问某一件时，用对应的 task_id 查进度或结果。不能把排队位置当作任务编号。",
     "parameters": {
       "type": "object",
       "properties": {

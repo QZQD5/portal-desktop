@@ -43,7 +43,7 @@ export function createChatTransport(
       }),
     );
   }
-  const fetch = async (input: string, init: RequestInit = {}) => {
+  const fetch = async (input: string, init: RequestInit = {}, purpose?: 'health') => {
     lifetime.throwIfAborted();
     const signal = init.signal ? AbortSignal.any([init.signal, lifetime]) : lifetime;
     const headers = new Headers(init.headers);
@@ -82,7 +82,11 @@ export function createChatTransport(
         headers.set('X-Portal-Scene-Id', requestScene);
     }
     const chatSend = path.endsWith('/api/chat/stream') && init.method === 'POST';
-    const traced = chatSend || path.endsWith('/api/stream/active') || path.endsWith('/api/stop');
+    // Home uses the same active-stream route for probes and replay reads.
+    // Keep probes out of per-scene logs, even on a failed request.
+    const traced =
+      purpose !== 'health' &&
+      (chatSend || path.endsWith('/api/stream/active') || path.endsWith('/api/stop'));
     const startedAt = Date.now();
     if (chatSend) {
       chatRequestRevision++;
@@ -244,6 +248,7 @@ export function createConnectionMonitor(
   let healthTimer: ReturnType<typeof setTimeout> = null;
   let healthBackoff = 0;
   let healthInFlight = false;
+  let lastProbeWarning = -Infinity;
   let serverCommit: string | null = null;
   const HEALTH_BACKOFF_MS = [1000, 2000, 4000, 8000, 15000, 30000, 60000];
   const HEALTH_OK_INTERVAL_MS = 15000;
@@ -277,13 +282,19 @@ export function createConnectionMonitor(
     }
     healthInFlight = true;
     clearTimeout(healthTimer);
+    const started = performance.now();
+    const signal = AbortSignal.timeout(6000);
+    let failureStatus: number | undefined;
     try {
-      const r = await fetch(apiUrl(homeChat ? '/api/stream/active' : '/health'), {
-        method: 'GET',
-        cache: 'no-store',
-        signal: AbortSignal.timeout(6000),
-      });
-      if (!r.ok) throw new Error('health ' + r.status);
+      const r = await fetch(
+        apiUrl(homeChat ? '/api/stream/active' : '/health'),
+        { method: 'GET', cache: 'no-store', signal },
+        'health',
+      );
+      if (!r.ok) {
+        failureStatus = r.status;
+        throw new Error('health ' + r.status);
+      }
 
       let commit = '';
       try {
@@ -309,7 +320,24 @@ export function createConnectionMonitor(
           console.warn('onReconnected failed:', err);
         }
       }
-    } catch {
+    } catch (error) {
+      if (lifetime.aborted) return;
+      const now = performance.now();
+      if (now - lastProbeWarning >= 30_000) {
+        lastProbeWarning = now;
+        const timeout =
+          signal.aborted || (error instanceof DOMException && error.name === 'TimeoutError');
+        console.info(
+          '[chat-health]',
+          JSON.stringify({
+            source: homeChat ? 'home-active' : 'being-health',
+            kind: failureStatus !== undefined ? 'http' : timeout ? 'timeout' : 'network',
+            status: failureStatus,
+            elapsedMs: Math.round(now - started),
+            offline: navigator.onLine === false,
+          }),
+        );
+      }
       setConnState(
         navigator.onLine === false
           ? 'offline'

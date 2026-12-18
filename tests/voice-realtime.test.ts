@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { RealtimeVoice, voiceToolCatalog, type VoiceWireHandlers, type RealtimeVoiceOptions } from '../desktop/shared/voice-realtime';
 import type { VoiceCallTranscriptRow, VoiceEvent, VoiceHistoryMessage } from '../desktop/shared/voice';
 
-function opening(seedHistory = false, dictation = false, taskContext?: RealtimeVoiceOptions['taskContext'], greeting?: RealtimeVoiceOptions['greeting']) {
+function opening(seedHistory = false, dictation = false, taskContext?: RealtimeVoiceOptions['taskContext'], greeting?: RealtimeVoiceOptions['greeting'], desktopCall = false, pickupAt?: number, followUp?: RealtimeVoiceOptions['followUp']) {
   const connections: VoiceWireHandlers[] = [];
   const wire: VoiceEvent[] = [],
     events: VoiceEvent[] = [];
@@ -23,6 +23,9 @@ function opening(seedHistory = false, dictation = false, taskContext?: RealtimeV
   };
   const voice = new RealtimeVoice({
     dictation,
+    desktopCall,
+    pickupAt,
+    followUp,
     greeting,
     taskContext,
     connect(handlers) {
@@ -40,8 +43,8 @@ function opening(seedHistory = false, dictation = false, taskContext?: RealtimeV
   return { voice, wire, events, receive, connections, runTool, socket, joined, onCallMemory, history };
 }
 
-async function call(seedHistory = false, dictation = false, greeting?: RealtimeVoiceOptions['greeting']) {
-  const c = opening(seedHistory, dictation, undefined, greeting);
+async function call(seedHistory = false, dictation = false, greeting?: RealtimeVoiceOptions['greeting'], desktopCall = false) {
+  const c = opening(seedHistory, dictation, undefined, greeting, desktopCall);
   c.connections[0].open();
   c.receive({ type: 'session.created' });
   await c.joined;
@@ -57,6 +60,294 @@ const localGreeting = () => ({ text: greeting, speechSource: 'client-greeting' }
 const quiet = { type: 'input_audio_buffer.append', audio: 'AAA=',
   localActivity: { started: false, speaking: false, barge: false, quietFrames: 4 } };
 const onset = { ...quiet, localActivity: { started: true, speaking: true, barge: false, quietFrames: 0 } };
+
+const longPause = { ...quiet, localActivity: { ...quiet.localActivity, quietFrames: 160 } };
+const extra = '这个点子是从哪儿冒出来的呀？';
+async function smallTalk() {
+  vi.useFakeTimers();
+  const jobs: ReturnType<NonNullable<RealtimeVoiceOptions['taskContext']>> = [];
+  const followUp = vi.fn(() => extra);
+  const c = opening(false, false, () => jobs, undefined, true, undefined, followUp);
+  c.connections[0].open();
+  c.receive({ type: 'session.created' });
+  await c.joined;
+  const answer = (id: string, content = '我喜欢这种灵光一闪的瞬间。') => {
+    c.receive({ type: 'response.output_text.done', response_id: id, text: content });
+    c.receive({ type: 'response.output_audio.delta', response_id: id, audio: 'AAAAAA==' });
+    c.receive({ type: 'response.output_audio.done', response_id: id });
+    c.voice.send({ type: 'playback.started', responseId: id });
+  };
+  const begin = (id = 'a', reply?: string, user = '我刚有个新点子。') => {
+    c.receive({ type: asr + 'completed', item_id: 'u-' + id, text: user });
+    answer(id, reply);
+  };
+  const end = (id = 'a') => c.voice.send({ type: 'playback.ended', responseId: id, playedMs: 920 });
+  const speech = () => c.wire.filter(e => e.type === 'speech_text_buffer.commit').map(e => e.text);
+  return { ...c, followUp, jobs, begin, answer, end, speech };
+}
+
+it('waits for actual playout and live silence before one optional thought, then yields to the caller', async () => {
+  const c = await smallTalk();
+  c.begin();
+  await vi.advanceTimersByTimeAsync(6000);
+  c.voice.send(longPause);
+  expect(c.speech()).toEqual([]);
+  c.end();
+  await vi.advanceTimersByTimeAsync(4499);
+  c.voice.send(longPause);
+  expect(c.speech()).toEqual([]);
+  await vi.advanceTimersByTimeAsync(1);
+  c.voice.send(quiet);
+  expect(c.speech()).toEqual([]);
+  c.voice.send(longPause);
+  expect(c.speech()).toEqual([extra]);
+  expect(c.followUp).toHaveBeenCalledExactlyOnceWith('我刚有个新点子。', '我喜欢这种灵光一闪的瞬间。');
+  expect(JSON.stringify(c.voice.callSpeech)).not.toContain(extra);
+  c.receive({ type: 'response.output_audio.delta', response_id: 'extra', audio: 'AAAAAA==' });
+  c.voice.send({ type: 'playback.started', responseId: 'extra' });
+  c.voice.send(onset);
+  expect(c.voice.callSpeech?.at(-1)).toMatchObject({
+    spokenText: extra, speechSource: 'being-follow-up', playbackStatus: 'cancelled', playbackReason: 'speech_interruption',
+  });
+  expect(c.runTool).not.toHaveBeenCalled();
+  c.voice.stop();
+});
+
+it('never lets a follow-up start a monologue or follow each answer with a new question', async () => {
+  const c = await smallTalk();
+  c.begin();
+  c.end();
+  await vi.advanceTimersByTimeAsync(5000);
+  c.voice.send(longPause);
+  c.answer('extra', extra);
+  c.end('extra');
+  await vi.advanceTimersByTimeAsync(6000);
+  c.voice.send(longPause);
+  c.begin('b');
+  c.end('b');
+  await vi.advanceTimersByTimeAsync(5000);
+  c.voice.send(longPause);
+  expect(c.speech()).toEqual([extra]);
+  expect(c.events.filter(e => e.type === 'transcript.final' && e.role === 'user')).toHaveLength(2);
+  expect(c.runTool).not.toHaveBeenCalled();
+  c.voice.stop();
+});
+
+it.each(['spoken', 'muted', 'typed', 'cancelled', 'asked', 'busy', 'late', 'opted out', 'reconnected'])(
+  'drops an optional thought if the caller or connection has moved on (%s)', async kind => {
+    const c = await smallTalk();
+    if (kind === 'opted out') {
+      c.begin('stop', '好。', '不用主动追问了。');
+      c.end('stop');
+    }
+    c.begin('a', kind === 'asked' ? '想到什么了？' : undefined);
+    if (kind === 'cancelled') c.voice.send({ type: 'playback.cancelled', responseId: 'a' });
+    else c.end();
+    if (kind === 'spoken') c.voice.send(onset);
+    if (kind === 'muted') {
+      c.voice.send({ type: 'input.mute' });
+      c.voice.send({ type: 'input.unmute' });
+    }
+    if (kind === 'typed') c.voice.recordTypedInput('改用文字');
+    if (kind === 'busy') c.jobs.push({ id: 'j', status: 'running', objective: '查天气', progress: '' });
+    if (kind === 'reconnected') {
+      c.connections[0].close(1006);
+      await vi.advanceTimersByTimeAsync(500);
+      c.connections[1].open();
+      c.receive({ type: 'session.created' });
+    }
+    await vi.advanceTimersByTimeAsync(kind === 'late' ? 14000 : 5000);
+    c.voice.send(longPause);
+    c.jobs.length = 0;
+    c.voice.send(longPause);
+    expect(c.speech()).toEqual([]);
+    expect(c.followUp).not.toHaveBeenCalled();
+    c.voice.stop();
+  },
+);
+
+function dial() {
+  vi.useFakeTimers();
+  const c = opening(true, false, undefined, localGreeting, true, performance.now() + 5000);
+  c.connections[0].open();
+  return c;
+}
+
+it('warms history during ringback, holds speech and opens the microphone once at five seconds', async () => {
+  const c = dial();
+  await vi.advanceTimersByTimeAsync(800);
+  c.receive({ type: 'session.created' });
+  c.receive({ type: 'session.updated' });
+  await vi.advanceTimersByTimeAsync(100);
+  expect(c.wire.map(e => e.type)).toEqual(['session.create', 'conversation.item.create']);
+  expect(JSON.stringify(c.wire[1])).toContain('question');
+  c.receive({ type: asr + 'completed', text: '听到铃声', item_id: 'premature' });
+  c.receive({ type: 'response.output_audio.delta', audio: 'AAAAAA==', response_id: 'premature' });
+  c.voice.syncTextTurn('during ringing', 'new answer', 12);
+  await vi.advanceTimersByTimeAsync(4099);
+  expect(c.events).toEqual([{ type: 'desktop.voice', state: 'connecting' }]);
+  expect(c.voice.send(quiet)).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  await c.joined;
+  expect(c.events.filter(e => e.type === 'voice.ready')).toHaveLength(1);
+  expect(c.wire.filter(e => e.type === 'input_audio_unmute.commit')).toHaveLength(1);
+  expect(JSON.stringify(c.wire)).toContain('new answer');
+  expect(c.voice.send(quiet)).toBe(true);
+  expect(c.wire.filter(e => e.type === 'speech_text_buffer.commit')).toHaveLength(1);
+  c.receive({ type: 'response.output_audio.delta', audio: 'AAAAAA==', response_id: 'premature' });
+  c.receive({ type: 'response.output_audio.delta', audio: 'AAAAAA==', response_id: 'hello' });
+  expect(c.events.filter(e => e.type === 'audio.delta').map(e => e.responseId)).toEqual(['hello']);
+  c.voice.stop();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('cancels a warmed connection before pickup without a call, greeting or review', async () => {
+  const c = dial();
+  c.receive({ type: 'session.created' });
+  await vi.advanceTimersByTimeAsync(3300);
+  c.voice.recordTypedInput('sent through chat during dialing');
+  const ended = expect(c.joined).rejects.toThrow();
+  c.voice.stop();
+  await ended;
+  expect(vi.getTimerCount()).toBe(0);
+  expect(c.socket.close).toHaveBeenCalledOnce();
+  expect(c.onCallMemory).not.toHaveBeenCalled();
+  expect(c.events.some(e => e.type === 'voice.ready')).toBe(false);
+  expect(c.wire.some(e => e.type === 'speech_text_buffer.commit')).toBe(false);
+});
+
+it('keeps the original pickup time through a dropped handshake and skips ringback on reconnect', async () => {
+  const c = dial();
+  c.receive({ type: 'session.created' });
+  await vi.advanceTimersByTimeAsync(1800);
+  c.connections[0].close(1006);
+  await vi.advanceTimersByTimeAsync(500);
+  c.connections[1].open();
+  c.receive({ type: 'session.created' });
+  await vi.advanceTimersByTimeAsync(2699);
+  expect(c.events.some(e => e.type === 'voice.ready')).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  await c.joined;
+  c.connections[1].close(1006);
+  await vi.advanceTimersByTimeAsync(500);
+  c.connections[2].open();
+  c.receive({ type: 'session.created' });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(c.events.filter(e => e.type === 'voice.ready')).toHaveLength(2);
+  c.voice.stop();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('answers immediately on a slow handshake without adding five more seconds', async () => {
+  const c = dial();
+  await vi.advanceTimersByTimeAsync(6600);
+  expect(c.events.some(e => e.type === 'voice.ready')).toBe(false);
+  c.receive({ type: 'session.created' });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(c.events.filter(e => e.type === 'voice.ready')).toHaveLength(1);
+  await c.joined;
+  c.voice.stop();
+});
+
+it('hands the played opening to the live model and the original task, never an unsounded line or a later call', async () => {
+  const question = '嗨，今天过得怎么样呀？';
+  const c = await call(false, false, () => ({ text: question, speechSource: 'being-greeting' }), true);
+  const updates = () => c.wire.filter(e => e.type === 'conversation.item.create');
+  c.voice.send(quiet);
+  expect(c.voice.callSpeech).toBeUndefined();
+  c.receive({ type: 'response.output_audio.delta', response_id: 'welcome', audio: 'AAAAAA==' });
+  c.receive({ type: 'response.output_audio.done', response_id: 'welcome' });
+  expect(updates()).toHaveLength(0);
+  c.voice.send({ type: 'playback.ended', responseId: 'welcome', playedMs: 930 });
+  expect(updates()).toHaveLength(1);
+  expect(JSON.stringify(updates()[0])).toContain(question);
+  c.receive({ type: 'response.created', response_id: 'unsolicited' });
+  expect(c.events.some(e => e.responseId === 'unsolicited')).toBe(false);
+  c.receive({ type: asr + 'completed', item_id: 'day', text: '还行吧。' });
+  const id = String(c.events.find(e => e.type === 'transcript.final' && e.role === 'user')?.turnId);
+  c.receive({ type: 'response.output_text.done', response_id: 'r2', text: '累不累？' });
+  c.receive({ type: 'response.output_audio.delta', response_id: 'r2', audio: 'AAAAAA==' });
+  c.receive({ type: 'response.output_audio.done', response_id: 'r2' });
+  c.voice.send({ type: 'playback.ended', responseId: 'r2', playedMs: 700 });
+  expect(c.voice.callSpeech).toHaveLength(2);
+  expect(c.voice.speechBefore(id)).toMatchObject([{ content: question, speechSource: 'being-greeting', playedMs: 930 }]);
+  expect(c.voice.speechBefore('earlier-call')).toBeUndefined();
+  c.voice.stop();
+  expect(c.voice.callSpeech).toBeUndefined();
+});
+
+it('tells the live model about a cut-off greeting before the caller finishes answering it', async () => {
+  const c = await call(false, false, localGreeting, true);
+  c.voice.send(quiet);
+  c.receive({ type: 'response.output_audio.delta', response_id: 'hello', audio: 'AAAAAA==' });
+  c.voice.send({ type: 'playback.started', responseId: 'hello' });
+  c.voice.send(onset);
+  const updates = c.wire.filter(e => e.type === 'conversation.item.create');
+  expect(updates).toHaveLength(1);
+  expect(JSON.stringify(updates[0])).toContain('speech_interruption');
+  expect(JSON.stringify(updates[0])).toContain(greeting);
+  const receipt = { type: 'playback.cancelled', responseId: 'hello', playedMs: 230, speechDuringPlayback: true };
+  expect(c.voice.send({ ...receipt, speechDuringPlayback: 'true' })).toBe(false);
+  expect(c.voice.send({ ...receipt, playedMs: 0 })).toBe(false);
+  expect(c.voice.send(receipt)).toBe(true);
+  expect(c.voice.callSpeech).toMatchObject([{ playbackStatus: 'cancelled', speechDuringPlayback: true, playedMs: 230 }]);
+  c.receive({ type: asr + 'completed', item_id: 'reply', text: '还好。' });
+  c.receive({ type: 'response.output_text.done', response_id: 'follow', text: '今天忙吗？' });
+  expect(c.events.some(e => e.content === '今天忙吗？')).toBe(true);
+  c.voice.stop();
+});
+
+it('waits for a conversational gap after a different turn and lets an immediate question go first', async () => {
+  vi.useFakeTimers();
+  const c = await call(false, false, undefined, true);
+  const speech = () => c.wire.filter(e => e.type === 'speech_text_buffer.commit').map(e => e.text);
+  c.receive({ type: asr + 'completed', item_id: 'now', text: '今天加班。' });
+  c.receive({ type: 'response.output_text.done', response_id: 'response', text: '辛苦了。' });
+  c.receive({ type: 'response.done', response_id: 'response' });
+  c.voice.speak('明天要下雨。', ['weather'], 'announcement', { taskTurn: 'past', speechSource: 'being-summary' });
+  await vi.advanceTimersByTimeAsync(900);
+  expect(speech()).toEqual([]);
+  c.voice.speak('选周三还是周五？', ['question']);
+  expect(speech()).toEqual(['选周三还是周五？']);
+  c.receive({ type: 'response.output_audio.delta', response_id: 'ask', audio: 'AAAAAA==' });
+  c.receive({ type: 'response.output_audio.done', response_id: 'ask' });
+  c.voice.send({ type: 'playback.ended', responseId: 'ask', playedMs: 600 });
+  await vi.advanceTimersByTimeAsync(1200);
+  expect(speech()).toHaveLength(1);
+  c.voice.send(onset);
+  await vi.advanceTimersByTimeAsync(800);
+  expect(speech()).toHaveLength(1);
+  c.receive({ type: asr + 'completed', item_id: 'follow-up', text: '周三吧。' });
+  c.receive({ type: 'response.output_text.done', response_id: 'r3', text: '好。' });
+  c.receive({ type: 'response.done', response_id: 'r3' });
+  await vi.advanceTimersByTimeAsync(1800);
+  expect(speech()).toEqual(['选周三还是周五？', '对了，明天要下雨。']);
+  c.receive({ type: 'response.output_audio.delta', response_id: 'weather', audio: 'AAAAAA==' });
+  c.receive({ type: 'response.output_audio.done', response_id: 'weather' });
+  c.voice.send({ type: 'playback.ended', responseId: 'weather', playedMs: 1200 });
+  expect(c.voice.callSpeech?.at(-1)).toMatchObject({ spokenText: speech()[1], clientLeadIn: '对了，',
+    speechSource: 'being-summary', replyId: 'task-result:weather' });
+  c.voice.stop();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('allows a short acknowledgement mid-answer but yields to a correction, without replaying on hangup', async () => {
+  vi.useFakeTimers();
+  const c = await call(false, false, undefined, true);
+  c.voice.speak('第一条，明天出发。', ['plans']);
+  c.receive({ type: 'response.output_audio.delta', response_id: 'plans', audio: 'AAAAAA==' });
+  c.voice.send({ type: 'playback.started', responseId: 'plans' });
+  c.receive({ type: asr + 'delta', item_id: 'a', delta: '嗯嗯，你继' });
+  c.receive({ type: asr + 'completed', item_id: 'a', text: '嗯嗯，你继续。' });
+  expect(c.events.filter(e => e.type === 'playback.cancelled')).toHaveLength(0);
+  c.receive({ type: asr + 'completed', item_id: 'b', text: '等下，我说的是后天。' });
+  expect(c.events.filter(e => e.type === 'playback.cancelled')).toMatchObject([{ reason: 'speech_interruption' }]);
+  expect(c.voice.callSpeech?.at(-1)).toMatchObject({ playbackStatus: 'cancelled' });
+  c.voice.speak('之前的结果', ['late'], 'announcement', { taskTurn: 'old' });
+  c.voice.stop();
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(c.wire.filter(e => e.type === 'speech_text_buffer.commit')).toHaveLength(1);
+});
 
 it.each(['being-greeting', 'client-greeting'] as const)('plays %s once on a quiet microphone and yields to the caller, without a fake turn', async speechSource => {
   const select = vi.fn(() => ({ text: greeting, speechSource }));

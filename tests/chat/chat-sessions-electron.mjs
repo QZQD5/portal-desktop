@@ -303,11 +303,11 @@ review: try {
   await microphone.waitFor();
   assert.equal(await page.evaluate(() => window.beings.voiceStartCount()), 0);
   if (process.argv.includes('--dictation-startup')) {
-    const chatFrame = page.frames().find(frame => frame.url().startsWith('beings://chat/'));
-    await Promise.all([
-      chatFrame.waitForNavigation({ waitUntil: 'domcontentloaded' }),
-      chatFrame.evaluate(() => location.reload()),
-    ]);
+    // Chat now mounts inside the shell. Reload that conversation and wait
+    // for the previous microphone control to detach before testing the new one.
+    const previous = await microphone.elementHandle();
+    await page.evaluate(() => window.fixtureApp.applySnapshot(window.fixtureApp.snapshot, true));
+    await previous.waitForElementState('hidden');
     await waitForChatReady(page);
     await microphone.waitFor();
     assert.equal(await page.evaluate(() => window.beings.voiceStartCount()), 0);

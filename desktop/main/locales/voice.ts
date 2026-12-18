@@ -161,18 +161,64 @@ export const messages = {
     en: 'Connect to a Being and select a conversation first.',
     zh: '请先连接 Being 并选择聊天场景。',
   },
-  answerCall: { en: "Hey, I'm here.", zh: '喂？我在呢。' },
-  answerCallByName: { en: "Hey, {name}. What's up?", zh: '喂，{name}，怎么啦？' },
-  answerHello: { en: 'Hello?', zh: '喂？' },
-  answerGoAhead: { en: 'Hey, go ahead.', zh: '嗯，你说。' },
-  answerHi: { en: 'Hi there!', zh: '嗨，来啦。' },
-  answerChat: { en: "Hey, what's on your mind?", zh: '嘿，想聊点什么？' },
-  answerHere: { en: "Yeah, I'm here.", zh: '诶，在呢。' },
-  answerWhatsUp: { en: "Hi, what's up?", zh: '喂，怎么啦？' },
-  answerRedial: { en: "Hey, we're back.", zh: '喂，又接上啦。' },
-  answerAgain: { en: 'Hi again!', zh: '嗯，还在呢。' },
-  answerAfterText: { en: 'Want to keep chatting here?', zh: '喂，咱们接着聊？' },
-  answerSwitchToVoice: { en: 'Shall we switch to talking?', zh: '来，换语音聊吧。' },
+  callAddress: { en: ', {name}', zh: '，{name}' },
+  answerCall: { en: "Hey{address}! I'm glad you called.", zh: '嗨{address}！接到你的电话真开心。' },
+  answerHello: {
+    en: 'Hello{address}! How have you been?',
+    zh: '哈喽{address}！最近过得怎么样呀？',
+  },
+  answerHi: { en: 'Hi{address}! How are you today?', zh: '喂{address}，你好呀！今天还好吗？' },
+  answerChat: { en: 'Hey{address}! Good to catch up.', zh: '哈喽{address}，能跟你聊会儿真好。' },
+  answerWhatsNew: {
+    en: "Hi{address}! What's new with you?",
+    zh: '嗨{address}！最近有什么新鲜事吗？',
+  },
+  answerMorning: {
+    en: 'Good morning{address}! Sleep well?',
+    zh: '早上好{address}！昨晚睡得好吗？',
+  },
+  answerAfternoon: {
+    en: 'Good afternoon{address}! How’s your day going?',
+    zh: '下午好{address}！今天过得还顺利吗？',
+  },
+  answerEvening: {
+    en: 'Good evening{address}! How was your day?',
+    zh: '晚上好{address}！今天过得怎么样呀？',
+  },
+  answerRedial: { en: 'Hey again{address}! We’re back.', zh: '嗨{address}！咱们又接上啦。' },
+  answerDisconnected: {
+    en: 'Hi{address}! We got cut off for a moment.',
+    zh: '哈喽{address}！刚才断了，这回接上啦。',
+  },
+  answerResumeCall: {
+    en: 'Hi{address}! We’re back. Shall we continue?',
+    zh: '嗨{address}！又接上啦，咱们继续聊？',
+  },
+  answerInterrupted: {
+    en: 'Hey{address}! Want me to finish that thought?',
+    zh: '嗨{address}！刚才那段，要我接着说吗？',
+  },
+  answerQuestion: {
+    en: 'Hi{address}! Shall we get back to that question?',
+    zh: '哈喽{address}！刚才的问题，接着聊吗？',
+  },
+  answerResume: {
+    en: 'Hi{address}! Want to pick up where we left off?',
+    zh: '嗨{address}！要接着刚才的话题聊吗？',
+  },
+  answerAgain: { en: 'Hi{address}! Good to talk again.', zh: '哈喽{address}，又接到你电话啦！' },
+  answerWelcomeBack: {
+    en: 'Hey{address}! Glad you called back.',
+    zh: '嗨{address}！真高兴你又打过来。',
+  },
+  answerAfterText: {
+    en: 'Hi{address}! Shall we pick up where we left off?',
+    zh: '嗨{address}！刚才聊的，咱们接着说？',
+  },
+  answerSwitchToVoice: {
+    en: 'Hey{address}! Good to switch to a call.',
+    zh: '哈喽{address}！换成打电话聊也挺好。',
+  },
   stopCurrent: {
     en: 'End the current call or dictation first.',
     zh: '请先结束当前语音通话或语音输入。',

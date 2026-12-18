@@ -2,6 +2,7 @@ import { expect, it } from 'vitest';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { VoiceActivity, VoiceControl } from '../desktop/renderer/voice/control';
+import { VoiceCall } from '../desktop/renderer/app/components/voice-call';
 import { VoicePresentationStream } from '../desktop/renderer/voice/presentation';
 import { voiceMessages } from '../desktop/renderer/chat/models/voice-messages';
 import { normalizeHistoryRows } from '../desktop/renderer/chat/history/history-cache';
@@ -67,6 +68,64 @@ function fixture() {
     createdAt: Date.now(), voiceKey: key, voicePending: true });
   return { stream, receive, state, message, value: () => value };
 }
+
+it('shows each call task once, keeps its number as the queue advances and hides private content', () => {
+  const f = fixture();
+  const panel = (queueLimit?: number) => renderToStaticMarkup(createElement(VoiceCall, {
+    state: { ...f.state(), call: { speaking: true, queueLimit } },
+    name: 'Alice', beingId: 'alice', command() {},
+  }));
+  const first = { id: 'a', taskNumber: 1, objective: '查明天天气', status: 'running' };
+  const second = { id: 'b', taskNumber: 2, objective: '私信里有不公开的地址', status: 'queued' };
+  const third = { id: 'c', taskNumber: 3, objective: '查日程', status: 'queued' };
+  const fourth = { id: 'd', taskNumber: 4, objective: '处理私人报告', status: 'queued' };
+  const fifth = { id: 'e', taskNumber: 5, objective: '查新闻', status: 'queued' };
+  const sixth = { id: 'f', taskNumber: 6, objective: '查后天天气', status: 'queued' };
+  f.receive({ type: 'task.snapshot', tasks: [
+    { ...first, id: 'old', status: 'completed', completedAt: 1 },
+    { id: 'later', status: 'scheduled', objective: '明天提醒' },
+  ] });
+  f.receive({ type: 'tool.call', name: 'get_current_time', callId: 'tool', status: 'running' });
+  expect(panel()).not.toContain('通话任务');
+  for (const task of [first, second, third, fourth, fifth, sixth]) f.receive({ type: 'task.' + task.status, task });
+  f.receive({ type: 'task.queue_full', limit: 6 });
+  f.receive({ type: 'task.progress', task: { ...first, activity: [{ type: 'think', text: '内部信息' }] } });
+  const full = panel(6);
+  expect(full).toContain('正在说话');
+  expect(full).toContain('最多同时接 6 件');
+  expect(full.match(/<li\b/g)).toHaveLength(6);
+  expect(full).toMatch(/第 1 件.*天气.*思考中.*第 2 件.*消息.*排队第 1 位.*第 3 件.*日程.*排队第 2 位.*第 4 件.*排队第 3 位/);
+  expect(full).toMatch(/第 5 件.*新闻.*排队第 4 位.*第 6 件.*天气.*排队第 5 位/);
+  expect(full).not.toMatch(/不公开|私人报告|内部信息/);
+  f.receive({ type: 'task.completed', task: { ...first, status: 'completed', completedAt: Date.now() } });
+  f.receive({ type: 'task.running', task: { ...second, status: 'running' } });
+  f.receive({ type: 'task.failed', task: { ...third, status: 'failed', error: 'HTTP 503', completedAt: Date.now() } });
+  const next = panel();
+  expect(next).toMatch(/第 1 件.*已完成.*第 2 件.*处理中.*第 3 件.*未成功.*第 4 件.*排队第 1 位/);
+  expect(next).toMatch(/第 5 件.*排队第 2 位.*第 6 件.*排队第 3 位/);
+  expect(next).not.toContain('HTTP 503');
+  expect(isVoiceState(f.state())).toBe(true);
+  f.receive({ type: 'task.completed', task: { ...second, status: 'completed' } });
+  for (const task of [fourth, fifth, sixth]) f.receive({ type: 'task.cancelled', task: { ...task, status: 'cancelled' } });
+  f.receive({ type: 'task.queued', task: { ...first, id: 'g', status: 'queued' } });
+  expect(panel().match(/<li\b/g)).toHaveLength(1);
+  expect(panel()).toMatch(/第 1 件.*排队第 1 位/);
+});
+
+it('keeps an older background task visible as new requests replace finished tasks', () => {
+  const f = fixture();
+  const tasks = ['delegated','completed','running','queued','queued','queued','queued'].map((status, index) => ({
+    id: 'job-' + index, objective: '查新闻', taskNumber: index + 1, status,
+  }));
+  f.receive({ type: 'task.snapshot', tasks });
+  const panel = renderToStaticMarkup(createElement(VoiceCall, {
+    state: { ...f.state(), call: { speaking: false } }, name: 'Alice', beingId: 'alice', command() {},
+  }));
+  expect(panel).not.toContain('第 2 件');
+  expect(panel.match(/<li\b/g)).toHaveLength(6);
+  expect(panel).toMatch(/第 1 件.*后台处理中.*第 3 件.*处理中.*第 4 件.*排队第 1 位.*第 5 件.*新闻.*排队第 2 位/);
+  expect(panel).toMatch(/第 6 件.*排队第 3 位.*第 7 件.*排队第 4 位/);
+});
 
 it('renders actual voice deltas before transcript.final or audio.done and advances with the speaker clock', () => {
   const f = fixture();

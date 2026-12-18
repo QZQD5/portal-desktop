@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { ChatEventDecoder } from '../../shared/chat-sse';
 import { stripScenePortalNotice } from '../../shared/chat/portal-context';
 import { sensitiveVoiceText } from '../../shared/voice-utilities';
+import { voiceFailureReply } from '../../shared/voice-failure';
 import type { ChatScene } from '../../shared/chat/scenes';
 import type { VoiceCallLine, VoiceCallRecord } from '../../shared/chat/history';
 import {
@@ -104,6 +105,7 @@ interface Runtime {
   lifetime: AbortController;
   callbackPoll?: ReturnType<typeof setInterval>;
   polling: boolean;
+  submitting: number;
   streams: Set<Stream>;
 }
 const error = (message: string, status: number) => Response.json({ error: message }, { status });
@@ -196,6 +198,7 @@ export class NativeChatGateway {
       lifetime: new AbortController(),
       order: previous?.order ?? 0,
       polling: false,
+      submitting: 0,
       streams: new Set(),
     };
     this.runtime = runtime;
@@ -218,6 +221,16 @@ export class NativeChatGateway {
 
   ensure() {
     this.bound();
+  }
+
+  // A typed POST can be in flight before Heart's active probe sees it.
+  // Count every scene, without making other scenes' tasks editable by voice.
+  get textInFlight() {
+    const rt = this.runtime;
+    if (!rt) return false;
+    if (rt.submitting) return true;
+    for (const { journal } of rt.streams) if (!journal.callback && !journal.finished) return true;
+    return false;
   }
 
   activeText(sceneId: string) {
@@ -354,10 +367,20 @@ export class NativeChatGateway {
           playbackStatus,
           playbackReason,
           playedMs,
+          speechDuringPlayback,
         } = row;
         history.set(key, [
           ...pending.filter((item) => item.replyId !== ref).slice(-7),
-          { source, provider, replyId, playbackStarted, playbackStatus, playbackReason, playedMs },
+          {
+            source,
+            provider,
+            replyId,
+            playbackStarted,
+            playbackStatus,
+            playbackReason,
+            playedMs,
+            speechDuringPlayback,
+          },
         ]);
       }
       return;
@@ -373,7 +396,9 @@ export class NativeChatGateway {
         playbackReason,
         playbackStarted,
         playedMs: row.playedMs,
+        speechDuringPlayback: row.speechDuringPlayback,
         spokenText,
+        clientLeadIn: row.clientLeadIn,
         speechSource: row.speechSource,
         ...(message.voiceKey && {
           voicePending: playbackStatus === 'not_started' || playbackStatus === 'started',
@@ -396,7 +421,7 @@ export class NativeChatGateway {
     endpoint: string,
     sceneId: string,
     tasks: { objective: string; status: string }[] = [],
-    call?: { profile?: VoiceProfile },
+    call?: { profile?: VoiceProfile; callSpeech?: VoiceCallTranscriptRow[] },
   ): VoiceContext | undefined {
     if (this.options.binding()?.connection.endpoint !== endpoint) return;
     const { history, voiceScope } = this.bound();
@@ -423,6 +448,7 @@ export class NativeChatGateway {
         JSON.stringify({
           messages,
           playbackEvents,
+          callSpeech: call?.callSpeech,
           opening_profile: call?.profile,
           ...(tasks.length && { tasks }),
         }).replace(/</g, '\\u003c') +
@@ -559,9 +585,18 @@ export class NativeChatGateway {
       ORDER BY seq DESC LIMIT 16`,
       )
       .all(sceneId);
-    return conversationRows(rows.reverse()).filter(
-      (row) => row.content && !sensitiveVoiceText.test(row.content),
-    );
+    return conversationRows(rows.reverse())
+      .filter(
+        (row) =>
+          row.content &&
+          !sensitiveVoiceText.test(row.content) &&
+          !sensitiveVoiceText.test(row.spokenText ?? ''),
+      )
+      .map((row) => {
+        if (row.role !== 'assistant') return row;
+        const failure = voiceFailureReply(row.content) ?? voiceFailureReply(row.spokenText ?? '');
+        return failure ? { ...row, content: failure.text, spokenText: undefined } : row;
+      });
   }
 
   localHistory(path: string, init: RequestInit) {
@@ -653,7 +688,12 @@ export class NativeChatGateway {
       typeof body.scene_meta !== 'object'
     )
       return error('Invalid chat message or scene', 400);
-    return this.submit(rt, body, init);
+    rt.submitting++;
+    try {
+      return await this.submit(rt, body, init);
+    } finally {
+      rt.submitting--;
+    }
   }
 
   private save(rt: Runtime, stream: Stream, item?: JournalEvent) {

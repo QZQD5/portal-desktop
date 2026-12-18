@@ -35,6 +35,54 @@ async function call(options: Partial<RealtimeVoiceOptions> = {}) {
   return { events, wire, receive, done, voice, runTool, onCallMemory };
 }
 
+it('lets the caller interrupt an optional Sophon follow-up on the first local onset', async () => {
+  vi.useFakeTimers();
+  const text = '你最满意的是哪一步？';
+  const synthesize = vi.fn(async (_: string, signal: AbortSignal) =>
+    new Promise<void>(resolve => signal.addEventListener('abort', () => resolve())));
+  const c = await call({ desktopCall: true, followUp: () => text, synthesize });
+  c.receive(asr, { item_id: 'u', transcript: '我终于做完了！' });
+  c.receive('response.created', { response: { id: 'r' } });
+  c.receive('response.output_audio.delta', { response_id: 'r', delta: pcm });
+  c.receive('response.output_audio_transcript.done', { response_id: 'r', transcript: '太好了！' });
+  c.done('r');
+  c.voice.send({ type: 'playback.ended', responseId: 'r', playedMs: 600 });
+  await vi.advanceTimersByTimeAsync(5000);
+  c.voice.send({ type: 'input_audio_buffer.append', audio: pcm,
+    localActivity: { started: false, speaking: false, barge: false, quietFrames: 180 } });
+  expect(synthesize).toHaveBeenCalledExactlyOnceWith(text, expect.any(AbortSignal), expect.any(Function));
+  c.voice.send({ type: 'input_audio_buffer.append', audio: pcm,
+    localActivity: { started: true, speaking: true, barge: false, quietFrames: 0 } });
+  expect(synthesize.mock.calls[0][1].aborted).toBe(true);
+  expect(c.events.some(e => e.type === 'error')).toBe(false);
+  expect(c.runTool).not.toHaveBeenCalled();
+  c.voice.stop();
+});
+
+it('loads Sophon history during the first ring and waits for pickup before speaking', async () => {
+  vi.useFakeTimers();
+  const history = vi.fn(() => [{ role: 'user' as const, content: '上次聊的行程' }]);
+  const events: VoiceEvent[] = [];
+  const synthesize = vi.fn(async () => {});
+  const ringing = call({
+    desktopCall: true, pickupAt: performance.now() + 5000, history, synthesize,
+    greeting: () => ({ text: '嗨，下午好！', speechSource: 'client-greeting' }),
+    emit: event => events.push(event),
+  });
+  await vi.advanceTimersByTimeAsync(4999);
+  expect(history).toHaveBeenCalledOnce();
+  expect(events).toEqual([{ type: 'desktop.voice', state: 'connecting' }]);
+  expect(synthesize).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  const c = await ringing;
+  expect(JSON.stringify(c.wire[0])).toContain('上次聊的行程');
+  expect(events.at(-1)?.type).toBe('voice.ready');
+  c.voice.send({ type: 'input_audio_buffer.append', audio: pcm,
+    localActivity: { started: false, speaking: false, barge: false, quietFrames: 4 } });
+  expect(synthesize).toHaveBeenCalledOnce();
+  c.voice.stop();
+});
+
 it('keeps Live usable after a failed automatic greeting without interrupting the caller', async () => {
   const c = await call({ greeting: () => ({ text: '喂？我在呢。', speechSource: 'being-greeting' }),
     synthesize: async () => { throw new Error('TTS failed'); } });
@@ -216,6 +264,35 @@ it('waits for both Live response completion and the user transcript before dispa
   c.voice.send({ type: 'playback.ended', responseId: 'continuation' });
   expect(c.wire.at(-1)).toMatchObject({ type: 'session.update', session: { instructions: expect.stringContaining('青石') } });
   expect(synthesize.mock.calls.map(([text]) => text)).toEqual(['青石']);
+  c.voice.stop();
+});
+
+it('keeps desktop TTS for a listening cue but cancels it for an actual correction', async () => {
+  let signal!: AbortSignal;
+  const c = await call({ desktopCall: true, synthesize: (_, abort, audio) => {
+    signal = abort;
+    audio(pcm);
+    return new Promise<void>(resolve => abort.addEventListener('abort', () => resolve()));
+  } });
+  c.voice.speak('明天早上九点开会。', ['meeting']);
+  const reply = c.events.find(e => e.type === 'audio.delta')!;
+  c.voice.send({ type: 'playback.started', responseId: reply.responseId });
+  c.receive('input_audio_buffer.speech_started', { item_id: 'yes' });
+  c.receive('input_audio_buffer.speech_stopped', { item_id: 'yes' });
+  c.receive(asr, { item_id: 'yes', transcript: '嗯嗯，你继续。' });
+  expect(signal.aborted).toBe(false);
+  c.receive('input_audio_buffer.speech_started', { item_id: 'correction' });
+  c.receive(asr, { item_id: 'correction', transcript: '等一下，我是说后天。' });
+  expect(signal.aborted).toBe(true);
+  expect(c.events.filter(e => e.type === 'playback.cancelled')).toMatchObject([{ reason: 'speech_interruption' }]);
+  c.voice.send({ type: 'playback.cancelled', responseId: reply.responseId, playedMs: 328 });
+  expect(c.voice.callSpeech).toMatchObject([{ playbackStatus: 'cancelled', playedMs: 328 }]);
+  c.receive('response.created', { response: { id: 'correction-reply' } });
+  c.receive('response.output_audio.delta', { response_id: 'correction-reply', delta: pcm });
+  c.done('correction-reply');
+  c.voice.send({ type: 'playback.ended', responseId: 'correction-reply', playedMs: 710 });
+  const last = c.wire.at(-1)?.session as { instructions: string };
+  expect(last.instructions).toContain('"playedMs":328');
   c.voice.stop();
 });
 

@@ -280,6 +280,7 @@ export function mergePcmPlaybackItems(items = []) {
  */
 export function createPcmPlaybackQueue({
   remote = false,
+  adaptive = false,
   onFlush,
   initialBufferSeconds = 0.4,
   resumeBufferSeconds = 0.32,
@@ -296,6 +297,11 @@ export function createPcmPlaybackQueue({
   let flushTimer = null
   let started = false
   let buffering = remote
+  // The start reserve belongs to this call. On a real gap, restore the full
+  // reserve for the next reply and reduce it in steps as delivery recovers.
+  const fastStart = adaptive ? Math.min(0.16, initialBufferSeconds) : initialBufferSeconds
+  let startReserve = fastStart
+  let underrun = false
 
   const clearFlushTimer = () => {
     if (flushTimer !== null) cancel(flushTimer)
@@ -327,19 +333,33 @@ export function createPcmPlaybackQueue({
         onFlush([item])
         return
       }
-      if (started && timelineAheadSeconds <= lowWaterSeconds) {
+      pending.push(item)
+      pendingSeconds += item.duration
+      if (started && !buffering && timelineAheadSeconds <= lowWaterSeconds) {
+        // With a small start reserve, waiting for another batch here would
+        // create a gap even when PCM arrives at the playback rate.
+        if (adaptive && timelineAheadSeconds > 0) {
+          flush()
+          return
+        }
+        underrun = true
+        startReserve = initialBufferSeconds
         buffering = true
         clearFlushTimer()
       }
-      pending.push(item)
-      pendingSeconds += item.duration
       const target = buffering
-        ? (started ? resumeBufferSeconds : initialBufferSeconds)
+        ? (started ? resumeBufferSeconds : startReserve)
         : batchSeconds
-      if (pendingSeconds >= target) flush()
+      // The streaming resampler holds back a sample for interpolation. Do not
+      // wait a whole network packet when the reserve is within half a millisecond.
+      const ready = adaptive
+        ? Math.round(pendingSeconds * 1000) >= Math.round(target * 1000)
+        : pendingSeconds >= target
+      if (ready) flush()
       else if (!buffering) scheduleBatchFlush()
     },
     finish() {
+      if (adaptive && started && !underrun) startReserve = Math.max(fastStart, startReserve - 0.08)
       flush()
     },
     responseIds() {
@@ -351,6 +371,7 @@ export function createPcmPlaybackQueue({
       pendingSeconds = 0
       started = false
       buffering = remote
+      underrun = false
     },
   }
 }

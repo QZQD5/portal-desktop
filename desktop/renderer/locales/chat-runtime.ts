@@ -11,6 +11,9 @@ export const messages = {
   voiceTaskRefresh: { en: 'Task status pending refresh', zh: '任务 · 状态待刷新' },
   voiceTaskWaiting: { en: 'Waiting for tool results', zh: '任务 · 等待工具结果' },
   voiceTaskQueued: { en: 'Task queued', zh: '任务排队中' },
+  voiceTaskSubmitting: { en: 'Sending request', zh: '正在提交任务' },
+  voiceTaskAccepted: { en: 'Request accepted, result pending', zh: '任务已受理，结果待确认' },
+  voiceTaskUnknown: { en: 'Task outcome unconfirmed', zh: '执行结果待确认' },
   voiceTaskProcessing: { en: 'Processing task', zh: '任务处理中' },
   voiceReconnect: { en: 'Reconnect the call to refresh status', zh: '重新连接语音后刷新状态' },
   voiceToolUnconfirmed: { en: 'Tool result not yet confirmed', zh: '尚未确认工具返回' },
@@ -250,8 +253,11 @@ export const messages = {
   messageReceived: { en: 'Message received', zh: '消息已接收' },
   waitingForReplyToResume: { en: 'Waiting for reply to resume', zh: '等待接续回复' },
   runningValue: { en: 'Running {value}', zh: '正在运行 {value}' },
-  connectionUnstableRetrying: { en: 'Connection unstable. Retrying…', zh: '连接不稳定，正在重试…' },
-  reconnecting: { en: 'Reconnecting…', zh: '重连中…' },
+  connectionUnstableRetrying: {
+    en: 'Chat connection unstable. Retrying…',
+    zh: '聊天连接不稳定，正在重试…',
+  },
+  reconnecting: { en: 'Reconnecting to chat…', zh: '正在恢复聊天连接…' },
   connectionDetail: { en: '{banner} ({detail})', zh: '{banner}（{detail}）' },
   offlineWillResumeWhenConnected: {
     en: 'Offline. Will resume when connected.',

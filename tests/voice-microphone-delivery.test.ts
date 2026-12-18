@@ -126,6 +126,47 @@ it.each([[0, false], [60, false], [120, false], [120, true], [1500, false]] as c
   expect(pcm.equals(expected)).toBe(true);
 });
 
+it('keeps up with microphone capture when local detection and IPC overlap under load', async () => {
+  const delivered: Buffer[] = [];
+  let inFlight = 0, maxInFlight = 0;
+  const mic = microphone(async event => {
+    if (event.type !== 'input_audio_buffer.append') return true;
+    maxInFlight = Math.max(maxInFlight, ++inFlight);
+    await new Promise(resolve => setTimeout(resolve, 120));
+    inFlight--;
+    delivered.push(Buffer.from(String(event.audio), 'base64'));
+    return true;
+  });
+  vi.stubGlobal('Worker', class {
+    onmessage!: (event: { data: object }) => void;
+    postMessage({ audio }: {audio: string}) {
+      const done = () => this.onmessage({ data: { started: false, speaking: false, barge: false, quietFrames: 0 } });
+      if (audio) setTimeout(done, 80);
+      else done();
+    }
+    terminate() {}
+  });
+  const onEvent = vi.fn();
+  const session = new VoiceSession({ ...mic.api, localActivity: true }, onEvent);
+  await session.start();
+  await vi.advanceTimersByTimeAsync(0);
+  try {
+    // Neither stage by itself falls behind a 160 ms backlog packet. Serial
+    // processing, however, used to fill the entire five-second buffer here.
+    const expected = Buffer.alloc(30 * 16000 * 2);
+    for (let frame = 0; frame < 30 * 125; frame++) {
+      const value = (frame % 127 + 1) / 128;
+      mic.frame(value);
+      for (let i = 0; i < 128; i++) expected.writeInt16LE(Math.trunc(value * 0x7fff), (frame * 128 + i) * 2);
+      await vi.advanceTimersByTimeAsync(8);
+    }
+    await vi.advanceTimersByTimeAsync(800);
+    expect(onEvent).not.toHaveBeenCalledWith({ type: 'desktop.microphone', state: 'backpressure' });
+    expect(maxInFlight).toBe(1);
+    expect(Buffer.concat(delivered).equals(expected)).toBe(true);
+  } finally { await session.stop(); }
+});
+
 it('retries a declined packet together with later PCM, preserving each sample once', async () => {
   const accepted: number[] = [];
   let attempts = 0;

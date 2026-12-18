@@ -14,6 +14,7 @@ export interface PcmPlaybackItem {
 }
 export function createPcmPlaybackQueue(options: {
   remote?: boolean;
+  adaptive?: boolean;
   onFlush(items: PcmPlaybackItem[]): void;
 }): {
   push(item: PcmPlaybackItem, options?: { timelineAheadSeconds?: number }): void;

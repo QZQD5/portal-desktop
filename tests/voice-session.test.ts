@@ -14,7 +14,7 @@ afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 function setup(sampleRate = 24000, tones?: CallTones, mode?: 'dictation') {
   vi.useFakeTimers();
-  const sources: any[] = [];
+  const sources: any[] = [], rings: any[] = [];
   const context = { currentTime: 0, state: 'running', sampleRate, destination: {}, resume: vi.fn(), close: vi.fn().mockResolvedValue(undefined),
     createGain: vi.fn(() => ({
       gain: { setValueAtTime: vi.fn(), linearRampToValueAtTime: vi.fn(), cancelAndHoldAtTime: vi.fn() },
@@ -26,8 +26,9 @@ function setup(sampleRate = 24000, tones?: CallTones, mode?: 'dictation') {
     createBuffer: (_channels: number, length: number, rate: number) => ({ duration: length / rate, sampleRate: rate,
       samples: new Float32Array(length), copyToChannel(samples: Float32Array) { this.samples.set(samples); } }),
     createBufferSource: () => {
-      const source = { buffer: undefined, connect() {}, disconnect() {}, start: vi.fn(), stop: vi.fn(), onended: () => {} };
-      sources.push(source); return source;
+      const source = { loop: false, buffer: undefined, connect() {}, disconnect() {},
+        start: vi.fn(() => { (source.loop ? rings : sources).push(source); }), stop: vi.fn(), onended: () => {} };
+      return source;
     },
   };
   vi.stubGlobal('AudioContext', function () { return context; });
@@ -38,7 +39,7 @@ function setup(sampleRate = 24000, tones?: CallTones, mode?: 'dictation') {
   const event = vi.fn(), session = new VoiceSession(api, event, '', mode, tones);
   const audio = Buffer.alloc(24000 * 2).toString('base64');
   const chunk = (id = 'result', data = audio) => receive({ type: 'audio.delta', responseId: id, sampleRate: 24000, audio: data });
-  return { session, api, event, context, sources, receive: (event: VoiceEvent) => receive(event), chunk };
+  return { session, api, event, context, sources, rings, receive: (event: VoiceEvent) => receive(event), chunk };
 }
 
 async function fixture(sampleRate = 24000) {
@@ -52,27 +53,46 @@ it('plays quiet local ringback until connected and hangs up once without holding
   let ready!: () => void;
   f.api.start.mockImplementation(() => new Promise<void>(resolve => { ready = resolve; }));
   const start = f.session.start();
-  const pair = f.context.createOscillator.mock.results.map(result => result.value);
-  expect(pair).toHaveLength(2);
-  expect(pair[0].frequency.value).not.toBe(pair[1].frequency.value);
-  expect(pair.every(tone => tone.start.mock.calls.length === 1)).toBe(true);
+  expect(f.rings).toHaveLength(1);
+  const [ring] = f.rings;
+  const { samples, sampleRate } = ring.buffer;
+  const peak = (from: number, to: number) =>
+    Math.max(...samples.slice(from * sampleRate, to * sampleRate).map(Math.abs));
+  // Each chime climbs from low to high and leaves space at the loop boundary.
+  for (const [group, root] of [130.81, 164.81, 196, 261.63].entries()) {
+    for (const octave of [0, 1, 2]) {
+      const start = Math.round((0.075 + group * 0.495 + octave * 0.155) * sampleRate);
+      const hz = root * 2 ** octave;
+      const window = samples.slice(start, start + sampleRate * 0.12);
+      const component = (fn: (phase:number)=>number) => window.reduce(
+        (sum:number, s:number, i:number) => sum + s * fn(2 * Math.PI * hz * i / sampleRate), 0,
+      ) / window.length;
+      expect(Math.hypot(component(Math.cos), component(Math.sin))).toBeGreaterThan(0.015);
+    }
+  }
+  expect(peak(0, 2.5)).toBeLessThan(0.18);
+  expect(peak(0, 0.05)).toBe(0);
+  expect(peak(2.45, 2.5)).toBeLessThan(0.005);
+  expect(ring.buffer.duration).toBeCloseTo(2.5);
   const gain = f.context.createGain.mock.results[0].value.gain;
-  f.context.currentTime = 4;
-  await vi.advanceTimersByTimeAsync(4000);
-  expect(gain.linearRampToValueAtTime.mock.calls.filter(([level]: number[]) => level > 0 && level < .05)).toHaveLength(2);
+  f.context.currentTime = 6;
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(ring.stop).not.toHaveBeenCalled();
+  expect(f.event).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'desktop.microphone' }));
   f.receive({ type: 'desktop.voice', state: 'ready' });
   ready();
   await start;
-  expect(gain.cancelAndHoldAtTime).toHaveBeenCalledWith(4);
-  expect(pair.every(tone => tone.stop.mock.calls.length === 1)).toBe(true);
+  expect(gain.cancelAndHoldAtTime).toHaveBeenCalledWith(6);
+  expect(ring.stop).toHaveBeenCalledWith(6.015);
+  ring.onended();
   f.receive({ type: 'desktop.voice', state: 'connecting' });
   f.receive({ type: 'desktop.voice', state: 'ready' });
   await vi.advanceTimersByTimeAsync(5000);
-  expect(f.context.createOscillator).toHaveBeenCalledTimes(2);
+  expect(f.rings).toHaveLength(1);
   await f.session.stop(true);
   await f.session.stop(true);
   expect(f.api.stop).toHaveBeenCalledTimes(1);
-  expect(f.context.createOscillator).toHaveBeenCalledTimes(4);
+  expect(f.context.createOscillator).toHaveBeenCalledTimes(2);
   expect(f.context.close).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(400);
   expect(f.context.close).toHaveBeenCalledTimes(1);
@@ -81,18 +101,33 @@ it('plays quiet local ringback until connected and hangs up once without holding
   expect(vi.getTimerCount()).toBe(0);
 });
 
+it('fades immediately on pickup without holding the mic or overlapping the first reply', async () => {
+  const f = setup(48000, new CallTones());
+  const startup = f.session.start();
+  f.context.currentTime = 5;
+  await startup;
+  const [ring] = f.rings;
+  expect(ring.stop.mock.calls[0][0]).toBeCloseTo(5.015);
+  f.chunk('hello');
+  expect(ring.stop).toHaveBeenCalledTimes(1);
+  expect(ring.stop.mock.calls.at(-1)[0]).toBeLessThan(f.sources[0].start.mock.calls[0][0]);
+  ring.onended();
+  await f.session.stop();
+});
+
 it('cancels ringback immediately on cancelled dialing and never sounds on dictation or ordinary web calls', async () => {
   const tones = new CallTones();
   const f = setup(48000, tones);
   const pending = f.session.start();
   await f.session.stop(true);
   await pending;
-  expect(f.context.createOscillator).toHaveBeenCalledTimes(2);
+  expect(f.rings[0].stop).toHaveBeenCalledWith(0.015);
   expect(f.context.close).toHaveBeenCalledTimes(1);
   for (const silentSetup of [() => setup(48000, tones, 'dictation'), () => setup()]) {
     const silent = silentSetup();
     await silent.session.start();
     await silent.session.stop(true);
+    expect(silent.rings).toHaveLength(0);
     expect(silent.context.createOscillator).not.toHaveBeenCalled();
     expect(silent.context.close).toHaveBeenCalledTimes(1);
   }
@@ -176,6 +211,48 @@ it('plays a fast burst of two minutes of speech completely and acknowledges it o
   expect(f.api.send.mock.calls.map(([e]) => e.type)).toEqual(['playback.started', 'playback.ended']);
   expect(f.api.send).toHaveBeenLastCalledWith({ type: 'playback.ended', responseId: 'result', playedMs: 120000 });
   expect(f.sources.every(source => !source.stop.mock.calls.length)).toBe(true);
+  await f.session.stop();
+});
+
+it.each([24000, 44100, 48000])('starts desktop calls after 160 ms of PCM and keeps a jittered stream contiguous at %i Hz', async rate => {
+  const f = setup(rate, new CallTones());
+  await f.session.start();
+  const packet = Buffer.alloc(960 * 2, 0x25).toString('base64');
+  const intervals = [40, 40, 40, 40, 40, 100, 10, 10];
+  for (let i = 0; i < 32; i++) {
+    if (i) {
+      const ms = intervals[i % intervals.length];
+      f.context.currentTime += ms / 1000;
+      await vi.advanceTimersByTimeAsync(ms);
+    }
+    f.chunk('adaptive', packet);
+    if (i < 3) expect(f.sources).toHaveLength(0);
+    if (i === 3) {
+      expect(f.sources).toHaveLength(1);
+      expect(f.sources[0].start.mock.calls[0][0]).toBeCloseTo(0.14, 8);
+      expect(f.api.send).not.toHaveBeenCalled();
+    }
+  }
+  f.receive({ type: 'audio.done', responseId: 'adaptive' });
+  let end = 0.14;
+  for (const source of f.sources) {
+    expect(source.start.mock.calls[0][0]).toBeCloseTo(end, 8);
+    end += source.buffer.duration;
+    source.onended();
+  }
+  expect(end).toBeCloseTo(0.14 + 1.28, 8);
+  expect(f.api.send.mock.calls.map(([e]) => e.type)).toEqual(['playback.started', 'playback.ended']);
+  expect(f.api.send).toHaveBeenLastCalledWith({ type: 'playback.ended', responseId: 'adaptive', playedMs: 1280 });
+  await f.session.stop();
+});
+
+it.each(['web', 'dictation'] as const)('does not use desktop adaptive playback in %s', async kind => {
+  const f = kind === 'web' ? setup() : setup(24000, new CallTones(), 'dictation');
+  await f.session.start();
+  f.chunk('reply', Buffer.alloc(24000 * 2 * 0.16).toString('base64'));
+  expect(f.sources).toHaveLength(0);
+  f.receive({ type: 'audio.done', responseId: 'reply' });
+  expect(f.sources).toHaveLength(kind === 'web' ? 1 : 0);
   await f.session.stop();
 });
 

@@ -240,6 +240,17 @@ it('keeps late ASR ahead of its own reply in both directions and only confirms t
   expect(remaining).toMatch(/问题2.*回答2/);
 });
 
+it('keeps diagnostic text in the archive but excludes it from the next realtime voice context', async () => {
+  const { gateway, get } = fixture(vi.fn());
+  const content = 'LLM connection error: ECONNRESET request_id=abcd';
+  gateway.recordVoice('task-result:error', { scene_id: scene.scene_id, role: 'assistant',
+    source: 'agent-result', content, spokenText: content }, connection.endpoint);
+  const [reply] = gateway.recentVoiceContext(connection.endpoint, scene.scene_id);
+  expect(reply.content).toContain('连接');
+  expect(JSON.stringify(reply)).not.toMatch(/LLM|ECONNRESET|abcd/);
+  expect((await (await get('local-history')).json()).messages).toMatchObject([{content}]);
+});
+
 it('retains a correction across redial and delivers the final interruption after a pending snapshot was accepted', () => {
   const { gateway } = fixture(async () => new Response(null, { status: 204 }));
   const { endpoint } = connection;
@@ -260,10 +271,10 @@ it('retains a correction across redial and delivers the final interruption after
     playbackStatus: 'cancelled', playbackReason: 'user_interruption',
   }]);
   gateway.recordPlayback(endpoint, sceneId, 'call', { ...row, playbackStatus: 'cancelled',
-    playbackReason: 'user_interruption', playedMs: 388 });
+    playbackReason: 'user_interruption', playedMs: 388, speechDuringPlayback: true });
   gateway.confirmVoiceContext(sceneId, final);
   const measured = gateway.voiceContext(endpoint, sceneId)!;
-  expect(JSON.parse(measured.suffix.split('\n').at(-2)!).messages).toMatchObject([{ replyId: id, playedMs: 388 }]);
+  expect(JSON.parse(measured.suffix.split('\n').at(-2)!).messages).toMatchObject([{ replyId: id, playedMs: 388, speechDuringPlayback: true }]);
   gateway.confirmVoiceContext(sceneId, measured);
   expect(gateway.voiceContext(endpoint, sceneId)).toBeUndefined();
 });
@@ -318,10 +329,10 @@ it('keeps only playback facts for a cut-off draft until the matching handoff is 
   const expected = { source: 'voice-assistant', provider: 'doubao', replyId: row.replyId,
     playbackStarted: true, playbackStatus: 'cancelled', playbackReason: 'text_interruption' };
   expect(JSON.parse(first.suffix.split('\n').at(-2)!)).toEqual({ messages: [], playbackEvents: [expected] });
-  gateway.recordPlayback(endpoint, sceneId, 'call', { ...row, playedMs: 253 });
+  gateway.recordPlayback(endpoint, sceneId, 'call', { ...row, playedMs: 253, speechDuringPlayback: true });
   gateway.confirmVoiceContext(sceneId, first);
   const final = gateway.voiceContext(endpoint, sceneId)!;
-  expect(final.playbackEvents).toEqual([{ ...expected, playedMs: 253 }]);
+  expect(final.playbackEvents).toEqual([{ ...expected, playedMs: 253, speechDuringPlayback: true }]);
   gateway.confirmVoiceContext(sceneId, final);
   expect(gateway.voiceContext(endpoint, sceneId)).toBeUndefined();
 });

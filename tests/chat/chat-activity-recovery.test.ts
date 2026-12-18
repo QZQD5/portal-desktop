@@ -71,6 +71,52 @@ it.each([204, 503, 'offline'])('releases an unconfirmed Home send after a bounde
   } finally { f.runtime.dispose(); }
 });
 
+it.each([
+  { home: false, fault: 'http' },
+  { home: false, fault: 'timeout' },
+  { home: true, fault: 'network' },
+])('labels a $fault chat probe failure, without logging identity or retry noise (Home=$home)', async ({home, fault}) => {
+  const route = home ? '/v1/me/heart/chat/api/stream/active' : '/health';
+  vi.stubGlobal('location', new URL('beings://chat/?scene_id=private-room' + (home ? '&home_session=77' : '')));
+  const f = await fixture(home ? '/v1/me/heart/chat' : '');
+  const logs = vi.mocked(console.info);
+  const probe = async (response: () => Promise<Response>) => {
+    f.fetcher.mockImplementationOnce(response);
+    window.dispatchEvent(new Event('online'));
+    expect(new URL(f.fetcher.mock.calls.at(-1)![0]).pathname).toBe(route);
+    await vi.advanceTimersByTimeAsync(10);
+  };
+  try {
+    await vi.advanceTimersByTimeAsync(10);
+    logs.mockClear();
+    // A busy Home stream is as reachable as a 204 idle stream.
+    await probe(async () => home ? Response.json({stream_id:'private-id',finished:false}) : new Response('OK fixture'));
+    expect(f.state.connection).toBe('online');
+    expect(logs.mock.calls).toHaveLength(0);
+    const fail = async () => {
+      if (fault === 'http') return new Response('private-body', {status:503});
+      if (fault === 'timeout') throw new DOMException('private-body', 'TimeoutError');
+      throw new TypeError('private-body');
+    };
+    await probe(fail);
+    expect(f.state.connection).toBe('degraded');
+    expect(f.state.banner).toContain('聊天连接不稳定');
+    await probe(fail);
+    expect(f.state.connection).toBe('reconnecting');
+    expect(f.state.banner).toContain('恢复聊天连接');
+    expect(logs.mock.calls).toHaveLength(1);
+    const [tag, details] = logs.mock.calls[0];
+    expect(tag).toBe('[chat-health]');
+    expect(JSON.parse(details)).toEqual({
+      source: home ? 'home-active' : 'being-health', kind: fault, offline: false,
+      elapsedMs: expect.any(Number), ...(fault === 'http' ? {status:503} : {}),
+    });
+    await probe(async () => home ? new Response(null, {status:204}) : new Response('OK fixture'));
+    expect(f.state.connection).toBe('online');
+    expect(f.state.banner).toBe('');
+  } finally { f.runtime.dispose(); }
+});
+
 it('ignores delayed health results and browser events after the scene owner is disposed', async () => {
   const onConnection = vi.fn();
   const f = await fixture('', {onConnection});

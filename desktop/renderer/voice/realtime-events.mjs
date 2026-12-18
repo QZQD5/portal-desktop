@@ -55,6 +55,11 @@ export const GatewayServerEvent = Object.freeze({
 
 export const GatewayTaskEvent = Object.freeze({
   SNAPSHOT: 'task.snapshot',
+  QUEUED: 'task.queued',
+  QUEUE_FULL: 'task.queue_full',
+  SUBMITTING: 'task.submitting',
+  RETRYING: 'task.retrying',
+  UNCONFIRMED: 'task.unconfirmed',
   ACCEPTED: 'task.accepted',
   SCHEDULED: 'task.scheduled',
   SCHEDULED_FIRED: 'task.scheduled.fired',

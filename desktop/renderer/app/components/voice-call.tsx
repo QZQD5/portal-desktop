@@ -1,12 +1,25 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
-import { Captions, ChevronDown, GripVertical, Hand, Mic, MicOff, Phone } from 'lucide-react';
+import {
+  Captions,
+  ChevronDown,
+  GripVertical,
+  Hand,
+  Mic,
+  MicOff,
+  Phone,
+  PhoneCall,
+} from 'lucide-react';
 import {
   formatCallDuration,
+  maxImmediateTasks,
   type VoiceAction,
   type VoiceAPI,
+  type VoicePresentation,
   type VoiceState,
+  type VoiceWork,
 } from '../../../shared/voice';
+import { taskTopic } from '../../../shared/voice-supervision';
 import { Dialog } from '../../shared/components/dialog';
 import { useLocale } from '../../shared/hooks/use-locale';
 import { t } from '../../locales/voice';
@@ -45,6 +58,86 @@ function CaptionsPanel({ state, name }: Pick<CallProps, 'state' | 'name'>) {
       )}
       {!state.userTranscript && !state.transcript && <p>{t('waitingForSpeech')}</p>}
     </div>
+  );
+}
+
+function callTasks(presentation?: VoicePresentation) {
+  if (!presentation?.tasks) return [];
+  const pending = (task: VoiceWork) =>
+    ['queued', 'submitting', 'running', 'delegated'].includes(task.status);
+  // A snapshot also contains old calls, reminders and individual tool invocations.
+  const tasks = presentation.tasks.filter((task) => {
+    if (task.sceneId !== presentation.sceneId || task.chatStreamId || task.id.startsWith('tool:'))
+      return false;
+    return (
+      pending(task) ||
+      (task.taskNumber && (task.completedAt ?? task.startedAt) >= presentation.since)
+    );
+  });
+  // Once a new group starts, the old numbers no longer identify the same requests.
+  const first = tasks.findLastIndex((task) => task.taskNumber === 1);
+  const batch = tasks.slice(Math.max(0, first));
+  // Make room for new rows by retiring only the oldest finished ones.
+  const overflow = batch.length - maxImmediateTasks;
+  if (overflow <= 0) return batch;
+  const retired = batch
+    .filter((task) => !pending(task))
+    .sort((a, b) => (a.completedAt ?? a.startedAt) - (b.completedAt ?? b.startedAt))
+    .slice(0, overflow);
+  return batch.filter((task) => !retired.includes(task));
+}
+
+function taskStatus(task: VoiceWork, position: number) {
+  switch (task.status) {
+    case 'queued':
+      return t('taskQueued', { position });
+    case 'submitting':
+      return t('taskSubmitting');
+    case 'accepted':
+      return t('taskAccepted');
+    case 'running':
+      return task.entries.at(-1)?.type === 'think' ? t('taskThinking') : t('taskRunning');
+    case 'delegated':
+      return t('taskDelegated');
+    case 'completed':
+      return t('taskCompleted');
+    case 'failed':
+      return t('taskFailed');
+    case 'cancelled':
+      return t('taskCancelled');
+    default:
+      return t('taskUnconfirmed');
+  }
+}
+
+function TaskProgress({ tasks, limit }: { tasks: VoiceWork[]; limit?: number }) {
+  let position = 0;
+  const topics = {
+    weather: t('taskWeather'),
+    schedule: t('taskSchedule'),
+    inbox: t('taskInbox'),
+    news: t('taskNews'),
+  };
+  return (
+    <section className={styles.tasks} aria-live="polite" aria-label={t('callTasks')} tabIndex={0}>
+      {limit && <p>{t('taskQueueFull', { limit })}</p>}
+      <ol>
+        {tasks.map((task) => {
+          // Captions may be off. Never echo names, message bodies or tool output here.
+          const topic = taskTopic(task.objective);
+          if (task.status === 'queued') position++;
+          return (
+            <li key={task.id} data-status={task.status}>
+              <span>
+                {task.taskNumber ? t('callTaskNumber', { number: task.taskNumber }) : t('callTask')}
+              </span>
+              <span>{topic && topics[topic]}</span>
+              <strong>{taskStatus(task, position)}</strong>
+            </li>
+          );
+        })}
+      </ol>
+    </section>
   );
 }
 
@@ -105,6 +198,9 @@ export function VoiceCall({ state, command, name, beingId, callWindow }: CallPro
   const { initial, palette } = beingMonogram(name, beingId);
   const since = state.call?.connectedAt;
   const speaking = ready && state.call?.speaking;
+  const ending = ready && state.call?.ending;
+  const interruptLabel = ending ? t('keepTalking') : t('interruptReply');
+  const restoreLabel = ending ? t('keepTalking') : t('expandCall');
   const isMuted = state.muted;
   const muteLabel = isMuted ? t('resumeMicrophone') : t('pauseMicrophone');
   const endLabel = since ? t('endCall') : t('cancelConnection');
@@ -166,17 +262,24 @@ export function VoiceCall({ state, command, name, beingId, callWindow }: CallPro
         <button
           className={styles.restore}
           type="button"
-          aria-label={t('expandCall')}
-          title={t('expandCall')}
+          aria-label={restoreLabel}
+          title={restoreLabel}
           onClick={() => {
+            if (ending) return command('interrupt');
             if (panel && callWindow) void callWindow('restore').catch(() => {});
             setMinimized(false);
           }}
         >
           {avatar}
           <span className={styles.miniInfo}>
-            <strong>{name}</strong>
-            {ready && since ? <CallTime since={since} /> : <span>{status}</span>}
+            <strong>{ending ? t('endingCall') : name}</strong>
+            {ending ? (
+              <span>{t('keepTalking')}</span>
+            ) : ready && since ? (
+              <CallTime since={since} />
+            ) : (
+              <span>{status}</span>
+            )}
           </span>
         </button>
         {mute}
@@ -185,6 +288,8 @@ export function VoiceCall({ state, command, name, beingId, callWindow }: CallPro
     );
     return panel ? createPortal(compact, panel.document.body) : compact;
   }
+  const tasks = callTasks(state.presentation);
+  const hasTasks = tasks.length > 0 || !!state.call?.queueLimit;
   return (
     <Dialog
       open
@@ -195,6 +300,7 @@ export function VoiceCall({ state, command, name, beingId, callWindow }: CallPro
       data-speaking={!!speaking}
       data-dialing={!ready}
       data-captions={captions}
+      data-tasks={hasTasks}
       style={{ '--call-level': level } as CSSProperties}
     >
       <header className={styles.heading}>
@@ -232,7 +338,7 @@ export function VoiceCall({ state, command, name, beingId, callWindow }: CallPro
         <h2 title={name}>{name}</h2>
         <div className={styles.status}>
           {since !== undefined && <CallTime since={since} />}
-          <span role="status">{status}</span>
+          <span role="status">{ending ? t('endingCall') : status}</span>
         </div>
       </div>
       <div className={styles.middle}>
@@ -253,18 +359,19 @@ export function VoiceCall({ state, command, name, beingId, callWindow }: CallPro
           </div>
         )}
       </div>
+      {hasTasks && <TaskProgress tasks={tasks} limit={state.call?.queueLimit} />}
       <footer className={styles.actions}>
         {mute}
         {hangUp}
         <button
           type="button"
           disabled={!ready}
-          aria-label={t('interruptReply')}
-          title={t('interruptReply')}
+          aria-label={interruptLabel}
+          title={interruptLabel}
           onClick={() => command('interrupt')}
         >
-          <Hand aria-hidden="true" />
-          <span>{t('stopSpeaking')}</span>
+          {ending ? <PhoneCall aria-hidden="true" /> : <Hand aria-hidden="true" />}
+          <span>{ending ? t('keepTalking') : t('stopSpeaking')}</span>
         </button>
       </footer>
     </Dialog>

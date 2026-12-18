@@ -4,6 +4,7 @@ import type { VoiceAPI, VoiceAction, VoiceState, VoicePresentation } from '../..
 import { publicErrorMessage } from '../../shared/errors';
 import { VoiceSession } from './session';
 import { CallTones } from './call-tones';
+import { CallFarewell } from './call-farewell';
 
 const idle: VoiceState = {
   state: 'stopped',
@@ -24,6 +25,7 @@ export function useVoice(
   desktopCall = false,
 ) {
   const [tones] = useState(() => new CallTones());
+  const farewell = useRef<CallFarewell | undefined>(undefined);
   const session = useRef<VoiceSession | undefined>(undefined);
   const finishing = useRef<VoiceSession | undefined>(undefined);
   const dictated = useRef(onDictated);
@@ -48,12 +50,14 @@ export function useVoice(
       generation.current += 1;
       const current = session.current;
       session.current = undefined;
+      farewell.current?.cancel();
+      farewell.current = undefined;
       tones.cancel();
       void current?.stop().catch(() => {});
     };
   }, [api, scope, tones]);
   const command = useCallback(
-    (action: VoiceAction) => {
+    function command(action: VoiceAction) {
       if (!api) {
         setState((value) => ({ ...value, state: 'error', error: t('voiceServiceUnavailable') }));
         return;
@@ -75,6 +79,7 @@ export function useVoice(
           api,
           (event) => {
             if (session.current !== current) return;
+            farewell.current?.receive(event);
             if (event.type === 'desktop.playback') {
               setState((value) =>
                 value.call
@@ -119,11 +124,19 @@ export function useVoice(
               lastPresentation.current = presentation;
               setState((value) => ({ ...value, presentation }));
             }
+            if (event.type === 'task.queue_full') {
+              const limit = event.limit;
+              if (typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0)
+                setState((value) =>
+                  value.call ? { ...value, call: { ...value.call, queueLimit: limit } } : value,
+                );
+            }
             if (event.type === 'desktop.voice') {
               const connectedAt =
                 typeof event.connectedAt === 'number' ? event.connectedAt : Date.now();
               if (event.state === 'stopped' || event.state === 'error') {
                 session.current = undefined;
+                farewell.current = undefined;
                 void current.stop().catch(() => {});
               }
               if (['stopped', 'connecting', 'ready', 'error'].includes(String(event.state)))
@@ -206,6 +219,9 @@ export function useVoice(
                 while (rows.length > 64) rows.shift();
                 return {
                   ...value,
+                  call: value.call?.queueLimit
+                    ? { ...value.call, queueLimit: undefined }
+                    : value.call,
                   userTranscript: rows[rows.length - 1].text,
                   userTranscripts: rows,
                   transcript: '',
@@ -227,9 +243,23 @@ export function useVoice(
           desktopCall ? tones : undefined,
         );
         session.current = current;
+        if (desktopCall && !mode)
+          farewell.current = new CallFarewell(
+            (ending) => {
+              if (session.current !== current) return;
+              setState((value) =>
+                value.call ? { ...value, call: { ...value.call, ending } } : value,
+              );
+            },
+            () => {
+              if (session.current === current) command('stop');
+            },
+          );
         void current.start().catch((error) => {
           if (generation.current !== request) return;
           session.current = undefined;
+          farewell.current?.cancel();
+          farewell.current = undefined;
           setState((value) => ({
             ...value,
             state: 'error',
@@ -270,6 +300,8 @@ export function useVoice(
         generation.current++;
         const current = session.current;
         session.current = undefined;
+        farewell.current?.cancel();
+        farewell.current = undefined;
         setState((value) => ({
           ...idle,
           presentation: value.presentation || lastPresentation.current,
@@ -277,9 +309,14 @@ export function useVoice(
         void current?.stop(true).catch(() => {});
       } else if (session.current?.mode === 'dictation') return;
       else if (action === 'mute') {
+        farewell.current?.mute(!state.muted);
         session.current?.mute(!state.muted);
         setState((value) => ({ ...value, muted: !value.muted, inputLevel: 0 }));
-      } else if (action === 'interrupt') session.current?.interrupt();
+      } else if (action === 'interrupt') {
+        const ending = farewell.current?.ending;
+        farewell.current?.cancel();
+        if (!ending) session.current?.interrupt();
+      }
     },
     [api, dictationAvailable, state.muted, sceneId, desktopCall, tones],
   );

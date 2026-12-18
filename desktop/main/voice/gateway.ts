@@ -5,11 +5,13 @@ import type { ChatScene } from '../../shared/chat/scenes';
 import {
   DEFAULT_SOPHON_VOICE,
   voiceHandshakeFailure,
+  type VoiceCallTranscriptRow,
   type VoiceEvent,
   type VoiceSpeakerUpdate,
 } from '../../shared/voice';
 import { RealtimeVoice, type VoiceWireHandlers } from '../../shared/voice-realtime';
 import { pendingCallMemoryKey, voiceReply, VoiceTasks } from '../../shared/voice-tasks';
+import { voiceFailureReply } from '../../shared/voice-failure';
 import { sensitiveVoiceText } from '../../shared/voice-utilities';
 import { NativeChatGateway } from '../chat/native-gateway';
 import type { ArchivedMessage } from '../chat/native-history';
@@ -27,6 +29,8 @@ import {
 import { afterTextChat, VoiceOpeningMemory } from './opening-memory-cache';
 import type { OpeningMemory } from './opening-memory';
 import { CallGreetings } from './call-greetings';
+import { VoiceCallQuality } from './quality';
+import { MutationQueue } from '../app/mutations';
 import type { SecretStorage } from '../app/settings';
 
 export interface VoiceBinding {
@@ -36,6 +40,7 @@ export interface VoiceBinding {
 }
 export interface GatewayOptions {
   directory: string;
+  ringbackMs?: number;
   secretStorage?: SecretStorage;
   canPrepareOpeningMemory?(): boolean;
   resources: string;
@@ -45,11 +50,13 @@ export interface GatewayOptions {
   townName?(): string;
   emit(event: VoiceEvent): void;
   logConnection?(
-    event: 'gateway-open' | 'gateway-error' | 'session-ready' | 'session-failed',
+    event: 'gateway-open' | 'gateway-error' | 'gateway-close' | 'session-ready' | 'session-failed',
     elapsedMs: number,
     code?: string | number,
   ): void;
   onCallMemoryError?(callId: string, message: string): void;
+  logTiming?(sample: { turn: number; phase: string; elapsedMs: number; provider: string }): void;
+  logQuality?(summary: ReturnType<VoiceCallQuality['summary']>): void;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -128,12 +135,16 @@ function openProvider(
       transient || undefined,
     );
   });
-  socket.on('close', (code) => handlers.close(code));
+  socket.on('close', (code) => {
+    log?.('gateway-close', Math.round(performance.now() - dialedAt), code);
+    handlers.close(code);
+  });
   return {
     get bufferedAmount() {
       return socket.bufferedAmount;
     },
     send(text: string) {
+      if (socket.readyState !== WebSocket.OPEN) throw new Error('Voice socket is closed');
       socket.send(text);
     },
     close() {
@@ -161,7 +172,10 @@ export class VoiceGateway {
     return this.options.packaged ? undefined : this.options.env || process.env;
   }
   private voiceScene = '';
+  private markTiming?: (phase: string, turnId: string) => void;
   private tasks = new Map<string, VoiceTasks>();
+  // Heart exposes a single active stream per Being, even across desktop scenes.
+  private voiceDispatch = new MutationQueue();
   private account = '';
   private generation = 0;
   private get conversation() {
@@ -187,9 +201,12 @@ export class VoiceGateway {
       },
       onReply: (scene, text, seq, user) => {
         this.openingMemory?.schedule(afterTextChat);
-        if (user && text) this.greetings.finished(scene, 'text');
+        const diagnostic = voiceFailureReply(text);
+        if (user && text && !diagnostic)
+          this.greetings.finished(scene, 'text', { role: 'assistant', content: text });
         if (scene !== this.voiceScene || !this.conversation) return;
-        if (!sensitiveVoiceText.test(text)) this.conversation.syncTextTurn(user, text, seq);
+        if (!sensitiveVoiceText.test(text))
+          this.conversation.syncTextTurn(user, diagnostic?.text ?? text, seq);
         const speech = voiceReply(text);
         this.conversation.speak(speech.text, [], 'text', {
           textSeq: seq,
@@ -236,6 +253,8 @@ export class VoiceGateway {
           busy: () =>
             this.options.canPrepareOpeningMemory?.() === false ||
             !!this.session ||
+            !!this.voiceDispatch.pending ||
+            this.chat.textInFlight ||
             !!this.chat.activeText(this.options.binding()?.scene.scene_id ?? '') ||
             Array.from(this.tasks.values()).some((tasks) => tasks.memoryPending),
           request: (route, init) => this.requestBeing(binding.connection, route, init),
@@ -278,7 +297,11 @@ export class VoiceGateway {
         ? this.tasks
             .get(sceneId)
             ?.taskContext()
-            .filter((task) => ['queued', 'running', 'delegated'].includes(task.status))
+            .filter((task) =>
+              ['queued', 'submitting', 'accepted', 'running', 'delegated', 'unconfirmed'].includes(
+                task.status,
+              ),
+            )
             .map(({ objective, status }) => ({ objective, status }))
         : undefined;
     const inCall =
@@ -294,7 +317,9 @@ export class VoiceGateway {
       endpoint,
       sceneId,
       tasks,
-      inCall ? { profile: this.voiceProfile } : undefined,
+      inCall
+        ? { profile: this.voiceProfile, callSpeech: this.conversation?.callSpeech }
+        : undefined,
     );
   }
   async request(pathname: string, init: RequestInit = {}) {
@@ -420,6 +445,14 @@ export class VoiceGateway {
     const openingMemory = this.openingMemory;
     const tasks = new VoiceTasks({
       callbackHost: true,
+      runExclusive: this.voiceDispatch.run,
+      textInFlight: () => this.chat.textInFlight,
+      onTiming: (phase, turnId) => {
+        if (this.voiceScene === id) this.markTiming?.(phase, turnId);
+      },
+      onWait: (turnId, text) => {
+        if (this.voiceScene === id) this.conversation?.speakProgress(turnId, text);
+      },
       textWork: () => this.chat.activeText(id),
       updateText: (streamId, order, objective) =>
         this.chat.updateText(id, streamId, order, objective),
@@ -439,6 +472,8 @@ export class VoiceGateway {
         } else openingMemory?.schedule();
       },
       history: () => this.chat.recentVoiceContext(connection.endpoint, id),
+      callSpeech: (turnId) =>
+        this.voiceScene === id ? this.conversation?.speechBefore(turnId) : undefined,
       playbackEvents: () => this.chat.pendingPlayback(connection.endpoint, id),
       profile: () => (this.voiceScene === id ? this.voiceProfile : undefined),
       onHistoryAccepted: (handoff) => {
@@ -454,9 +489,12 @@ export class VoiceGateway {
       emit: (event) => {
         if (this.voiceScene === id && this.conversation) this.options.emit(event);
       },
-      speak: (text, ids, speechSource) => {
+      speak: (text, ids, speechSource, delivery) => {
         if (this.voiceScene === id)
-          this.conversation?.speak(text, ids, 'announcement', { speechSource });
+          this.conversation?.speak(text, ids, 'announcement', {
+            speechSource,
+            taskTurn: delivery?.turnId,
+          });
       },
       onTask: (task) => {
         if (this.voiceScene === id) this.conversation?.refreshTaskContext();
@@ -493,7 +531,7 @@ export class VoiceGateway {
     this.tasks.set(id, tasks);
     return tasks;
   }
-  private createConversation(binding: VoiceBinding) {
+  private createConversation(binding: VoiceBinding, pickupAt: number) {
     const { scene, connection } = binding;
     const outputPreferences = this.speakerPreferences(connection.endpoint);
     let sophon: SophonConnection | undefined;
@@ -504,11 +542,26 @@ export class VoiceGateway {
     }
     const tasks = this.sceneTasks(binding),
       sessionId = randomUUID();
+    let quality: VoiceCallQuality | undefined;
+    const markTiming = (phase: string, id: string) => {
+      if (this.markTiming !== markTiming) return;
+      const sample = quality?.record(phase, id);
+      if (sample) this.options.logTiming?.(sample);
+    };
+    this.markTiming = markTiming;
     let connectedAt: number | undefined;
+    let lastTurn: VoiceCallTranscriptRow | undefined;
     // Ordinary typed turns invalidate the next call's cache, not this conversation's opening profile.
     this.callMemory = this.openingMemory?.current();
     const voice = new RealtimeVoice({
+      desktopCall: true,
+      pickupAt,
+      onTiming: markTiming,
       greeting: () => this.greetings.choose(scene.scene_id, this.currentCallMemory),
+      followUp: (user, reply) => {
+        if (this.chat.textInFlight || this.chat.activeText(scene.scene_id)) return;
+        return this.greetings.followUp(user, reply, this.currentCallMemory);
+      },
       connect: (handlers) =>
         openProvider(binding, this.fixture, handlers, this.options.logConnection, sophon),
       outputPreferences,
@@ -527,7 +580,11 @@ export class VoiceGateway {
         being_name: binding.beingName,
         scene,
         // Unspoken drafts are neither facts nor conversation history.
-        being_memory: this.callMemory && { ...this.callMemory, greetings: undefined },
+        being_memory: this.callMemory && {
+          ...this.callMemory,
+          greetings: undefined,
+          followUps: undefined,
+        },
         playbackEvents: this.chat.pendingPlayback(connection.endpoint, scene.scene_id),
       }),
       taskContext: () => tasks.taskContext(),
@@ -540,21 +597,35 @@ export class VoiceGateway {
           (row.speechSource === 'being-greeting' || row.speechSource === 'client-greeting')
         )
           this.greetings.played(row.content);
+        if (row.playbackStatus === 'started' && row.speechSource === 'being-follow-up')
+          this.greetings.playedFollowUp(row.spokenText ?? row.content);
         this.chat.recordPlayback(connection.endpoint, scene.scene_id, sessionId, row);
       },
-      onCallMemory: (callId, transcript) => tasks.saveCallMemory(callId, transcript),
+      onCallMemory: (callId, transcript) => {
+        lastTurn = transcript.at(-1);
+        tasks.saveCallMemory(callId, transcript);
+      },
       emit: (event) => {
         if (this.conversation !== voice) return;
         if (event.type === 'desktop.voice') {
           if (event.state === 'ready') {
+            if (quality) quality.reconnects++;
+            else if (this.options.logTiming || this.options.logQuality)
+              quality = new VoiceCallQuality(outputPreferences.provider ?? 'doubao');
             connectedAt ??= Date.now();
             event = { ...event, connectedAt };
           } else if (
             (event.state === 'stopped' || event.state === 'error') &&
             connectedAt !== undefined
           ) {
+            if (quality) this.options.logQuality?.(quality.summary());
+            quality = undefined;
             this.chat.recordCall(connection.endpoint, scene, sessionId, connectedAt);
-            this.greetings.finished(scene.scene_id, 'call');
+            this.greetings.finished(
+              scene.scene_id,
+              event.state === 'error' ? 'disconnected' : 'call',
+              lastTurn,
+            );
             connectedAt = undefined;
             this.options.emit({ type: 'call.saved', sceneId: scene.scene_id });
           }
@@ -615,6 +686,7 @@ export class VoiceGateway {
       if (mode === 'dictation') throw new Error(t('noExternalDictation'));
       return this.legacy.start();
     }
+    const pickupAt = performance.now() + (this.options.ringbackMs ?? 5_000);
     const generation = this.generation;
     if (mode === 'dictation') await this.syncBinding();
     else await this.ensure();
@@ -635,7 +707,7 @@ export class VoiceGateway {
             dictation: true,
             emit: (event) => this.options.emit(event),
           })
-        : this.createConversation(binding);
+        : this.createConversation(binding, pickupAt);
     this.voiceScene = binding.scene.scene_id;
     this.session = { client: voice, mode };
     try {
@@ -676,6 +748,7 @@ export class VoiceGateway {
     if (this.conversation) this.tasks.get(this.voiceScene)?.suspend();
     this.session?.client.stop();
     this.session = undefined;
+    this.markTiming = undefined;
     this.voiceScene = '';
     this.callMemory = undefined;
     this.openingMemory?.schedule();
@@ -688,6 +761,7 @@ export class VoiceGateway {
     this.greetings = new CallGreetings();
     for (const tasks of this.tasks.values()) tasks.dispose();
     this.tasks.clear();
+    this.voiceDispatch = new MutationQueue();
     this.chat.dispose();
     this.account = '';
   }

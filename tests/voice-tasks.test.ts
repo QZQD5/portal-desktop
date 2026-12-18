@@ -56,6 +56,556 @@ const fixture = (request: (path: string, init: RequestInit) => Promise<Response>
 };
 afterEach(() => vi.useRealTimers());
 
+it('keeps six independent jobs across a long busy stream, declines only the overflow and reports each result in order', async () => {
+  vi.useFakeTimers();
+  let busy = true;
+  const sent: string[] = [];
+  const f = fixture(async (_path, init) => {
+    if (init.method !== 'POST')
+      return busy ? Response.json({ stream_id: 'earlier', finished: false }) : idle();
+    const goal = JSON.parse(String(init.body)).message.split('\n')[0];
+    sent.push(goal);
+    return sse(content('结果是' + goal), frame('message_stop', {}));
+  });
+  const onWait = vi.fn();
+  const tasks = new VoiceTasks({ ...f.options, callbackHost: true, onWait });
+  const requests = ['查天气', '看私信', '查日程', '找新闻', '查待办', '看邮件', '查车票'].map((objective) =>
+    tool('spawn_thinking', { objective }),
+  );
+  try {
+    tasks.resume();
+    const results = (await Promise.all(requests.map((call) => tasks.run(call)))) as {
+      task_id: string;
+    }[];
+    expect(results[1]).toMatchObject({ status: 'queued', task_number: 2, ahead_count: 1 });
+    expect(results[5]).toMatchObject({ status: 'queued', task_number: 6, ahead_count: 5 });
+    expect(results[6]).toMatchObject({
+      status: 'rejected',
+      reason: 'queue_full',
+      user_message: expect.stringMatching(/6.*没/),
+    });
+    expect(await tasks.run(requests[2])).toMatchObject({
+      status: 'already_submitted',
+      task_id: results[2].task_id,
+    });
+    expect(f.emit.mock.calls.filter(([event]) => event.type === 'task.queue_full')).toEqual([
+      [{ type: 'task.queue_full', limit: 6 }],
+    ]);
+    await vi.advanceTimersByTimeAsync(65_000);
+    expect(sent).toEqual([]);
+    expect(tasks.taskContext().map((row) => row.status)).toEqual(Array(6).fill('queued'));
+    expect(onWait.mock.calls.flat().join('')).not.toMatch(/继续聊|接着聊/);
+    expect(
+      await tasks.run(tool('cancel_agent_task', { task_id: results[1].task_id })),
+    ).toMatchObject({ status: 'cancelled' });
+    expect(
+      await tasks.run(tool('get_agent_task_status', { task_id: results[2].task_id })),
+    ).toMatchObject({
+      tasks: [{ id: results[2].task_id, task_number: 3, queue_position: 2 }],
+    });
+    busy = false;
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(sent).toEqual(['查天气', '查日程', '找新闻', '查待办', '看邮件']);
+    expect(f.speak.mock.calls.map(([answer, ids]) => [answer, ids])).toEqual(
+      [0, 2, 3, 4, 5].map((index) => [
+        '结果是' + requests[index].args.objective,
+        [results[index].task_id],
+      ]),
+    );
+    expect(await tasks.run(tool('spawn_thinking', { objective: '查车票' }))).toMatchObject({
+      status: 'queued',
+      task_number: 1,
+    });
+  } finally {
+    tasks.dispose();
+  }
+});
+
+it('rechecks local text work after a free upstream probe and resumes after the original job releases the stream', async () => {
+  vi.useFakeTimers();
+  let local = false;
+  let probes = 0;
+  const f = fixture(async (_path, init) => {
+    if (init.method === 'POST') return sse(content('结果'), frame('message_stop', {}));
+    if (++probes === 1) local = true;
+    return idle();
+  });
+  const tasks = new VoiceTasks({ ...f.options, callbackHost: true, textInFlight: () => local });
+  try {
+    tasks.resume();
+    await tasks.run(tool('spawn_thinking', { objective: '整理今天的摘要' }));
+    await vi.advanceTimersByTimeAsync(2300);
+    expect(f.post.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(0);
+    local = false;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(f.speak).toHaveBeenCalledOnce();
+  } finally {
+    tasks.dispose();
+  }
+});
+
+it('waits for a slow identified result then continues the queue without posting either task twice', async () => {
+  vi.useFakeTimers();
+  let finished = false;
+  const posts: string[] = [];
+  const f = fixture(async (route, init) => {
+    if (init.method === 'POST') {
+      const message = JSON.parse(String(init.body)).message.split('\n')[0];
+      posts.push(message);
+      if (posts.length === 1)
+        return Response.json({ stream_id: 'slow', scene_id: 'room' }, { status: 202 });
+      return sse(content('第二件的结果'), frame('message_stop', {}));
+    }
+    if (route.includes('after='))
+      return Response.json({
+        stream_id: 'slow',
+        scene_id: 'room',
+        finished,
+        events: finished
+          ? [
+              { seq: 1, event: 'content_block_delta', data: { delta: { text: '第一件的结果' } } },
+              { seq: 2, event: 'message_stop', data: {} },
+            ]
+          : [],
+      });
+    return idle();
+  });
+  const tasks = new VoiceTasks({ ...f.options, callbackHost: true });
+  try {
+    tasks.resume();
+    await tasks.run(tool('spawn_thinking', { objective: '查天气' }));
+    await vi.advanceTimersByTimeAsync(20);
+    await tasks.run(tool('spawn_thinking', { objective: '查私信' }));
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(posts).toEqual(['查天气']);
+    expect(f.speak).not.toHaveBeenCalled();
+    const overview = () =>
+      tasks.run({
+        ...tool('get_agent_task_status', { list_all: true }),
+        transcript: '这两个任务的进度呢',
+      });
+    expect(await overview()).toMatchObject({
+      tasks: [
+        { task_number: 1, status: 'running' },
+        { task_number: 2, status: 'queued', queue_position: 1 },
+      ],
+    });
+    finished = true;
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(posts).toEqual(['查天气', '查私信']);
+    expect(f.speak.mock.calls.map(([text]) => text)).toEqual(['第一件的结果', '第二件的结果']);
+    expect(await overview()).toMatchObject({
+      tasks: [
+        { task_number: 1, status: 'completed', result: '' },
+        { task_number: 2, status: 'completed', result: '' },
+      ],
+    });
+  } finally {
+    tasks.dispose();
+  }
+});
+
+it('keeps the active item visible when later items in the same batch finish first', async () => {
+  const stored = Array.from({ length: 7 }, (_, i) =>
+    record(i === 0 ? 'delegated' : 'completed', {
+      taskNumber: i + 1,
+      id: String(i + 1),
+      result: '这是不该在总览里读出的结果' + i,
+      ...(i === 0 && { being: { subagents: { sub_running: 'running' } } }),
+    }),
+  );
+  const f = fixture(async () => idle(), stored);
+  const tasks = new VoiceTasks({ ...f.options, callbackHost: true });
+  try {
+    const summary = await tasks.run({
+      ...tool('get_agent_task_status', { list_all: true }),
+      transcript: '这几个任务都怎么样了？',
+    });
+    expect(summary).toMatchObject({
+      tasks: [
+        { task_number: 1, status: 'delegated' },
+        { task_number: 3 },
+        { task_number: 4 },
+        { task_number: 5 },
+        { task_number: 6 },
+        { task_number: 7 },
+      ],
+    });
+    expect(JSON.stringify(summary)).not.toContain('不该在总览里读出');
+  } finally {
+    tasks.dispose();
+  }
+});
+
+it('keeps bursty model progress off the microphone IPC path without losing tool receipts or the final answer', async () => {
+  vi.useFakeTimers();
+  const chunks = Array.from({length:400}, (_,i) => String(i)+' ');
+  const f = fixture(async (_route,init) => init.method === 'POST'
+    ? sse(...chunks.map(text => frame('thinking',{text})),
+        frame('tool_use',{name:'lookup',id:'tool'}),
+        frame('tool_result',{id:'tool',result:'ok'}),
+        ...chunks.map(content),frame('message_stop',{})) : idle());
+  const save = vi.fn(f.options.save);
+  const tasks = new VoiceTasks({...f.options,callbackHost:true,save});
+  try {
+    tasks.resume();
+    await tasks.run(tool('spawn_thinking',{objective:'读报告'}));
+    await vi.advanceTimersByTimeAsync(1);
+    const [final] = f.options.load() as {result:string;status:string;activity:{type:string;text?:string}[]}[];
+    expect(final.status).toBe('completed');
+    expect(final.result).toBe(chunks.join('').trim());
+    expect(final.activity.filter(row=>row.type==='think').map(row=>row.text).join('')).toBe(chunks.join(''));
+    expect(final.activity.slice(-2).map(row=>row.type)).toEqual(['tool','tool-result']);
+    const types = () => f.emit.mock.calls.map(([event])=>event.type);
+    const published = types().length;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(types()).toHaveLength(published);
+    expect.soft(save.mock.calls.length).toBeLessThan(16);
+    expect.soft(types().filter(type=>type==='task.output.delta').length).toBeLessThan(4);
+    expect(f.speak).toHaveBeenCalledTimes(1);
+  } finally { tasks.dispose(); }
+});
+
+it('only acknowledges a local queue entry until the actual server responds', async () => {
+  vi.useFakeTimers();
+  let busy = true;
+  const onWait = vi.fn();
+  const f = fixture(async (_route, init) => init.method === 'POST'
+    ? sse(content('明天晴。'), frame('message_stop', {}))
+    : busy ? Response.json({ stream_id:'other', finished:false }) : idle());
+  const timeline: string[] = [];
+  const tasks = new VoiceTasks({ ...f.options, callbackHost: true, onWait,
+    onTiming: phase => timeline.push(phase) });
+  try {
+    tasks.resume();
+    const call = tool('spawn_thinking', { objective:'查询天气' });
+    const receipt = await tasks.run(call);
+    expect(receipt).toMatchObject({ status:'queued' });
+    await vi.advanceTimersByTimeAsync(6500);
+    expect(f.post.mock.calls.some(([, options]) => options.method === 'POST')).toBe(false);
+    expect(onWait).toHaveBeenCalledExactlyOnceWith(call.turnId, expect.stringContaining('排'));
+    expect(timeline).toEqual(['task.queued']);
+    expect(f.emit.mock.calls.map(([e]) => e.type)).toEqual(['task.snapshot','task.queued']);
+    busy = false;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(timeline).toEqual(['task.queued','task.submit','task.received','task.first-text','task.completed']);
+    expect(f.speak).toHaveBeenCalledTimes(1);
+  } finally { tasks.dispose(); }
+});
+
+it('reports accepted without claiming success or resubmitting a 202 without a stream ID', async () => {
+  const f = fixture(async (_route, init) => init.method === 'POST' ? new Response(null,{status:202}) : idle());
+  const tasks = new VoiceTasks({ ...f.options, callbackHost: true });
+  try {
+    tasks.resume();
+    const call = tool('spawn_thinking', { objective:'发一封信' });
+    const {task_id} = await tasks.run(call) as {task_id:string};
+    await vi.waitFor(() => expect(f.speak).toHaveBeenCalledTimes(1));
+    expect(await tasks.run(call)).toMatchObject({ task_id, phase:'accepted' });
+    expect(await tasks.run(tool('get_agent_task_status', {task_id}))).toMatchObject({
+      tasks:[{status:'accepted',result_is_final:false}],
+    });
+    expect(f.speak.mock.calls[0][0]).toMatch(/收到|受理/);
+    expect(f.speak.mock.calls[0][0]).not.toMatch(/失败|聊天|202/);
+    expect(f.post.mock.calls.filter(([, options]) => options.method === 'POST')).toHaveLength(1);
+    expect(f.emit.mock.calls.map(([e]) => e.type)).not.toContain('task.failed');
+  } finally { tasks.dispose(); }
+});
+
+it('uses recent task time to offer one earlier update only in the scene that was slow', async () => {
+  vi.useFakeTimers();
+  const onWait = vi.fn();
+  let slow = true;
+  const f = fixture(async (_route, init) => {
+    if (init.method !== 'POST') return idle();
+    if (slow) await new Promise(resolve => setTimeout(resolve, 10_000));
+    return sse(content('已完成。'), frame('message_stop', {}));
+  });
+  const tasks = new VoiceTasks({ ...f.options, callbackHost: true, onWait });
+  const otherWait = vi.fn();
+  const other = new VoiceTasks({ ...fixture(async () => Response.json({finished:false})).options,
+    scene: () => ({ ...scene, scene_id: 'other' }), callbackHost: true, onWait: otherWait });
+  try {
+    tasks.resume();
+    other.resume();
+    const first = tool('spawn_thinking', { objective: '第一件' });
+    await tasks.run(first);
+    await vi.advanceTimersByTimeAsync(5_999);
+    expect(onWait).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(4_001);
+    expect(onWait).toHaveBeenCalledExactlyOnceWith(first.turnId, expect.stringContaining('确认'));
+    const second = tool('spawn_thinking', { objective: '第二件' });
+    await tasks.run(second);
+    await other.run(tool('spawn_thinking', { objective: '另一场景' }));
+    await vi.advanceTimersByTimeAsync(3_100);
+    expect(onWait.mock.calls[1][0]).toBe(second.turnId);
+    expect(otherWait).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(7_000);
+    slow = false;
+    await tasks.run(tool('spawn_thinking', { objective: '很快就做好' }));
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(onWait).toHaveBeenCalledTimes(2);
+    expect(f.speak).toHaveBeenCalledTimes(3);
+  } finally { tasks.dispose(); other.dispose(); }
+});
+
+it.each([true, false])('gives a nearly complete stream one chance to finish before a notice (finishes=%s)', async finishes => {
+  vi.useFakeTimers();
+  const onWait = vi.fn();
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const f = fixture(async (_route, init) => init.method !== 'POST' ? idle() :
+    new Response(new ReadableStream<Uint8Array>({ start(stream) { controller = stream; } }),
+      { headers: { 'Content-Type': 'text/event-stream' } }));
+  const tasks = new VoiceTasks({ ...f.options, callbackHost: true, onWait });
+  try {
+    tasks.resume();
+    const call = tool('spawn_thinking', { objective: '等最后一个数据包' });
+    await tasks.run(call);
+    await vi.advanceTimersByTimeAsync(5_700);
+    controller.enqueue(new TextEncoder().encode(content('核对完了。')));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(onWait).not.toHaveBeenCalled();
+    if (finishes) {
+      controller.enqueue(new TextEncoder().encode(frame('message_stop', {})));
+      controller.close();
+    }
+    await vi.advanceTimersByTimeAsync(6_000);
+    if (finishes) {
+      expect(onWait).not.toHaveBeenCalled();
+      expect(f.speak).toHaveBeenCalledTimes(1);
+    } else {
+      expect(onWait).toHaveBeenCalledExactlyOnceWith(call.turnId, expect.stringContaining('处理'));
+      expect(f.speak).not.toHaveBeenCalled();
+    }
+  } finally { tasks.dispose(); }
+});
+
+it.each(['right','unrelated'])('follows a 202 receipt only on its own stream (%s)', async stream => {
+  const f = fixture(async (route, init) => init.method === 'POST'
+    ? Response.json({stream_id:'right',scene_id:'room'},{status:202})
+    : route.endsWith('after=0') ? Response.json({
+      stream_id:stream,scene_id:'room',finished:true,events:[
+        {seq:1,event:'content_block_delta',data:{delta:{text:'正确的结果'}}},
+        {seq:2,event:'message_stop',data:{}},
+      ],
+    }) : idle());
+  const tasks = new VoiceTasks({ ...f.options, callbackHost:true });
+  try {
+    tasks.resume();
+    await tasks.run(tool('spawn_thinking',{objective:'整理清单'}));
+    await vi.waitFor(() => expect(f.speak).toHaveBeenCalledTimes(1));
+    expect(f.post.mock.calls.filter(([, opts]) => opts.method === 'POST')).toHaveLength(1);
+    expect(f.options.load()).toMatchObject([{status:stream === 'right' ? 'completed':'unconfirmed'}]);
+    expect(f.speak.mock.calls[0][0] === '正确的结果').toBe(stream === 'right');
+  } finally { tasks.dispose(); }
+});
+
+it.each(['complete', 'partial', 'conflict'])('resumes only the appended portion of a shared stream (%s)', async kind => {
+  const f = fixture(async (route, init) => init.method === 'POST'
+    ? Response.json({stream_id:'shared',after:2},{status:202})
+    : route.endsWith('after=2') ? Response.json({
+      stream_id:'shared',scene_id:'room',finished:true,events:[
+        {seq:1,event:'content_block_delta',data:{delta:{text:'上一个结果'}}},
+        {seq:2,event:'message_stop',data:{}},
+        {seq:3,event:'content_block_delta',data:{delta:{text:'当前结果'},
+          ...(kind==='conflict' && {client_task_id:'other'})}},
+        ...(kind==='partial' ? [] : [{seq:4,event:'message_stop',data:{}}]),
+      ],
+    }) : idle());
+  const tasks = new VoiceTasks({...f.options,callbackHost:true});
+  try {
+    tasks.resume();
+    await tasks.run(tool('spawn_thinking',{objective:'查询通知'}));
+    await vi.waitFor(()=>expect(f.speak).toHaveBeenCalledTimes(1));
+    expect(f.post.mock.calls.map(([route])=>route)).toContain('/api/stream/active?after=2');
+    expect(f.options.load()).toMatchObject([{status:kind==='complete'?'completed':'unconfirmed'}]);
+    expect(f.speak.mock.calls[0][0]).not.toContain('上一个结果');
+    expect(f.speak.mock.calls[0][0] === '当前结果').toBe(kind==='complete');
+  } finally { tasks.dispose(); }
+});
+
+it('times out a replay with heartbeat events but no task progress', async () => {
+  vi.useFakeTimers();
+  const f = fixture(async route => Response.json({
+    stream_id:'existing',finished:false,events:[{
+      seq:Number(route.split('after=')[1])+1,event:'ping',data:{},
+    }],
+  }),[record('running',{streamId:'existing',submitted:true})]);
+  const tasks = new VoiceTasks(f.options);
+  try {
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(f.options.load()).toMatchObject([{status:'unconfirmed',result:''}]);
+  } finally { tasks.dispose(); }
+});
+
+it.each(['sse','body','503','disconnect'])('keeps %s diagnostics out of speech and status, never retries a write', async kind => {
+  const diagnostic = 'LLM connection error: ECONNRESET request_id=abcd';
+  const f = fixture(async (_route, init) => {
+    if (init.method !== 'POST') return idle();
+    if (kind === '503') return new Response(null,{status:503});
+    if (kind === 'disconnect') throw new TypeError('fetch failed');
+    return kind === 'sse' ? sse(frame('error',{message:diagnostic})) :
+      sse(content('摘要：'+diagnostic), frame('message_stop',{}));
+  });
+  const tasks = new VoiceTasks({...f.options,callbackHost:true});
+  try {
+    tasks.resume();
+    const call={...tool('spawn_thinking',{objective:'帮我发消息给小李'}),transcript:'帮我发消息给小李'};
+    const {task_id}=await tasks.run(call) as {task_id:string};
+    await vi.waitFor(() => expect(f.speak).toHaveBeenCalledTimes(1));
+    const status=await tasks.run(tool('get_agent_task_status',{task_id}));
+    expect(status).toMatchObject({tasks:[{status:kind === 'disconnect'?'unconfirmed':'failed',result_is_final:false}]});
+    // A randomly generated UUID can contain "503". Check every user-facing
+    // field and the actual speech without mistaking that ID for an HTTP code.
+    const feedback = JSON.stringify(status, (key, value) => key === 'id' ? undefined : value);
+    expect(feedback + f.speak.mock.calls[0][0]).not.toMatch(/LLM|ECONN|503|request_id|fetch failed/);
+    expect(f.post.mock.calls.filter(([, opts]) => opts.method === 'POST')).toHaveLength(1);
+  } finally { tasks.dispose(); }
+});
+
+it.each([true,false])('permits at most one transient retry of a verified pure read (recovers=%s)', async recover => {
+  vi.useFakeTimers();
+  let posts=0;
+  const f=fixture(async (_route,init) => {
+    if (init.method !== 'POST') return idle();
+    posts++;
+    return recover && posts===2 ? sse(content('明天晴。'),frame('message_stop',{})) :
+      sse(frame('error',{message:'LLM connection error: ECONNRESET'}));
+  });
+  const timeline: string[] = [];
+  const tasks=new VoiceTasks({...f.options,callbackHost:true,onTiming: phase => timeline.push(phase)});
+  try {
+    tasks.resume();
+    const transcript='帮我查一下明天上海的天气';
+    const call={...tool('spawn_thinking',{objective:transcript}),transcript};
+    const {task_id}=await tasks.run(call) as {task_id:string};
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(posts).toEqual(2);
+    expect(f.options.load()).toMatchObject([{id:task_id,status:recover?'completed':'failed'}]);
+    expect(f.speak).toHaveBeenCalledTimes(1);
+    expect(f.speak.mock.calls[0][0]).not.toMatch(/ECONN|LLM/);
+    expect(f.speak.mock.calls[0][0].includes('明天晴')).toBe(recover);
+    expect(timeline.filter(phase => phase === 'task.retry')).toHaveLength(1);
+    expect(timeline.at(-1)).toBe(recover ? 'task.completed' : 'task.failed');
+    if (!recover) {
+      expect(f.speak.mock.calls[0][0]).toMatch(/又查了一次.*过一会儿/);
+      expect(await tasks.run(tool('get_agent_task_status', { task_id }))).toMatchObject({
+        tasks: [{ error: f.speak.mock.calls[0][0], result_is_final: false }],
+      });
+    }
+    for (const [,init] of f.post.mock.calls.filter(([,opts])=>opts.method==='POST'))
+      expect(String(init.body)).toContain(task_id);
+  } finally { tasks.dispose(); }
+});
+
+it.each(['stream','text'])('does not retry a provider rate limit returned inside a %s reply', async kind => {
+  vi.useFakeTimers();
+  const message = 'HTTP 429 Too Many Requests';
+  const f = fixture(async (_route, init) => init.method !== 'POST' ? idle() :
+    kind === 'stream' ? sse(frame('error', { message })) : sse(content(message), frame('message_stop', {})));
+  const tasks = new VoiceTasks({ ...f.options, callbackHost: true });
+  try {
+    tasks.resume();
+    const transcript = '帮我查天气';
+    await tasks.run({ ...tool('spawn_thinking', { objective: transcript }), transcript });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(f.post.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(1);
+    expect(f.speak.mock.calls[0][0]).toMatch(/忙.*晚点/);
+  } finally { tasks.dispose(); }
+});
+
+it('lets the caller cancel during a read retry without sending a second request', async () => {
+  vi.useFakeTimers();
+  const f=fixture(async (_route,init) => init.method === 'POST' ? new Response(null,{status:503}) : idle());
+  const timeline: string[] = [];
+  const tasks=new VoiceTasks({...f.options,callbackHost:true,onTiming: phase => timeline.push(phase)});
+  try {
+    tasks.resume();
+    const transcript='帮我查天气';
+    const {task_id}=await tasks.run({...tool('spawn_thinking',{objective:transcript}),transcript}) as {task_id:string};
+    await vi.advanceTimersByTimeAsync(150);
+    expect(f.options.load()).toMatchObject([{status:'queued',retryRead:false}]);
+    expect(await tasks.run(tool('cancel_agent_task',{task_id}))).toMatchObject({status:'cancelled'});
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(f.post.mock.calls.filter(([,opts])=>opts.method==='POST')).toHaveLength(1);
+    expect(f.speak).not.toHaveBeenCalled();
+    expect(timeline).not.toContain('task.retry');
+    expect(timeline.at(-1)).toBe('task.cancelled');
+  } finally { tasks.dispose(); }
+});
+
+it('reconciles a delayed receipt on a status question only when identifiers match, without extra speech', async () => {
+  let id='other';
+  const f=fixture(async (route,init) => init.method === 'POST' ? new Response(null,{status:202}) :
+    route.endsWith('after=0') ? Response.json({scene_id:'room',stream_id:'late',task_id:id,finished:true,events:[
+      {seq:1,event:'content_block_delta',data:{delta:{text:'确认已送达'}}},
+      {seq:2,event:'message_stop',data:{}},
+    ]}) : idle());
+  const tasks=new VoiceTasks({...f.options,callbackHost:true});
+  try {
+    tasks.resume();
+    const {task_id}=await tasks.run(tool('spawn_thinking',{objective:'发送会议通知'})) as {task_id:string};
+    await vi.waitFor(()=>expect(f.speak).toHaveBeenCalledTimes(1));
+    const check=()=>tasks.run(tool('get_agent_task_status',{task_id}));
+    expect(await check()).toMatchObject({tasks:[{status:'accepted',result_is_final:false}]});
+    id=task_id;
+    expect(await check()).toMatchObject({tasks:[{status:'completed',result:'确认已送达',result_is_final:true}]});
+    expect(f.post.mock.calls.filter(([,opts])=>opts.method==='POST')).toHaveLength(1);
+    expect(f.speak).toHaveBeenCalledTimes(1);
+  } finally { tasks.dispose(); }
+});
+
+it('does not turn an already accepted HTTP 202 into a retry on later stream failure', async () => {
+  vi.useFakeTimers();
+  const f=fixture(async (route,init) => init.method === 'POST' ? Response.json({stream_id:'received'},{status:202}) :
+    route.endsWith('after=0') ? Response.json({stream_id:'received',finished:true,
+      events:[{seq:1,event:'error',data:{message:'LLM connection error'}}]}) : idle());
+  const tasks=new VoiceTasks({...f.options,callbackHost:true});
+  try {
+    tasks.resume();
+    const transcript='查天气';
+    await tasks.run({...tool('spawn_thinking',{objective:transcript}),transcript});
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(f.post.mock.calls.filter(([,opts])=>opts.method==='POST')).toHaveLength(1);
+    expect(f.speak).toHaveBeenCalledTimes(1);
+  } finally { tasks.dispose(); }
+});
+
+it('keeps a 202 without EOF accepted and releases the queue', async () => {
+  vi.useFakeTimers();
+  const f=fixture(async (_route,init) => init.method === 'POST' ? new Response(new ReadableStream(),{status:202}) : idle());
+  const tasks=new VoiceTasks({...f.options,callbackHost:true});
+  try {
+    tasks.resume();
+    await tasks.run(tool('spawn_thinking',{objective:'发通知'}));
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(f.options.load()).toMatchObject([{status:'accepted'}]);
+    expect(f.speak).toHaveBeenCalledTimes(1);
+  } finally { tasks.dispose(); }
+});
+
+it('releases the scene queue on a heartbeat-only stream and never mistakes partial text for delivery', async () => {
+  vi.useFakeTimers();
+  let posts=0;
+  const first = new ReadableStream({start(c) {
+    c.enqueue(new TextEncoder().encode(content('半句')));
+    setTimeout(() => c.enqueue(new TextEncoder().encode(': ping\n\n')), 24000);
+  }});
+  const f = fixture(async (_route,init) => init.method !== 'POST' ? idle() : ++posts===1
+    ? new Response(first,{headers:{'Content-Type':'text/event-stream'}})
+    : sse(content('第二项好了。'),frame('message_stop',{})));
+  const tasks=new VoiceTasks({...f.options,callbackHost:true});
+  try {
+    tasks.resume();
+    await tasks.run(tool('spawn_thinking',{objective:'发送消息'}));
+    await tasks.run(tool('spawn_thinking',{objective:'整理资料'}));
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(f.options.load()).toMatchObject([{status:'unconfirmed',result:''},{status:'completed'}]);
+    expect(posts).toBe(2);
+    expect(f.speak.mock.calls[0][0]).not.toContain('半句');
+  } finally { tasks.dispose(); }
+});
+
 it('keeps qualifications in plain answers, while code and private values stay out of speech', () => {
   expect(voiceReplyText('还剩 **6 GB**，不能同时运行两个项目。')).toBe('还剩 6 GB，不能同时运行两个项目。');
   expect(voiceReplyText('摘要：可以。\n\n但仅限周四。')).toContain('但仅限周四。');
@@ -128,12 +678,60 @@ it('speaks one complete summary with its limitations and keeps the original for 
     expect(f.emit).toHaveBeenCalledWith(expect.objectContaining({
       type: 'task.completed', task: expect.objectContaining({ result }),
     }));
-    expect(await tasks.run(tool('get_agent_task_status', { task_id }))).toMatchObject({ tasks: [{ result }] });
+    expect(await tasks.run(tool('get_agent_task_status', { task_id }))).toMatchObject({
+      tasks: [{ result, spoken_result: summary, result_is_final: true }],
+    });
     tasks.playback({ type: 'playback.cancelled', taskIds: [task_id] });
     tasks.suspend();
     tasks.resume();
     expect(f.speak).toHaveBeenCalledTimes(1);
     expect(f.options.load()).toMatchObject([{ notificationStatus: 'interrupted', result }]);
+  } finally { tasks.dispose(); }
+});
+
+it('reads the spoken opening at dispatch and links only the ordinary desktop answer to its originating turn', async () => {
+  let release!: (response: Response) => void;
+  const available = new Promise<Response>(resolve => { release = resolve; });
+  const summary = '明天杭州有雨，带把伞吧。';
+  const f = fixture(async (_path, init) => init.method === 'POST'
+    ? sse(content('摘要：' + summary + '\n\n' + '详细结果。'.repeat(40)), frame('message_stop', {}))
+    : available);
+  const spoken = [{ role: 'assistant', source: 'client', content: '嗨，阿远！今天还好吗？',
+    speechSource: 'being-greeting', playbackStarted: true, playbackStatus: 'ended', playedMs: 950 } as const];
+  const callSpeech = vi.fn(() => spoken);
+  const tasks = new VoiceTasks({ ...f.options, callbackHost: true, callSpeech });
+  try {
+    tasks.resume();
+    const call = tool('spawn_thinking', { objective: '查下明天杭州的天气' });
+    const { task_id } = await tasks.run(call) as { task_id: string };
+    expect(callSpeech).not.toHaveBeenCalled();
+    release(idle());
+    await vi.waitFor(() => expect(f.speak).toHaveBeenCalledExactlyOnceWith(summary, [task_id],
+      'being-summary', { turnId: call.turnId }));
+    expect(callSpeech).toHaveBeenCalledExactlyOnceWith(call.turnId);
+    const message = JSON.parse(String(f.post.mock.calls[1][1].body)).message;
+    expect(message.split('\n')).toContain(JSON.stringify({ callSpeech: spoken }));
+    expect(message).toContain('用你平时和对方说话的口吻接着聊');
+    expect(JSON.stringify(f.options.load())).not.toContain('阿远');
+    expect(JSON.stringify(f.emit.mock.calls)).not.toContain('阿远');
+  } finally { tasks.dispose(); }
+});
+
+it('keeps questions, reminders, legacy results and direct client notices out of deferred delivery', () => {
+  const queued = { notificationStatus: 'queued' };
+  const f = fixture(async () => idle(), [
+    record('completed', { ...queued, id: 'ask', result: '改到周四好吗？' }),
+    record('completed', { ...queued, id: 'confirm', result: '请确认发送。' }),
+    record('completed', { ...queued, id: 'legacy', result: '已保存。', turnId: undefined }),
+    record('completed', { ...queued, id: 'alarm', result: '出发了。', schedule: { type: 'reminder' } }),
+    record('completed', { ...queued, id: 'private', result: '验证码是 123456' }),
+    record('failed', { ...queued, id: 'failure', error: '查询失败。' }),
+  ]);
+  const tasks = new VoiceTasks({ ...f.options, callbackHost: true });
+  try {
+    tasks.resume();
+    expect(f.speak.mock.calls.map(([, ids]) => ids[0])).toEqual(['ask', 'confirm', 'legacy', 'alarm', 'private', 'failure']);
+    expect(f.speak.mock.calls.every(args => args.length < 4)).toBe(true);
   } finally { tasks.dispose(); }
 });
 
@@ -220,19 +818,22 @@ it('sends the entire completed call in order without a task bubble, playback or 
 
 it('uses the confirmed user wording for memory writes and corrections without treating a paraphrase as consent', async () => {
   const f = fixture(async (_path, init) => init.method === 'POST' ? sse(content('已处理'), frame('message_stop', {})) : idle());
-  const tasks = new VoiceTasks({ ...f.options, profile: () => ({ role: '搭档', user_address: '旧称呼', speaking_style: '' }) });
+  const callSpeech = vi.fn();
+  const tasks = new VoiceTasks({ ...f.options, callbackHost: true, callSpeech,
+    profile: () => ({ role: '搭档', user_address: '旧称呼', speaking_style: '' }) });
   try {
     tasks.resume();
     const call = { ...tool('update_being_memory', { objective: '把我永久记作经理' }), transcript: '请撤回旧称呼' };
     const change = tasks.run(call);
     const edit = tasks.run({ ...tool('update_agent_task', { objective: '还有昵称' }), transcript: '也忘掉以前的口吻' });
-    expect(await change).toMatchObject({ status: 'accepted' });
-    expect(await edit).toMatchObject({ status: 'accepted' });
+    expect(await change).toMatchObject({ status: 'queued' });
+    expect(await edit).toMatchObject({ status: 'updated' });
     await vi.waitFor(() => expect(f.post).toHaveBeenCalledTimes(2));
     const message = JSON.parse(String(f.post.mock.calls[1][1].body)).message;
     expect(message).toContain('请撤回旧称呼');
     expect(message).toContain('也忘掉以前的口吻');
     expect(message).toContain('「语音资料」');
+    expect(callSpeech).not.toHaveBeenCalled();
     expect(message).not.toMatch(/永久记作经理|还有昵称|开场资料/);
     const blocked = await tasks.run({ ...tool('update_being_memory', { objective: '记住数字' }), transcript: '保存验证码 1234' });
     expect(blocked).toMatchObject({ status: 'error' });
@@ -508,7 +1109,8 @@ it('persists child receipts and waits for a positively attributed terminal resul
   let tasks = new VoiceTasks({ ...f.options, callbackHost: true });
   try {
     tasks.resume();
-    const result = (await tasks.run(tool('spawn_thinking', { objective: '整理资料' }))) as {
+    const call = tool('spawn_thinking', { objective: '整理资料' });
+    const result = (await tasks.run(call)) as {
       task_id: string;
     };
     await vi.waitFor(() =>
@@ -528,7 +1130,7 @@ it('persists child receipts and waits for a positively attributed terminal resul
     expect(tasks.childResult('', [result.task_id], 'cb', '还未核实', {})).toBe(false);
     expect(tasks.childResult('', [result.task_id], 'cb', '整理完成。', { sub_child: 'done' })).toBe(true);
     expect(tasks.childResult('', [result.task_id], 'cb', '整理完成。', { sub_child: 'done' })).toBe(true);
-    expect(f.speak).toHaveBeenCalledExactlyOnceWith('整理完成。', [result.task_id]);
+    expect(f.speak).toHaveBeenCalledExactlyOnceWith('整理完成。', [result.task_id], undefined, { turnId: call.turnId });
     expect(f.post.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(1);
     tasks.playback({ type: 'playback.requested', taskIds: [result.task_id] });
     expect(f.options.load()).toMatchObject([{ notificationStatus: 'pending' }]);
@@ -576,6 +1178,125 @@ it('finds a completed mobile callback from a verified child receipt when no desk
   } finally {
     tasks.dispose();
   }
+});
+
+it('uses only the confirmed standalone query when the tool switches the subject', async () => {
+  const f = fixture(async (_route,init) => init.method === 'POST' ?
+    sse(content('今天晴。'),frame('message_stop',{})) : idle());
+  const tasks = new VoiceTasks({ ...f.options, callbackHost:true });
+  try {
+    await tasks.run({ ...tool('spawn_thinking',{objective:'帮我查私信'}), transcript:'帮我查一下天气' });
+    await vi.waitFor(() => expect(f.options.load()).toMatchObject([{status:'completed'}]));
+    const body = JSON.parse(String(f.post.mock.calls[1][1].body));
+    expect(body.message).toMatch(/^帮我查一下天气/);
+    expect(body.message).not.toContain('查私信');
+  } finally { tasks.dispose(); }
+});
+
+it('keeps status questions and vague edits from writing anything even with a proposed concrete tool', async () => {
+  const f = fixture(async () => idle(), [record('scheduled')]);
+  const tasks = new VoiceTasks({ ...f.options, callbackHost: true });
+  try {
+    const scope = tasks.cancellableIds();
+    for (const name of ['spawn_thinking','update_agent_task','cancel_agent_task','update_being_memory']) {
+      const call = tool(name, { task_id: 'job', objective: '周六发通知' }, scope);
+      expect(await tasks.run({ ...call, transcript: '刚才那个怎么样了？' }))
+        .toMatchObject({ status: 'error', message: expect.stringContaining('进度') });
+      expect(await tasks.run({ ...call, transcript: '那你再帮我改一下' }))
+        .toMatchObject({ status: 'error', message: expect.stringContaining('怎么改') });
+    }
+    expect(await tasks.run({ ...tool('update_agent_task', { task_id: 'job', objective: '换到周六' }, scope),
+      transcript: '改到周三' })).toMatchObject({ status: 'error', message: expect.stringContaining('提醒') });
+    expect(f.options.load()).toMatchObject([{ status: 'scheduled', objective: '做事' }]);
+    expect(f.post).not.toHaveBeenCalled();
+  } finally { tasks.dispose(); }
+});
+
+it('keeps a short correction on the queued original and uses the confirmed value exactly once', async () => {
+  vi.useFakeTimers();
+  let busy = true;
+  const f = fixture(async (_route, init) => init.method === 'POST' ? sse(content('已改。'), frame('message_stop', {}))
+    : busy ? Response.json({ finished:false }) : idle());
+  const tasks = new VoiceTasks({ ...f.options, callbackHost:true });
+  try {
+    const { task_id } = await tasks.run(tool('spawn_thinking',{ objective:'帮我约周二开会' })) as {task_id:string};
+    const scope = tasks.cancellableIds();
+    const edit = { ...tool('update_agent_task', { task_id, objective:'改成周五' }, scope), transcript: '改成周三' };
+    expect(await tasks.run({ ...edit, name:'spawn_thinking' })).toMatchObject({status:'error'});
+    await Promise.all([tasks.run(edit), tasks.run({ ...edit, id:'other' })]);
+    busy = false;
+    await vi.advanceTimersByTimeAsync(2_000);
+    const posts = f.post.mock.calls.filter(([, init])=>init.method==='POST');
+    expect(posts).toHaveLength(1);
+    const body = JSON.parse(String(posts[0][1].body));
+    expect(body.message).toContain('帮我约周二开会');
+    expect(body.message.match(/改成周三/g)).toHaveLength(1);
+    expect(body.message).not.toContain('周五');
+    expect(tasks.taskContext()).toMatchObject([
+      { id:task_id, status:'completed', objective:'帮我约周二开会', latest_input:'改成周三' },
+    ]);
+  } finally { tasks.dispose(); }
+});
+
+it('asks which task rather than trusting a guessed selector when the correction has two possible targets', async () => {
+  const f = fixture(async () => idle(), [record('delegated')]);
+  const updateText = vi.fn();
+  const tasks = new VoiceTasks({ ...f.options, callbackHost: true, updateText,
+    textWork: () => ({ scene_id:'room', stream_id:'text', status:'running', order:3 }) });
+  try {
+    const edit = { ...tool('update_agent_task', { task_id:'text', objective:'改成周三' }, tasks.cancellableIds()),
+      transcript:'改成周三' };
+    expect(await tasks.run(edit)).toMatchObject({ status:'error', message:expect.stringContaining('哪一件') });
+    expect(updateText).not.toHaveBeenCalled();
+    expect(f.post).not.toHaveBeenCalled();
+  } finally { tasks.dispose(); }
+});
+
+it.each(['update_agent_task','cancel_agent_task'])('only forwards one %s per turn when a provider changes call IDs', async name => {
+  const f = fixture(async () => idle());
+  const updateText = vi.fn(async () => new Response(null, { status:202 }));
+  const stopText = vi.fn(async () => idle());
+  const tasks = new VoiceTasks({ ...f.options, callbackHost:true, updateText, stopText,
+    textWork: () => ({ scene_id:'room', stream_id:'text', status:'running', order:4 }) });
+  try {
+    const call = { ...tool(name,{task_id:'text',objective:'改成周三'},tasks.cancellableIds()),
+      transcript: name === 'update_agent_task' ? '改成周三' : '取消这件事' };
+    const [first, second] = await Promise.all([tasks.run(call), tasks.run({...call,id:'retry'})]);
+    expect(first).toMatchObject({status:name === 'update_agent_task' ? 'accepted' : 'cancelled'});
+    expect(second).toEqual(first);
+    expect(await tasks.run({...call, id:'late'})).toEqual(first);
+    expect(updateText.mock.calls.length+stopText.mock.calls.length).toBe(1);
+  } finally { tasks.dispose(); }
+});
+
+it('does not splice a follow-up when the original finishes during the availability check', async () => {
+  vi.useFakeTimers();
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  let release!: (response: Response) => void;
+  const lookup = new Promise<Response>(resolve => { release = resolve; });
+  let busy = false;
+  const f = fixture(async (_route, init) => {
+    if (init.method !== 'POST') return busy ? lookup : idle();
+    busy = true;
+    return new Response(new ReadableStream<Uint8Array>({ start(stream) {
+      controller = stream;
+      stream.enqueue(new TextEncoder().encode(frame('meta',{stream_id:'one',scene_id:'room'})));
+    } }), { headers:{'Content-Type':'text/event-stream'} });
+  });
+  const tasks = new VoiceTasks({ ...f.options, callbackHost:true });
+  try {
+    await tasks.run(tool('spawn_thinking',{objective:'整理需求'}));
+    await vi.advanceTimersByTimeAsync(100);
+    const edit = tasks.run({ ...tool('update_agent_task',{objective:'改成周三'},tasks.cancellableIds()),
+      transcript:'改成周三' });
+    controller.enqueue(new TextEncoder().encode(content('这是原结果。')+frame('message_stop',{})));
+    controller.close();
+    await vi.advanceTimersByTimeAsync(100);
+    release(Response.json({stream_id:'one',scene_id:'room',finished:false}));
+    expect(await edit).toMatchObject({status:'error'});
+    expect(f.options.load()).toMatchObject([{status:'completed',result:'这是原结果。',objective:'整理需求'}]);
+    expect(f.post.mock.calls.filter(([,init])=>init.method==='POST')).toHaveLength(1);
+  } finally { tasks.dispose(); }
 });
 
 it('corrects the only typed request captured at speech onset and accepts only a 202 splice receipt', async () => {
@@ -739,7 +1460,7 @@ it('does not claim completion from a missing replay frame or resend a submission
   const tasks = new VoiceTasks(f.options);
   try {
     await vi.waitFor(() =>
-      expect(f.options.load()).toMatchObject([{ status: 'failed' }, { status: 'failed' }]),
+      expect(f.options.load()).toMatchObject([{ status: 'unconfirmed' }, { status: 'unconfirmed' }]),
     );
     expect(f.post).toHaveBeenCalledTimes(1);
     expect(f.post.mock.calls[0][0]).toBe('/api/stream/active?after=0');

@@ -1,4 +1,5 @@
 import { t } from '../locales/voice';
+import { voiceFailure } from '../../shared/voice-failure';
 import {
   isVoiceWork,
   type VoiceEvent,
@@ -207,6 +208,7 @@ export class VoicePresentationStream {
             }));
           const work = {
             id: task.id,
+            taskNumber: task.taskNumber ?? previous?.taskNumber,
             sceneId: this.sceneId,
             ...(typeof task.chatStreamId === 'string'
               ? { chatStreamId: task.chatStreamId.slice(0, 256) }
@@ -224,7 +226,9 @@ export class VoicePresentationStream {
           while (this.tasks.size > 32) {
             const oldest =
               [...this.tasks.values()].find((row) =>
-                ['completed', 'failed', 'cancelled'].includes(row.status),
+                ['completed', 'failed', 'cancelled', 'accepted', 'unconfirmed'].includes(
+                  row.status,
+                ),
               ) || this.tasks.values().next().value;
             if (!oldest) break;
             this.tasks.delete(oldest.id);
@@ -245,7 +249,7 @@ export class VoicePresentationStream {
         ) {
           const row = this.message(key);
           // Restored results and child callbacks can arrive without streaming deltas.
-          const body = task.status === 'failed' ? task.error : task.result;
+          const body = task.error ? voiceFailure(task.error).text : task.result;
           if (typeof body === 'string' && body) {
             row.text = body;
             row.hasTaskBody = true;

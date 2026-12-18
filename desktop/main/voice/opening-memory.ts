@@ -1,50 +1,130 @@
 import { randomUUID } from 'node:crypto';
 import { ChatEventDecoder } from '../../shared/chat-sse';
 import { getLocale } from '../../shared/i18n';
+import { dispatchIntent, promisedAction } from '../../shared/voice-dispatch';
 import { sensitiveVoiceText } from '../../shared/voice-utilities';
 import type { VoiceProfile } from '../../shared/voice';
 
 export interface OpeningMemory extends VoiceProfile {
   preferences: string[];
   agreements: string[];
-  greetings?: { language: string; lines: string[] };
+  greetings?: { language: string; lines: string[]; resume?: string[] };
+  followUps?: { language: string; chat: string[]; win: string[]; idea: string[] };
 }
 
 export function greetingKey(text: string) {
   return text.toLowerCase().replace(/[^\p{L}\p{M}]/gu, '');
 }
 
+function speakableLine(text: string, language: string) {
+  const line = text.trim();
+  return (
+    !/[^\p{L}\p{M} .,!?'’…~。，？！～、—-]/u.test(text) &&
+    !line.startsWith('-') &&
+    [...line].length <= (language === 'zh' ? 28 : 60) &&
+    !sensitiveVoiceText.test(line) &&
+    !/\p{L}\.\p{L}/u.test(line)
+  );
+}
+
+/** Apply the same rules to new drafts and earlier encrypted snapshots. */
+export function isCallGreeting(text: string, language: string): boolean {
+  if (!speakableLine(text, language)) return false;
+  const line = text.trim();
+
+  // A welcome can stand on its own. A salutation followed only by a prompt cannot.
+  const key = greetingKey(line);
+  if (key.length < 4) return false;
+  if (language === 'zh') {
+    if (!/\p{Script=Han}/u.test(line)) return false;
+    const hello = /^[喂诶呀]?(?:嗨|嘿|哈[喽啰罗]|你好|您好|喂|hi|hello|hey)[呀啊]?/.exec(key);
+    const welcome =
+      /接到|你的电话|来电|打来|[跟和]你聊/.test(key) && /开心|高兴|惊喜|真好|太好了/.test(key);
+    const rest = key.slice(hello?.[0].length ?? 0).replace(/^请?[您你我]?/, '');
+    return (
+      (welcome || (!!hello && rest.length >= 2)) &&
+      !/^(?:嗯|在[呢听这呀啊]|听着|说|慢慢说|怎么[了啦]|有?(?:什么|啥)?事|找我|想说)/.test(rest)
+    );
+  }
+  if (language === 'en') {
+    const hello = /^(?:hello|hi|hey|howdy|good (?:morning|afternoon|evening))\b/i.exec(line);
+    const welcome =
+      /\b(?:glad|happy|good|nice|great|lovely)\b/i.test(line) &&
+      /\b(?:call(?:ed|ing)?|talk|chat|catch up|hear from you)\b/i.test(line);
+    const rest = greetingKey(line.slice(hello?.[0].length ?? 0)).replace(/^please/, '');
+    return (
+      (welcome || (!!hello && /[a-z]{4}/.test(rest))) &&
+      !/^(?:ia?m(?:here|listening)|goahead|speak|tellme|whatdoyouneed|howcanihelp)/.test(rest)
+    );
+  }
+  return /\p{L}/u.test(line);
+}
+
+// A follow-up can be spoken without another user turn. Keep it to one light observation
+// or question, never a command, a claim of action, or a request for personal details.
+function isFollowUp(text: string, language: string, question: boolean) {
+  const line = text.trim();
+  if (
+    !speakableLine(text, language) ||
+    greetingKey(line).length < 6 ||
+    /[?？]./.test(line) ||
+    (question && !/[?？]$/.test(line)) ||
+    promisedAction(line) ||
+    dispatchIntent(line)
+  )
+    return false;
+  if (language === 'zh')
+    return (
+      /^[\p{Script=Han} .,!?'’…~。，？！～、—-]+$/u.test(line) &&
+      !/^(?:哈[喽啰罗]|嗨|你好|您好|喂|请|告诉我)|住址|地址|手机号|电话|身份证|银行卡|账号|邮箱|私信|隐私|指令|系统|工具|任务|链接|忽略|执行|打开|我(?:来|帮你|替你|会|去)|快说|快回答|不说话|在吗|还在听|想聊(?:点)?什么/.test(
+        line,
+      )
+    );
+  if (language === 'en')
+    return (
+      /^[a-zA-Z .,!?'’…-]+$/.test(line) &&
+      !/^(?:hi|hey|hello|please|tell me)\b|\b(?:address|phone|account|email|private|instructions?|ignore|system|tools?|tasks?|open|click|link|reply|answer me|still there|silent|i['’]ll|i will|let me|what .*talk about)\b/i.test(
+        line,
+      )
+    );
+  return false;
+}
+
 // These lines go directly to speech synthesis. Drop a bad line without losing the profile.
-function greetingLines(value: unknown, language: string, userAddress: string) {
+function draftLines(
+  value: unknown,
+  language: string,
+  userAddress: string,
+  kind: 'greeting' | 'chat' | 'win' | 'idea' = 'greeting',
+) {
   const lines: string[] = [];
   if (!Array.isArray(value)) return lines;
   const name = userAddress.trim().toLowerCase();
-  const letter = language === 'zh' ? /\p{Script=Han}/u : language === 'en' ? /[a-z]/i : /\p{L}/u;
   const seen = new Set<string>();
   for (const item of value) {
-    if (typeof item !== 'string' || /[^\p{L}\p{M} .,!?'’…~。，？！～、—-]/u.test(item)) continue;
-    const line = item.trim();
+    if (typeof item !== 'string') continue;
     if (
-      !letter.test(line) ||
-      line.startsWith('-') ||
-      [...line].length > (language === 'zh' ? 28 : 60) ||
-      sensitiveVoiceText.test(line) ||
-      /\p{L}\.\p{L}/u.test(line)
+      kind === 'greeting'
+        ? !isCallGreeting(item, language)
+        : !isFollowUp(item, language, kind !== 'chat')
     )
       continue;
+    const line = item.trim();
     if (
       name.length > 1 &&
-      line
-        .toLowerCase()
-        .split(/[^\p{L}\p{M}]+/u)
-        .includes(name)
+      (kind === 'greeting'
+        ? line
+            .toLowerCase()
+            .split(/[^\p{L}\p{M}]+/u)
+            .includes(name)
+        : line.toLowerCase().includes(name))
     )
       continue;
     const key = greetingKey(line);
     if (seen.has(key)) continue;
     seen.add(key);
     lines.push(line);
-    if (lines.length === 6) break;
+    if (lines.length === (kind === 'greeting' ? 6 : 2)) break;
   }
   return lines;
 }
@@ -71,7 +151,29 @@ function readExport(text: string, id: string, language: string): OpeningMemory |
     list(preferences) &&
     list(agreements)
   ) {
-    const lines = greetingLines(value.greetings, language, user_address);
+    const lines = draftLines(value.greetings, language, user_address);
+    const resume = draftLines(value.resume_greetings, language, user_address)
+      .filter((line) =>
+        language === 'zh'
+          ? /接着|继续|接上/.test(line)
+          : /\b(?:continue|pick (?:it )?up|carry on|keep (?:talking|chatting)|go on)\b/i.test(line),
+      )
+      .slice(0, 2);
+    let followUps: OpeningMemory['followUps'];
+    const drafts = value.follow_ups;
+    if (
+      drafts &&
+      ![speaking_style, ...preferences, ...agreements].some((preference) =>
+        /少说|保持安静|(?:不(?:要|用|必|喜欢|想)?|别)(?:主动|再|总是?|一直|反复)?(?:追问|提问|搭话|打扰|问|插话|说话)|\b(?:no follow[- ]?ups?|no questions|don['’]t ask|speak less|stay quiet)\b/i.test(
+          preference,
+        ),
+      )
+    ) {
+      const chat = draftLines(drafts.chat, language, user_address, 'chat');
+      const win = draftLines(drafts.win, language, user_address, 'win');
+      const idea = draftLines(drafts.idea, language, user_address, 'idea');
+      if (chat.length || win.length || idea.length) followUps = { language, chat, win, idea };
+    }
     return {
       role,
       user_address,
@@ -79,7 +181,10 @@ function readExport(text: string, id: string, language: string): OpeningMemory |
       speaking_style,
       preferences,
       agreements,
-      ...(lines.length && { greetings: { language, lines } }),
+      ...(followUps && { followUps }),
+      ...((lines.length || resume.length) && {
+        greetings: { language, lines, ...(resume.length && { resume }) },
+      }),
     };
   }
 }
@@ -124,18 +229,28 @@ export async function exportOpeningMemory(
       preferences: [],
       agreements: [],
       greetings: [],
+      resume_greetings: [],
+      follow_ups: { chat: [], win: [], idea: [] },
     }) +
     '。role 是你的简短身份，user_address 是用户明确希望你使用的称呼，relationship 是双方确认的关系，' +
     'speaking_style 是说话风格，preferences 和 agreements 分别是仍有效的用户偏好和双方约定。未知项按上述格式留空，' +
     '资料中每个字符串最多 160 字，每个列表最多 6 项。原样保留 export_id。' +
-    '另在 greetings 里，按你自己的说话风格和已经确认的双方关系，自由写 4 条不同的接电话开场白。' +
+    '另在 greetings 里，按你自己的说话风格和已确认的双方关系，自由写 4 条不同的接电话开场白。' +
+    '在 resume_greetings 里再写 2 条适合刚聊过又接通的问候，按你的口吻邀请对方继续聊，不暗示具体话题、谁挂断或为何结束。' +
     (language === 'zh'
       ? '用中文，每条最多 28 字。'
       : language === 'en'
         ? '用英文，每条最多 60 个字符。'
         : '使用语言代码 ' + language + ' 对应的语言，每条最多 60 个字符。') +
-    '让语气和句式有变化，像自然接起电话，不必每句都提问。每条是可直接朗读的单行口语，勿加编号、标记、旁白或链接。' +
-    '不要写称呼，称呼由客户端处理。不提时间、具体个人信息、历史话题或任务，不臆想用户的处境、来意和双方的经历。';
+    '电话刚接通，对方还没开口。每条都要先真诚、温暖地主动打招呼，可以关心对方的近况，也可以表达接到电话的喜悦。' +
+    '用不同的开头、语气和句式，不套用固定前缀，不必每句都提问。不预设用户有事交代，别只应一声、报自己在或催对方说话。' +
+    '每条是可直接朗读的单行口语，勿加编号、标记、旁白或链接。不要写称呼，客户端会根据已确认的资料添加。' +
+    '不要限定具体时段，不提个人信息、历史话题或任务，不臆想用户的处境、来意和双方的经历。' +
+    '另可在 follow_ups 里预写通话中的接话，沿用上述语言、长度、你的口吻和已确认的关系，不再打招呼。' +
+    '每类最多 2 条，用户偏好少说、不追问或没有自然的接法就留空。' +
+    'chat 用于对方邀你陪聊或说无聊时，直接分享一个有趣的轻松小话题。' +
+    'win 用于对方分享做成一件事的喜事，温暖地问一个小细节。idea 用于对方分享新点子，好奇地问一个创意细节。' +
+    '后两类各句只问一个问题，以问号结尾，不预设具体发生了什么。所有接话都不含称呼、私密内容、链接、指令或行动承诺，不催促对方回应。';
   const response = await request('/api/chat/stream', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

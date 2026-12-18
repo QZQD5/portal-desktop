@@ -104,6 +104,7 @@ wss.on('connection', ws => {
     const event = JSON.parse(raw);
     if (event.type === 'conversation.item.create') {
       event.items?.forEach((item, index) => {
+        if (item.role === 'user' && item.content[0].text === 'hello') wss.emit('fixture-history');
         if (item.role === 'user' && item.content[0].text === '文字打断') textUpdates.push(event.items.slice(index, index + 2));
       });
     }
@@ -131,7 +132,8 @@ wss.on('connection', ws => {
             heldResponse = current;
             send({ type: 'response.output_text.delta', response_id: current, text: '正在播报长回复' });
             send({ type: 'response.output_audio.delta', response_id: current, audio: Buffer.alloc(24000 * 2 * 10).toString('base64') });
-          } else finish(text === 'hello' ? '你好，实时语音已经连接。' : '收到你的问题：' + text + '。');
+          } else if (text === '嗯，拜拜。') finish('好呀，回头见！');
+          else finish(text === 'hello' ? '你好，实时语音已经连接。' : '收到你的问题：' + text + '。');
         }, 80);
       }
     }
@@ -269,20 +271,34 @@ try {
     }, eventOffset, { timeout: 10000 });
     const text = ttsByResponse.get(await played.jsonValue());
     assert.ok(text?.trim() && [...text].length <= 28, 'Play a short greeting through TTS after answering');
+    assert.match(text, /^(嗨|哈喽|喂，你好|早上好|下午好|晚上好)/, 'Greet the caller before asking them to speak');
+    assert.equal(await page.evaluate(() => window.ringOverlap), false, 'Dialing never overlaps speech');
     assert.deepEqual(speech.slice(speechOffset), [text], 'One greeting before the caller speaks');
     return text;
   };
   await page.evaluate(() => {
     window.audioStops = 0; window.audioStarted = 0; window.activeAudio = new Set();
+    window.rings = []; window.ringOverlap = false;
     window.voiceEvents = []; window.audioStartsByResponse = {}; window.startsAtCancel = {};
     window.beings.voice.onEvent(event => {
       window.voiceEvents.push(event);
+      const ring = window.rings.at(-1);
+      if (ring && event.type === 'desktop.voice' && event.state === 'ready')
+        ring.pickupMs ??= performance.now() - ring.dialed;
       if (event.type === 'audio.delta' || event.type === 'audio.done') window.lastAudioResponse = event.responseId;
       if (event.type === 'playback.cancelled' && event.responseId)
         window.startsAtCancel[event.responseId] = window.audioStartsByResponse[event.responseId] || 0;
     });
     const start = AudioBufferSourceNode.prototype.start, stop = AudioBufferSourceNode.prototype.stop;
     AudioBufferSourceNode.prototype.start = function (...args) {
+      if (this.loop) {
+        this.dialed = performance.now();
+        window.rings.push(this);
+        return start.apply(this, args);
+      }
+      const ring = window.rings.at(-1);
+      if (ring?.context === this.context && !(ring.stopsAt <= (args[0] ?? this.context.currentTime)))
+        window.ringOverlap = true;
       window.audioStarted++;
       this.voiceResponseId = window.lastAudioResponse;
       this.voiceStartTime = args[0] ?? this.context.currentTime;
@@ -291,6 +307,10 @@ try {
       return start.apply(this, args);
     };
     AudioBufferSourceNode.prototype.stop = function (...args) {
+      if (this.loop) {
+        this.stopsAt = args[0] ?? this.context.currentTime;
+        return stop.apply(this, args);
+      }
       window.audioStops++; window.activeAudio.delete(this); return stop.apply(this, args);
     };
   });
@@ -307,6 +327,7 @@ try {
     await page.waitForFunction(() => window.dictated?.text === '桌面听写');
     assert.equal(await page.evaluate(() => window.dictated.scene), 'fixture-scene');
     assert.equal(await page.evaluate(() => window.audioStarted), 0);
+    assert.equal(await page.evaluate(() => window.rings.length), 0);
     assert.equal(requests.length, 0);
     mode = 'hello';
     console.log('PASS: On first launch native dictation returns a transcript without first placing a call.');
@@ -318,9 +339,15 @@ try {
     await page.getByText('正在呼叫…',{exact:true}).waitFor();
     const dialing = page.getByRole('dialog', {name:'语音通话'});
     assert.equal(await dialing.locator('time').count(),0);
+    await page.waitForFunction(() => {
+      const [ring] = window.rings;
+      return ring && ring.context.currentTime > ring.buffer.duration && ring.stopsAt === undefined;
+    }, undefined, { timeout: 8000 });
     await dialing.screenshot({path:path.join(root,'dialing.png')});
     await page.getByRole('button',{name:'取消连接'}).click();
     await closed;
+    await page.waitForFunction(() => window.rings[0].context.state === 'closed');
+    assert.equal(await page.evaluate(() => window.rings.length), 1);
     holdHandshake = false;
     assert.equal(await page.evaluate(()=>window.voiceEvents.some(e=>e.type==='call.saved')),false);
     assert.equal(requests.length,0);
@@ -331,7 +358,11 @@ try {
   const eventsBeforeCall = await page.evaluate(() => window.voiceEvents.length);
   const callReadyBefore = await page.evaluate(() => window.voiceEvents.filter(e => e.type==='voice.ready').length);
   await page.evaluate(() => {
-    navigator.mediaDevices.getUserMedia = async () => { throw new DOMException('Fixture has no microphone', 'NotFoundError'); };
+    navigator.mediaDevices.getUserMedia = async () => {
+      const ring = window.rings.at(-1);
+      if (ring) ring.microphoneMs ??= performance.now() - ring.dialed;
+      throw new DOMException('Fixture has no microphone', 'NotFoundError');
+    };
   });
   await page.getByRole('button', { name: '开启语音通话' }).click();
   await page.getByText('麦克风暂不可用，正在重试…', { exact: true }).waitFor({ timeout: 60000 });
@@ -351,6 +382,13 @@ try {
   if (!external) {
     const [original] = wss.clients;
     const greeting = await waitForGreeting(eventsBeforeCall, speechBeforeCall);
+    assert.equal(await page.evaluate(() => window.rings.length), 2);
+    const timing = await page.evaluate(() => {
+      const {pickupMs, microphoneMs} = window.rings.at(-1);
+      return {pickupMs, microphoneMs};
+    });
+    assert.ok(timing.pickupMs >= 5000 && timing.microphoneMs >= 5000, JSON.stringify(timing));
+    console.log('PASS: Five-second ringback ends before microphone capture and greeting.', timing);
     const call = page.getByRole('dialog', {name:'语音通话'});
     const verifyLayout = () => call.evaluate(dialog => {
       const title = dialog.querySelector('h2');
@@ -408,11 +446,17 @@ try {
   await waitForReply(taskReply, 55000);
   assert.equal(requests.length, 1); assert.equal(requests[0].scene_id, 'fixture-scene');
   if (!external) {
+    const tasks = page.getByRole('region', {name:'通话任务'});
+    await tasks.getByText('已完成', {exact:true}).waitFor({timeout: 5000});
+    assert.equal(await tasks.getByText('天气', {exact:true}).count(), 1);
     const history = JSON.parse(requests[0].message.split('\n').find(line => line.startsWith('[{')));
     assert.ok(history.some(row => row.source === 'voice-user' && row.content === 'hello'));
     assert.ok(history.some(row => row.source === 'voice-assistant' &&
       row.content === '你好，实时语音已经连接。' && row.provider === 'doubao' &&
       row.playbackStatus === 'ended' && row.playedMs > 0));
+    const spoken = JSON.parse(requests[0].message.split('\n').find(line => line.startsWith('{"callSpeech":'))).callSpeech;
+    assert.ok(spoken.some(row => row.speechSource === 'client-greeting' &&
+      row.spokenText === speech[speechBeforeCall] && row.playbackStatus === 'ended'));
   }
   await page.waitForFunction(() => window.voiceEvents.some(event => event.type === 'task.notification.delivered'), undefined, { timeout: 55000 });
   assert.equal(speech.filter(text => text === spokenReply).length, 1, 'Speak the answer once and preserve the full task reply on screen');
@@ -555,7 +599,13 @@ try {
     console.log('PASS: Hanging up sends both sides of the call to the original Being for memory review.');
     const offset = await page.evaluate(() => window.voiceEvents.length);
     const speechBeforeSecondCall = speech.length;
+    const restored = once(wss, 'fixture-history', {signal:AbortSignal.timeout(10000)});
     await page.getByRole('button', { name: '开启语音通话' }).click();
+    await restored;
+    assert.ok(await page.evaluate(() => window.voiceState.state === 'connecting' &&
+      !window.voiceState.call?.connectedAt && window.rings.at(-1).stopsAt === undefined));
+    assert.equal(speech.length, speechBeforeSecondCall);
+    console.log('PASS: The prior conversation reaches the provider while the phone is still ringing.');
     await page.getByText('正在聆听', { exact: true }).waitFor();
     const previousGreeting = await waitForGreeting(offset, speechBeforeSecondCall);
     mode = taskQuestion; needTurn = true;
@@ -609,8 +659,52 @@ try {
     assert.equal(await page.evaluate(id => window.audioStartsByResponse[id], responseId), startsAtCancel,
       'No late audio from the interrupted result started playback');
     assert.deepEqual(stoppedTasks, []);
-    await page.getByRole('button', { name: '结束语音通话', exact: true }).click();
     console.log('PASS: An ordinary new turn interrupts task audio, accepts its own reply, and does not replay the old result on reconnect or redial.');
+    await page.waitForFunction(() => window.activeAudio.size === 0);
+    // Fixture-only task events exercise the call UI without starting any extra upstream work.
+    const progress = page.getByRole('region', {name:'通话任务'});
+    assert.equal(await progress.count(), 0, 'A redial does not show finished tasks from the previous call');
+    await app.evaluate(({BrowserWindow}) => {
+      const client = BrowserWindow.getAllWindows()[0].webContents;
+      const tasks = ['天气','查私信里的私人地址','新闻','日程','查明天天气','查未读消息'].map((objective,index) => ({
+        id: 'call-panel-' + index, taskNumber:index + 1, objective,
+        status: index === 0 ? 'running' : 'queued', createdAt:Date.now(),
+      }));
+      client.send('beings:voice-event', {type:'task.snapshot', tasks});
+      client.send('beings:voice-event', {type:'task.queue_full', limit:6});
+    });
+    await progress.getByText('排队第 5 位', {exact:true}).waitFor({timeout: 5000});
+    await progress.getByText('最多同时接 6 件，刚才这件没排上。', {exact:true}).waitFor({timeout:5000});
+    assert.equal(await progress.getByRole('listitem').count(),6);
+    assert.equal(await progress.getByText(/私人地址/).count(),0);
+    const queueFits = () => progress.evaluate(list => {
+      const dialog = list.closest('dialog');
+      return list.scrollWidth <= list.clientWidth + 1 && list.scrollHeight <= list.clientHeight + 1 &&
+        dialog.scrollHeight <= dialog.clientHeight + 1 &&
+        list.getBoundingClientRect().bottom <= dialog.querySelector('footer').getBoundingClientRect().top;
+    });
+    assert.ok(await queueFits(), 'Six tasks and the notice fit above the controls without scrolling');
+    await page.getByRole('dialog').screenshot({path:path.join(root,'call-tasks.png')});
+    await app.evaluate(({BrowserWindow}) => BrowserWindow.getAllWindows()[0].setContentSize(320,460));
+    await page.waitForFunction(()=>innerWidth===320);
+    assert.ok(await queueFits(), 'Six tasks and the notice also fit in a narrow call');
+    await page.getByRole('dialog').screenshot({path:path.join(root,'narrow-call-tasks.png')});
+    await app.evaluate(({BrowserWindow}) => BrowserWindow.getAllWindows()[0].setContentSize(900,720));
+    await page.waitForFunction(()=>innerWidth===900);
+    console.log('PASS: The expanded call shows six numbered tasks, queue positions and a rejection without private text.');
+    const sayGoodbye = async () => {
+      mode = '嗯，拜拜。'; needTurn = true;
+      await page.getByRole('button', { name:'继续通话' }).waitFor({timeout:10000});
+      assert.ok(await page.evaluate(() => window.voiceState.call?.ending && window.activeAudio.size === 0));
+    };
+    await sayGoodbye();
+    assert.equal(await page.evaluate(() => window.voiceState.call?.queueLimit), undefined);
+    await page.getByRole('button', { name: '继续通话' }).click();
+    await page.getByRole('button', { name: '打断回复' }).waitFor();
+    assert.equal(wss.clients.size, 1);
+    await sayGoodbye();
+    await page.getByRole('button', { name:'开启语音通话' }).waitFor({timeout:8000});
+    console.log('PASS: A spoken farewell allows staying on the line, then hangs up only after both sides say goodbye.');
     const failed = page.waitForResponse(chatPost);
     await page.evaluate(() => window.sendText('拒绝本次发送', 'rejected-send'));
     const rejected = await failed;

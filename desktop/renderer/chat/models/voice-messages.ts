@@ -179,7 +179,13 @@ function voiceWorkRuns(
       );
       if (messageIndex >= 0) ownerIndex = messageIndex;
     }
-    const terminal = ['completed', 'failed', 'cancelled'].includes(task.status);
+    const receipt =
+      task.status === 'accepted'
+        ? t('voiceTaskAccepted')
+        : task.status === 'unconfirmed'
+          ? t('voiceTaskUnknown')
+          : undefined;
+    const terminal = !!receipt || ['completed', 'failed', 'cancelled'].includes(task.status);
     const pending = task.entries.some((entry) => entry.type === 'tool' && !entry.done);
     const owner = result[ownerIndex];
     if (owner?.kind === 'message' && task.responseId) {
@@ -191,25 +197,28 @@ function voiceWorkRuns(
         entries: task.entries,
         start: task.startedAt,
         end: terminal ? task.completedAt || task.startedAt : undefined,
-        status: terminal
-          ? task.status === 'failed'
-            ? 'error'
-            : task.status === 'cancelled'
-              ? 'stopped'
-              : 'done'
-          : !connected
-            ? 'reconnecting'
-            : pending
-              ? 'working'
-              : 'thinking',
-        outcome: terminal
-          ? task.status === 'failed'
-            ? 'error'
-            : task.status === 'cancelled'
-              ? 'stopped'
-              : 'done'
-          : undefined,
-        label: task.objective || t('voiceTool'),
+        status: receipt
+          ? 'stopped'
+          : terminal
+            ? task.status === 'failed'
+              ? 'error'
+              : task.status === 'cancelled'
+                ? 'stopped'
+                : 'done'
+            : !connected
+              ? 'reconnecting'
+              : pending
+                ? 'working'
+                : 'thinking',
+        outcome:
+          terminal && !receipt
+            ? task.status === 'failed'
+              ? 'error'
+              : task.status === 'cancelled'
+                ? 'stopped'
+                : 'done'
+            : undefined,
+        label: receipt || task.objective || t('voiceTool'),
         hint: task.error || task.objective,
         arg: '',
         context: pending ? t('voiceWaitingTool') : undefined,
@@ -219,11 +228,12 @@ function voiceWorkRuns(
     }
     if (owner?.kind === 'run') {
       const stopped =
-        task.status === 'cancelled'
+        receipt ??
+        (task.status === 'cancelled'
           ? t('voiceTaskStopped')
           : task.outputDiscarded
             ? t('voiceStopReceiving')
-            : undefined;
+            : undefined);
       result[ownerIndex] = {
         ...owner,
         entries: task.entries.length ? task.entries : owner.entries,
@@ -247,39 +257,46 @@ function voiceWorkRuns(
       entries: task.entries,
       start: task.startedAt,
       end: terminal ? task.completedAt || task.startedAt : undefined,
-      status: terminal
-        ? task.status === 'failed'
-          ? 'error'
-          : task.status === 'cancelled'
-            ? 'stopped'
-            : 'done'
-        : !connected
-          ? 'reconnecting'
-          : task.status === 'queued' || task.status === 'scheduled'
-            ? 'queued'
-            : pending
-              ? 'working'
-              : 'thinking',
-      outcome: terminal
-        ? task.status === 'failed'
-          ? 'error'
-          : task.status === 'cancelled'
-            ? 'stopped'
-            : 'done'
-        : undefined,
-      label: terminal
-        ? task.status === 'failed'
-          ? t('voiceTaskFailed')
-          : task.status === 'cancelled'
-            ? t('voiceTaskStopped')
-            : t('voiceTaskDone')
-        : !connected
-          ? t('voiceTaskRefresh')
-          : pending
-            ? t('voiceTaskWaiting')
-            : task.status === 'queued'
-              ? t('voiceTaskQueued')
-              : t('voiceTaskProcessing'),
+      status: receipt
+        ? 'stopped'
+        : terminal
+          ? task.status === 'failed'
+            ? 'error'
+            : task.status === 'cancelled'
+              ? 'stopped'
+              : 'done'
+          : !connected
+            ? 'reconnecting'
+            : task.status === 'queued' || task.status === 'scheduled'
+              ? 'queued'
+              : pending
+                ? 'working'
+                : 'thinking',
+      outcome:
+        terminal && !receipt
+          ? task.status === 'failed'
+            ? 'error'
+            : task.status === 'cancelled'
+              ? 'stopped'
+              : 'done'
+          : undefined,
+      label:
+        receipt ??
+        (task.status === 'submitting'
+          ? t('voiceTaskSubmitting')
+          : terminal
+            ? task.status === 'failed'
+              ? t('voiceTaskFailed')
+              : task.status === 'cancelled'
+                ? t('voiceTaskStopped')
+                : t('voiceTaskDone')
+            : !connected
+              ? t('voiceTaskRefresh')
+              : pending
+                ? t('voiceTaskWaiting')
+                : task.status === 'queued'
+                  ? t('voiceTaskQueued')
+                  : t('voiceTaskProcessing')),
       hint: task.error || task.objective,
       arg: '',
       context: !connected

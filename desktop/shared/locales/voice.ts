@@ -1,6 +1,147 @@
 import { translator } from '../i18n';
 
 export const messages = {
+  heardCheck: { en: 'Yes, I can hear you. I’m here.', zh: '听得到，我在。' },
+  missedAnswer: {
+    en: 'I got your question but couldn’t answer just now. Should I try again?',
+    zh: '刚才的问题我听到了，但没接上。要我再试一下吗？',
+  },
+  earlierAnswer: { en: 'By the way, ', zh: '对了，' },
+  earlierWeather: { en: 'About the weather, ', zh: '刚才你问的天气，' },
+  earlierSchedule: { en: 'About your schedule, ', zh: '说回刚才的日程，' },
+  earlierLookup: { en: 'About that earlier request, ', zh: '刚才你让我查的事，' },
+  earlierNews: { en: 'About the news, ', zh: '说到刚才的新闻，' },
+  voiceTextWorking: { en: 'Your chat request is also in progress.', zh: '聊天里那件也在处理。' },
+  followSelect: {
+    en: 'Which one do you mean?',
+    zh: '你说的是哪一件事？',
+  },
+  followChange: {
+    en: 'What would you like me to change?',
+    zh: '你想把哪一处改成什么样？',
+  },
+  followNotFound: {
+    en: 'I can’t match that to a task yet. Which one do you mean?',
+    zh: '我还没对上是哪件事，你指的是哪一件？',
+  },
+  followQueued: {
+    en: 'It’s in the queue. I don’t have a result yet.',
+    zh: '这件事还在排队，暂时没有结果。',
+  },
+  followRunning: {
+    en: 'It’s still in progress. I don’t have a result yet.',
+    zh: '还在处理，结果还没回来。',
+  },
+  followScheduled: { en: 'It’s scheduled for later.', zh: '已经安排好了，还没到时间。' },
+  followCancelled: { en: 'It was cancelled.', zh: '这件事已经取消了。' },
+  followUpdated: {
+    en: 'I’ve updated the request. It’s still in the queue.',
+    zh: '要求已经改了，这件事还在排队。',
+  },
+  dispatchUnconfirmed: {
+    en: 'I haven’t done that yet. Would you like me to go ahead?',
+    zh: '这件事还没办，需要我接着处理吗？',
+  },
+  dispatchUnavailable: {
+    en: 'I can’t confirm whether that went through. I can check the status for you.',
+    zh: '这次还没确认是否提交成功，我可以帮你查进度。',
+  },
+  voicePendingQueue: {
+    en: 'This one is next in line.',
+    zh: '这件排在前一件后面，轮到就办。',
+  },
+  voicePendingSubmit: {
+    en: 'I’m waiting for confirmation.',
+    zh: '还没收到确认。',
+  },
+  voicePendingResult: {
+    en: 'I’m still waiting for the result.',
+    zh: '还得等一会儿才有结果。',
+  },
+  voicePendingWork: {
+    en: 'I’m still working on it.',
+    zh: '这件我还在处理。',
+  },
+  voiceQueueFull: {
+    en: 'I already have {limit} things pending. I haven’t added this one. Let’s finish one first.',
+    zh: '手上还有 {limit} 件事，这件没排进去。等办完一件再交给我吧。',
+  },
+  voiceQueueAhead: {
+    en: 'There are {count} ahead of this one. I’ll take it in order.',
+    zh: '前面还有 {count} 件，我按顺序来。',
+  },
+  voiceQueueNext: {
+    en: 'I’ll take this one right after the current one.',
+    zh: '手头这件办完就接着办这个。',
+  },
+  voiceQueuePosition: {
+    en: 'Number {position} in line.',
+    zh: '排在第 {position} 位。',
+  },
+  voiceNumberedTask: {
+    en: 'Task {number}, ',
+    zh: '第 {number} 件，',
+  },
+  voiceAllClear: {
+    en: 'Nothing is waiting or running right now.',
+    zh: '现在没有等着办或正在办的事。',
+  },
+  voiceProgressDone: {
+    en: 'Done.',
+    zh: '办好了。',
+  },
+  voiceProgressWaiting: {
+    en: 'Waiting for a result.',
+    zh: '在等结果。',
+  },
+  voiceProgressWorking: {
+    en: 'In progress.',
+    zh: '在处理。',
+  },
+  voiceProgressFailed: {
+    en: 'It didn’t go through.',
+    zh: '没办成。',
+  },
+  voiceQueueTimeout: {
+    en: 'The previous task is still running. I haven’t sent this one. Ask me again when it finishes.',
+    zh: '前面的事还没结束，这次没发出去。等前面那件办完再叫我吧。',
+  },
+  voiceNotSent: {
+    en: 'I couldn’t connect. Your request hasn’t gone out, so you can ask me to try again.',
+    zh: '刚才没连上，这件事还没发出去。需要的话，可以再让我试一次。',
+  },
+  voiceConnectionFailure: {
+    en: 'I lost the connection and couldn’t get the result. Let’s check before trying again.',
+    zh: '刚才连接出了点问题，我没拿到结果。再操作前先核对一下吧。',
+  },
+  voiceReadFailedAgain: {
+    en: 'I tried looking it up again, but couldn’t get the result. Let’s check later.',
+    zh: '我又查了一次，还是没拿到结果。过一会儿再查吧。',
+  },
+  voiceBusyFailure: {
+    en: 'The service is busy. I couldn’t get the result. Let’s check again later.',
+    zh: '这会儿有点忙，我没拿到结果。晚点再核对吧。',
+  },
+  voicePermissionFailure: {
+    en: 'I don’t have the access I need. Please check the connection settings.',
+    zh: '这件事我现在没有权限处理，得先检查一下连接设置。',
+  },
+  voiceUnknownResult: {
+    en: 'I can’t confirm the outcome yet. Let’s check before sending it again.',
+    zh: '我还没确认这件事办成没有，先核对一下，免得重复操作。',
+  },
+  voiceAccepted: {
+    en: 'Your request went through. I don’t have the result yet. You can ask me for an update later.',
+    zh: '已经收到请求了，结果还没回来。你可以晚点问我进度。',
+  },
+  voiceStopUnknown: {
+    en: 'I can’t confirm that it stopped yet.',
+    zh: '还没确认这件事有没有停下来。',
+  },
+  voiceChangeUnknown: {
+    en: 'I can’t confirm whether the change went through yet.',
+    zh: '我还没确认刚才的修改有没有生效。',
+  },
   badFrame: {
     en: 'The voice service returned an invalid audio frame.',
     zh: '语音服务返回的音频帧无效。',
@@ -102,10 +243,6 @@ export const messages = {
     en: 'This reply contains sensitive information. Read it in chat.',
     zh: '这条回复涉及敏感信息，请在聊天里查看。',
   },
-  failureDetails: {
-    en: 'I could not finish that. Check the chat for details.',
-    zh: '这次没能完成，具体原因在聊天里。',
-  },
   cannotRead: {
     en: 'This reply cannot be read aloud. Read it in chat.',
     zh: '这条内容不适合朗读，请在聊天里查看。',
@@ -162,8 +299,16 @@ export const messages = {
   toolUnavailable: { en: 'This tool is unavailable.', zh: '此工具不可用。' },
   oneScope: { en: 'Choose one scope.', zh: '请指定一种操作范围。' },
   whichTask: {
-    en: 'There are several tasks this turn. Specify one.',
-    zh: '本轮有多项工作，请明确是哪一项。',
+    en: 'There’s more than one task. Which one do you mean?',
+    zh: '有好几件事，你说的是哪一件？',
+  },
+  voiceCheckProgress: {
+    en: 'Let’s check the original request first. I haven’t started anything new.',
+    zh: '先核对原来那件事的进度吧，我没有另外再办一次。',
+  },
+  voiceScheduledChange: {
+    en: 'The reminder hasn’t changed. To move it, cancel the original one and set a new time.',
+    zh: '提醒还没改动。要换时间，得先取消原来的提醒，再设一个新的。',
   },
   textStop: {
     en: 'Being has not confirmed cancellation of this text request.',
@@ -173,14 +318,14 @@ export const messages = {
     en: 'There is nothing to cancel in this conversation.',
     zh: '当前场景没有可取消的目标。',
   },
-  needChange: { en: 'Specify the change.', zh: '请说明修正内容。' },
+  needChange: { en: 'What would you like me to change?', zh: '你想具体怎么改？' },
   changePending: {
     en: 'The change is unconfirmed. Check the chat.',
     zh: '修正请求尚未确认，请在聊天中核对。',
   },
   selectTask: {
-    en: 'List the tasks in this conversation and choose one.',
-    zh: '请先查询当前场景的任务，并指定一项进行操作。',
+    en: 'I couldn’t match that to an ongoing task. Which one did you mean?',
+    zh: '我没找到能接着处理的那件事。你指的是哪一件？',
   },
   noStreamId: {
     en: 'The task stream ID is unavailable. Check the chat.',

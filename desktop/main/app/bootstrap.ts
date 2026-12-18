@@ -385,6 +385,8 @@ export function createDesktopApplication(options: DesktopOptions) {
       packaged: app.isPackaged,
       logConnection: (event, elapsedMs, code) =>
         errorLog.info('voice-connect', JSON.stringify({ event, elapsedMs, code })),
+      logTiming: (sample) => errorLog.info('voice-timing', JSON.stringify(sample)),
+      logQuality: (summary) => errorLog.info('voice-quality', JSON.stringify(summary)),
       onCallMemoryError: (callId, message) =>
         errorLog.info('voice-call-memory', JSON.stringify({ callId, message })),
       scenes: () => chatSessions?.list(store.connection?.endpoint) || [],
