@@ -100,16 +100,45 @@ it('keeps Live usable after a failed automatic greeting without interrupting the
   c.voice.stop();
 });
 
-it.each(['小满', undefined])('uses the current Being introduction for name and model questions (%s)', async name => {
+function runtimeContext(event: VoiceEvent) {
+  const { instructions } = event.session as { instructions: string };
+  return JSON.parse(instructions.split('<runtime_context>').at(-1)!.split('</runtime_context>')[0]);
+}
+
+it.each(['小满', undefined])('uses only a verified name without scripting the introduction (%s)', async name => {
   const c = await call({
+    desktopCall: true,
     instructions: voiceInstructions,
-    context: () => ({ being_name: name }),
+    profile: () => ({ being_name: name, being_memory: { user_address: '小溪', role: '设计搭档' } }),
     history: () => [{ role: 'assistant', content: '我是旧名字。' }],
   });
-  const { instructions } = c.wire[0].session as { instructions: string };
-  expect(instructions).toContain('你是什么模型');
-  expect(instructions).toContain(`我是${name ?? 'Being'}，可以陪你聊天，也能帮你处理任务。`);
-  expect(instructions).not.toContain('我是某某，你的 Being');
+  const context = runtimeContext(c.wire[0]);
+  expect(context.being_name).toBe(name);
+  expect(context.being_memory.user_address).toBe('小溪');
+  expect(context).not.toHaveProperty('self_introduction');
+  expect(JSON.stringify(c.wire[0])).not.toMatch(/我是(?:小满|Being)[。，]/);
+  c.voice.stop();
+});
+
+it('silently replaces a late Sophon profile and drops withdrawn facts without starting another call', async () => {
+  let profile: ReturnType<NonNullable<RealtimeVoiceOptions['profile']>> = {};
+  const c = await call({ desktopCall: true, instructions: voiceInstructions, profile: () => profile });
+  expect(runtimeContext(c.wire[0])).not.toHaveProperty('being_name');
+  profile = { being_name: '小满', being_memory: { perspective: '喜欢研究园林里的光线', speaking_style: '直率' } };
+  c.voice.refreshProfile();
+  c.receive('session.updated');
+  expect(runtimeContext(c.wire[1])).toMatchObject(profile);
+  c.voice.refreshProfile();
+  expect(c.wire).toHaveLength(2);
+  profile = {};
+  c.voice.refreshProfile();
+  c.receive('session.updated');
+  expect(runtimeContext(c.wire[2])).not.toHaveProperty('being_memory');
+  expect(runtimeContext(c.wire[2])).not.toHaveProperty('being_name');
+  expect(JSON.stringify(c.wire[2])).not.toMatch(/小满|园林里的光线/);
+  expect(c.wire.map(e => e.type)).toEqual(['session.update', 'session.update', 'session.update']);
+  expect(c.events.filter(e => e.type === 'voice.ready')).toHaveLength(1);
+  expect(c.runTool).not.toHaveBeenCalled();
   c.voice.stop();
 });
 
@@ -153,9 +182,9 @@ it('updates Live with bounded typed context independently of speech, keeping the
   c.receive('session.updated');
   expect(c.wire.map(e => e.type)).toEqual(['session.update', 'session.update', 'session.update']);
   const initial = c.wire[0].session as { audio: unknown };
-  const updated = c.wire[2].session as { audio: unknown; instructions: string };
+  const updated = c.wire[2].session as { audio: unknown };
   expect(updated.audio).toEqual(initial.audio);
-  const context = JSON.parse(updated.instructions.split('<runtime_context>').at(-1)!.split('</runtime_context>')[0]);
+  const context = runtimeContext(c.wire[2]);
   expect(context.recent_messages).toHaveLength(8);
   expect(context.recent_messages.slice(-4)).toEqual([
     { role: 'user', content: '历史7' },

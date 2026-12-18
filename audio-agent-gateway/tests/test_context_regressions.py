@@ -185,7 +185,9 @@ async def test_connected_being_identity_refreshes_after_status_arrives(voice, mo
     await voice.send_session("session.create")
     initial = voice.upstream_send.call_args.args[0]["session"]["instructions"]
     assert '"being_name": null' in initial
-    assert "你是什么模型" in initial and "可以陪你聊天，也能帮你处理任务。" in initial
+    assert "你是什么模型" in initial and "名字缺失" in initial
+    assert "当轮调用 `spawn_thinking` 向 Being 核实" in initial
+    assert "self_introduction" not in initial and "可以陪你聊天，也能帮你处理任务。" not in initial
     assert "你是用户正在对话的 Being" in initial and "BeingAudio" not in initial
     assert "没有相关历史时，默认" in initial
     assert context_from(initial)["messages"] == []
@@ -268,8 +270,10 @@ async def test_each_voice_turn_refreshes_display_name_without_rename_receipt(run
             assert status_reads == ["Fixture"]
 
         assert len(requests) == 1 and gateway.tasks.client.name == "Fixture"
-        submitted = request_text if mode == "text" else "模型改写"
-        assert requests[0].startswith(submitted + "\n\n以下是语音会话背景")
+        if mode == "text":
+            assert requests[0] == request_text
+        else:
+            assert requests[0].startswith("模型改写\n\n以下是语音会话背景")
 
         start = len(provider.received)
         release_status.clear()

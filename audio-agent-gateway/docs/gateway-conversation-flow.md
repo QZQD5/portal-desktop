@@ -52,8 +52,8 @@ Gateway 由 Desktop 管理。同一个 Being 端点使用一套本地数据目�
 ### 文字
 
 1. Desktop 调用 Gateway 的 `POST /api/heart/chat/stream`，传入 `message`、`scene_id` 和 `client_request_id`。Gateway 按请求 ID 去重，记录本轮可取消的任务。
-2. 若同场景正在通话，Gateway 通过 `playback.clear` 打断当前播放和旧语音回复。Being 已接到的工作继续运行。其他场景的文字请求不打断当前通话。随后 Gateway 捕获本轮上下文，再保存原文。
-3. Gateway 把本轮上下文拼进原文，直接 POST 给 Being 的 `api/chat/stream`。附件随原文一起送出。
+2. 若同场景正在通话，Gateway 通过 `playback.clear` 打断当前播放和旧语音回复。Being 已接到的工作继续运行。其他场景的文字请求不打断当前通话。Gateway 保存原文。
+3. 此开发网关把键盘原文及附件直接 POST 给 Being 的 `api/chat/stream`，不追加语音任务的背景。用户用文字改名后，下一轮语音仍会刷新显示名。
 4. Being 的回复流由 Gateway 转给 Desktop。
 
 例如，Desktop 可以提交以下请求。这句话原样进入 Being 的对话。
@@ -139,7 +139,7 @@ Being 收到与任务一起提交的背景。Gateway 按端点、场景及显式
 
 Desktop 优先使用当前配对 Town 的通讯录显示名，通讯录名称暂不可用时使用 Town 连接或本地配对提供的名称。文字请求通过百分号编码的 `X-Portal-Being-Name` 请求头传递，语音通过 `being_name` 随握手和后续音频消息传递。两个模型从 `<runtime_context>.being_name` 使用同一个名字。没有可用 Town 名时，Gateway 使用 Being 状态接口的显示名。
 
-用户问“你是谁”“你叫什么”“你是什么模型”或要求自我介绍时，用当前名称回答“我是{名字}，可以陪你聊天，也能帮你处理任务。”。没有可用名称时使用 Being。Desktop 后续携带更新后的名称时，Gateway 刷新当前身份，活跃的豆包会话以新名称重建。
+用户问“你是谁”“你叫什么”或要求自我介绍时，用已确认的名字自然作答。名字缺失、只有产品名 Being 或用户指出名字有误时，本轮通过 `spawn_thinking` 向 Being 核实。不要拿用户称呼或历史自称代替姓名。用户问模型时只回答能够确认的信息。Desktop 后续携带更新后的名称时，Gateway 刷新当前身份，活跃的豆包会话以新名称重建。
 
 ### 长期记忆
 

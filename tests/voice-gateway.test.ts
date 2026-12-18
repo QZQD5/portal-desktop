@@ -24,6 +24,71 @@ async function options(env: NodeJS.ProcessEnv): Promise<GatewayOptions> {
 }
 
 const sophonKey = 'secret-sophon-fixture';
+
+it('answers an unknown name through the paired Being once, suppresses speculative replies and drops old lookups', async () => {
+  const posts: string[] = [], spoken: string[] = [], openings: object[] = [], updates: string[] = [];
+  const server = createServer(async (request, response) => {
+    if (request.method !== 'POST') { response.writeHead(204).end(); return; }
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    posts.push(JSON.parse(body).message);
+    response.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(
+      'event: content_block_delta\ndata: ' + JSON.stringify({delta:{text:'我叫 Alice，咱俩上回聊的是摄影。'}}) +
+      '\n\nevent: message_stop\ndata: {}\n\n');
+  });
+  const provider = new WebSocketServer({ server });
+  provider.on('connection', peer => peer.on('message', raw => {
+    const message = JSON.parse(raw.toString());
+    if (message.type === 'session.create') {
+      openings.push(JSON.parse(message.session.instructions.match(/<runtime_context>(\{[^\n]*\})<\/runtime_context>/)[1]));
+      peer.send('{"type":"session.created"}');
+    }
+    if (message.type === 'conversation.item.create') updates.push(raw.toString());
+    if (message.type === 'speech_text_buffer.commit') spoken.push(message.text);
+  }));
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const host = '127.0.0.1:' + (server.address() as { port: number }).port;
+  let connection = parseConnection('http://' + host + '/alice/?token=first');
+  const pending: { signal: AbortSignal; resolve(name: string): void }[] = [];
+  const events: VoiceEvent[] = [];
+  const gateway = new VoiceGateway({
+    ...await options({ PORTAL_DESKTOP_VOICE_PROVIDER_URL: 'ws://' + host, DOUBAO_API_KEY: 'fixture' }),
+    binding: () => ({ connection, scene, beingName: 'Being' }),
+    resolveBeingName: (_, signal) => new Promise(resolve => pending.push({signal, resolve})),
+    emit: e => events.push(e),
+  });
+  try {
+    await gateway.start();
+    expect(openings[0]).not.toHaveProperty('being_name');
+    const [peer] = provider.clients;
+    peer.send(JSON.stringify({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'u', text: '你是谁？' }));
+    peer.send(JSON.stringify({ type: 'response.output_text.done', response_id: 'guess', text: '我是Being。' }));
+    peer.send(JSON.stringify({ type: 'response.output_audio.done', response_id: 'guess' }));
+    await vi.waitFor(() => expect(spoken).toEqual(['我叫 Alice，咱俩上回聊的是摄影。']), { timeout: 4_000 });
+    expect(events.some(e => e.content === '我是Being。')).toBe(false);
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).toMatch(/^你是谁？/);
+    expect(posts[0]).not.toContain('首段以“摘要：”开头');
+    gateway.disconnect();
+    expect(pending[0].signal.aborted).toBe(true);
+    connection = parseConnection('http://' + host + '/other/?token=second');
+    await gateway.syncBinding();
+    await gateway.start();
+    updates.length = 0;
+    pending[0].resolve('Alice');
+    pending[1].resolve('小溪');
+    await vi.waitFor(() => expect(updates.join('')).toContain('小溪'));
+    expect(updates.join('')).not.toContain('Alice');
+    expect(openings[1]).not.toHaveProperty('being_name');
+  } finally {
+    await gateway.shutdown();
+    for (const peer of provider.clients) peer.terminate();
+    provider.close();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
 function secretStorage() {
   return {
     isEncryptionAvailable: () => true,
@@ -355,7 +420,9 @@ it('keeps the opening profile on the same Sophon call, syncs the typed exchange 
     expect(playing.seqs).toEqual([]);
     gateway.send({ type: 'playback.ended', responseId: reply.responseId });
     const played = gateway.voiceContext(connection.endpoint, scene.scene_id)!;
-    expect(played.suffix).not.toContain('opening_profile');
+    expect(JSON.parse(played.suffix.split('\n').at(-2)!).opening_profile).toMatchObject({
+      user_address: memory.user_address, speaking_style: memory.speaking_style,
+    });
     expect(JSON.parse(played.suffix.split('\n').at(-2)!).messages).toMatchObject([{
       source: 'text-being', content: answer, spokenText: summary, speechSource: 'being-summary',
       replyId: 'text:' + played.seqs[0], playbackStatus: 'ended',
@@ -523,7 +590,8 @@ it('opens with the paired Being’s saved memory across scenes and restarts, wit
     const id = scene_id.slice('voice-opening-'.length);
     if (!scene_id.startsWith('voice-opening-') || !message.includes(id)) { response.writeHead(400).end(); return; }
     exports.push(scene_id);
-    const profile = { export_id: id, role: '阅读搭档', user_address: '阿远', speaking_style: '', preferences: [], agreements: [], greetings };
+    const profile = { export_id: id, role: '阅读搭档', user_address: '阿远', speaking_style: '', preferences: [], agreements: [], greetings,
+      self_name: '阿河', perspective: '我读小说时最在意人物的选择。' };
     response.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(
       'event: content_block_delta\ndata: ' + JSON.stringify({ delta: { text: JSON.stringify(profile) } }) +
       '\n\nevent: message_stop\ndata: {}\n\n');
@@ -575,22 +643,26 @@ it('opens with the paired Being’s saved memory across scenes and restarts, wit
 
     gateway.disconnect();
     selected = { ...scene, scene_id: 'another-scene' };
+    beingName = undefined;
     await gateway.start();
-    expect(openings[1]).toMatchObject({ scene: selected, being_memory: { user_address: '阿远' } });
+    expect(openings[1]).toMatchObject({ scene: selected, being_name: '阿河',
+      being_memory: { user_address: '阿远', perspective: '我读小说时最在意人物的选择。' } });
+    expect(openings[1].being_memory).not.toHaveProperty('self_name');
     expect(candidates.filter(line => line !== first)).toContain(await listen());
     await gateway.shutdown();
 
     gateway = new VoiceGateway(opts);
     await gateway.start();
     expect(decrypt).toHaveBeenCalledOnce();
+    expect(openings[2]).toHaveProperty('being_name', '阿河');
     expect(openings[2].being_memory?.user_address).toBe('阿远');
     expect(candidates).toContain(await listen());
     gateway.disconnect();
     paired = parseConnection(endpoint + 'second-fixture');
-    beingName = undefined;
     await gateway.syncBinding();
     await gateway.start();
-    expect(openings[3]).toMatchObject({ being_name: 'Being' });
+    expect(openings[3]).not.toHaveProperty('being_name');
+    expect(openings[3]).not.toHaveProperty('self_introduction');
     expect(openings[3].being_memory).toBeUndefined();
     expect([...candidates, '嗨！真高兴你又打过来。', '哈喽，又接到你电话啦！']).not.toContain(await listen());
     expect(JSON.stringify(openings)).not.toMatch(/greetings|今天过得怎么样|接到你的电话真开心/);

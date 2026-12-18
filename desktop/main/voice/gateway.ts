@@ -17,6 +17,7 @@ import { NativeChatGateway } from '../chat/native-gateway';
 import type { ArchivedMessage } from '../chat/native-history';
 import { upstreamRequest, type ChatGatewayRequest } from '../chat/proxy';
 import { connectionIdentity, type Connection } from '../chat/connection';
+import { usableVoiceName } from '../../shared/town/identity';
 import { DevelopmentGateway } from './legacy-gateway';
 import { isSpeakerPreviewSession, renderSpeakerPreview } from './speaker-preview';
 import {
@@ -26,8 +27,7 @@ import {
   speakSophon,
   type SophonConnection,
 } from './sophon';
-import { afterTextChat, VoiceOpeningMemory } from './opening-memory-cache';
-import type { OpeningMemory } from './opening-memory';
+import { afterTextChat, changesBeingName, VoiceOpeningMemory } from './opening-memory-cache';
 import { CallGreetings } from './call-greetings';
 import { VoiceCallQuality } from './quality';
 import { MutationQueue } from '../app/mutations';
@@ -46,6 +46,7 @@ export interface GatewayOptions {
   resources: string;
   packaged: boolean;
   binding(): VoiceBinding | null;
+  resolveBeingName?(connection: Connection, signal: AbortSignal): Promise<string | undefined>;
   scenes?(): ChatScene[];
   townName?(): string;
   emit(event: VoiceEvent): void;
@@ -158,7 +159,8 @@ export class VoiceGateway {
   private legacy?: DevelopmentGateway;
   private chat: NativeChatGateway;
   private openingMemory?: VoiceOpeningMemory;
-  private callMemory?: OpeningMemory;
+  private callName?: string;
+  private nameLookup?: AbortController;
   private greetings = new CallGreetings();
   private session?: { client: RealtimeVoice; mode?: 'dictation' };
   private preview?: { identity: string; controller: AbortController };
@@ -191,8 +193,8 @@ export class VoiceGateway {
     this.chat = new NativeChatGateway({
       ...options,
       fetcher: fetch,
-      onSend: (scene, voicePrepared) => {
-        this.openingMemory?.invalidate(afterTextChat);
+      onSend: (scene, voicePrepared, user) => {
+        this.openingMemory?.textSent(user);
         if (!voicePrepared && scene === this.voiceScene)
           this.conversation?.send({ type: 'response.cancel', reason: 'text_interruption' });
       },
@@ -201,6 +203,7 @@ export class VoiceGateway {
       },
       onReply: (scene, text, seq, user) => {
         this.openingMemory?.schedule(afterTextChat);
+        if (user && changesBeingName(user)) this.refreshName();
         const diagnostic = voiceFailureReply(text);
         if (user && text && !diagnostic)
           this.greetings.finished(scene, 'text', { role: 'assistant', content: text });
@@ -250,6 +253,10 @@ export class VoiceGateway {
           store,
           key: scope + 'voice-opening-memory',
           storage: this.options.secretStorage,
+          onChange: (nameWithdrawn) => {
+            if (nameWithdrawn) this.clearName();
+            this.conversation?.refreshProfile();
+          },
           busy: () =>
             this.options.canPrepareOpeningMemory?.() === false ||
             !!this.session ||
@@ -280,9 +287,32 @@ export class VoiceGateway {
     return this.chat.fetchChat(input, init);
   }
   private get currentCallMemory() {
-    const memory = this.openingMemory?.current();
-    if (!memory || memory !== this.callMemory || this.account !== this.identity) return;
-    return memory;
+    if (this.account === this.identity) return this.openingMemory?.current();
+  }
+  private clearName() {
+    this.nameLookup?.abort();
+    this.nameLookup = undefined;
+    this.callName = undefined;
+  }
+  // Resolve alongside the socket handshake. Late metadata belongs only to this call.
+  private refreshName() {
+    const voice = this.conversation;
+    const binding = this.options.binding();
+    if (!voice || !binding || this.boundVoice !== voice || !this.options.resolveBeingName) return;
+    this.nameLookup?.abort();
+    const request = new AbortController();
+    this.nameLookup = request;
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(8000)]);
+    void this.options.resolveBeingName(binding.connection, signal).then(
+      (name) => {
+        if (signal.aborted || this.boundVoice !== voice) return;
+        this.callName = usableVoiceName(name) || undefined;
+        voice.refreshProfile();
+      },
+      () => {
+        // A failed status request must not discard a previously confirmed name or stop pickup.
+      },
+    );
   }
   private get voiceProfile() {
     const memory = this.currentCallMemory;
@@ -467,7 +497,6 @@ export class VoiceGateway {
       onCallMemoryError: this.options.onCallMemoryError,
       onMemoryChange: (phase) => {
         if (phase === 'pending') {
-          this.callMemory = undefined;
           openingMemory?.invalidate();
         } else openingMemory?.schedule();
       },
@@ -497,6 +526,12 @@ export class VoiceGateway {
           });
       },
       onTask: (task) => {
+        if (task.writesMemory && changesBeingName(task.objective)) {
+          if (task.status === 'queued') {
+            this.clearName();
+            this.conversation?.refreshProfile();
+          } else if (task.status === 'completed') this.refreshName();
+        }
         if (this.voiceScene === id) this.conversation?.refreshTaskContext();
         if (task.status !== 'completed' || !task.result) return;
         const seq = this.chat.recordVoice(
@@ -551,8 +586,7 @@ export class VoiceGateway {
     this.markTiming = markTiming;
     let connectedAt: number | undefined;
     let lastTurn: VoiceCallTranscriptRow | undefined;
-    // Ordinary typed turns invalidate the next call's cache, not this conversation's opening profile.
-    this.callMemory = this.openingMemory?.current();
+    this.callName = usableVoiceName(binding.beingName) || undefined;
     const voice = new RealtimeVoice({
       desktopCall: true,
       pickupAt,
@@ -577,16 +611,22 @@ export class VoiceGateway {
         : undefined,
       history: () => this.chat.recentVoiceContext(connection.endpoint, scene.scene_id),
       context: () => ({
-        being_name: binding.beingName,
         scene,
-        // Unspoken drafts are neither facts nor conversation history.
-        being_memory: this.callMemory && {
-          ...this.callMemory,
-          greetings: undefined,
-          followUps: undefined,
-        },
         playbackEvents: this.chat.pendingPlayback(connection.endpoint, scene.scene_id),
       }),
+      profile: () => {
+        const memory = this.currentCallMemory;
+        return {
+          being_name: this.callName || memory?.self_name,
+          // Unspoken drafts are neither facts nor conversation history.
+          being_memory: memory && {
+            ...memory,
+            self_name: undefined,
+            greetings: undefined,
+            followUps: undefined,
+          },
+        };
+      },
       taskContext: () => tasks.taskContext(),
       captureTargets: () => tasks.cancellableIds(),
       tools: tasks.tools,
@@ -652,6 +692,7 @@ export class VoiceGateway {
               event.origin !== 'text'))
         ) {
           const assistant = event.role === 'assistant';
+          if (!assistant) this.openingMemory?.textSent(event.content);
           const key =
             (assistant ? 'voice:' : 'user:') + (assistant ? event.responseId : event.turnId);
           const row: ArchivedMessage = {
@@ -710,6 +751,7 @@ export class VoiceGateway {
         : this.createConversation(binding, pickupAt);
     this.voiceScene = binding.scene.scene_id;
     this.session = { client: voice, mode };
+    if (mode !== 'dictation') this.refreshName();
     try {
       await voice.start();
       this.options.logConnection?.('session-ready', Math.round(performance.now() - startedAt));
@@ -750,7 +792,7 @@ export class VoiceGateway {
     this.session = undefined;
     this.markTiming = undefined;
     this.voiceScene = '';
-    this.callMemory = undefined;
+    this.clearName();
     this.openingMemory?.schedule();
   }
   async shutdown() {

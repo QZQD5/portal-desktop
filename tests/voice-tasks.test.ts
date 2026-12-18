@@ -266,6 +266,33 @@ it('keeps bursty model progress off the microphone IPC path without losing tool 
   } finally { tasks.dispose(); }
 });
 
+it('lets the Being choose a topic and delivers just its own words without a progress announcement', async () => {
+  vi.useFakeTimers();
+  const onWait = vi.fn();
+  const objective = '你想聊点什么？';
+  const reply = '我最近在琢磨，为什么有些照片拍糊了反而更有意思。';
+  const messages: string[] = [];
+  const f = fixture(async (_route, init) => {
+    if (init.method !== 'POST') return idle();
+    messages.push(JSON.parse(String(init.body)).message);
+    await new Promise(resolve => setTimeout(resolve, 7500));
+    return sse(content(reply), frame('message_stop', {}));
+  });
+  const tasks = new VoiceTasks({ ...f.options, callbackHost: true, onWait });
+  try {
+    tasks.resume();
+    await tasks.run({ ...tool('spawn_thinking', { objective }), transcript: objective });
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain(objective);
+    expect(messages[0]).toContain('自己选一个');
+    expect(messages[0]).not.toContain('首段以');
+    expect(onWait).not.toHaveBeenCalled();
+    expect(f.speak).toHaveBeenCalledOnce();
+    expect(f.speak.mock.calls[0][0]).toBe(reply);
+  } finally { tasks.dispose(); }
+});
+
 it('only acknowledges a local queue entry until the actual server responds', async () => {
   vi.useFakeTimers();
   let busy = true;
@@ -792,9 +819,9 @@ it('sends the entire completed call in order without a task bubble, playback or 
     tasks.saveCallMemory('call-1', transcript);
     tasks.saveCallMemory('call-1', transcript);
     expect(tasks.memoryPending).toBe(true);
-    expect(onMemoryChange.mock.calls).toEqual([['pending']]);
+    expect(onMemoryChange.mock.calls).toEqual([['review']]);
     await vi.waitFor(() => expect(tasks.memoryPending).toBe(false));
-    expect(onMemoryChange.mock.calls).toEqual([['pending'], ['settled']]);
+    expect(onMemoryChange.mock.calls).toEqual([['review'], ['settled']]);
     expect(f.post).toHaveBeenCalledTimes(2);
     const [route, init] = f.post.mock.calls[1];
     expect(route).toBe('/api/chat/stream');
@@ -870,8 +897,8 @@ it('restores calls that waited for an idle Being and never resends an uncertain 
     if (init.method === 'POST') throw new TypeError('network');
     return busy ? Response.json({ finished: false }) : idle();
   });
-  const state = new Map<string, unknown>(), onCallMemoryError = vi.fn();
-  const options = { ...f.options, read: (key: string) => state.get(key),
+  const state = new Map<string, unknown>(), onCallMemoryError = vi.fn(), onMemoryChange = vi.fn();
+  const options = { ...f.options, onMemoryChange, read: (key: string) => state.get(key),
     write: (key: string, value: unknown) => state.set(key, structuredClone(value)), onCallMemoryError };
   let tasks = new VoiceTasks(options);
   try {
@@ -881,6 +908,7 @@ it('restores calls that waited for an idle Being and never resends an uncertain 
     tasks.dispose();
     busy = false;
     tasks = new VoiceTasks(options);
+    expect(onMemoryChange.mock.calls).toEqual([['review'], ['review']]);
     await vi.waitFor(() => expect(onCallMemoryError).toHaveBeenCalledWith('queued', expect.stringContaining('未知')));
     tasks.dispose();
     tasks = new VoiceTasks(options);
@@ -904,11 +932,11 @@ it('retries a failed availability check before the first memory POST', async () 
     await vi.advanceTimersByTimeAsync(1);
     expect(onCallMemoryError).toHaveBeenCalledTimes(1);
     expect(tasks.memoryPending).toBe(true);
-    expect(onMemoryChange.mock.calls).toEqual([['pending']]);
+    expect(onMemoryChange.mock.calls).toEqual([['review']]);
     offline = false;
     await vi.advanceTimersByTimeAsync(30_000);
     expect(tasks.memoryPending).toBe(false);
-    expect(onMemoryChange.mock.calls).toEqual([['pending'], ['settled']]);
+    expect(onMemoryChange.mock.calls).toEqual([['review'], ['settled']]);
     expect(f.post.mock.calls.map(([path]) => path)).toEqual(['/api/stream/active', '/api/stream/active', '/api/chat/stream']);
   } finally { tasks.dispose(); }
 });

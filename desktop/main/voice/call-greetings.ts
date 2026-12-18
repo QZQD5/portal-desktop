@@ -46,14 +46,25 @@ export class CallGreetings {
     const exchange = user + '\n' + reply;
     if (
       sensitiveVoiceText.test(exchange) ||
-      /[?？]|再见|拜拜|回头聊|挂了|想一想|想想|缓缓|等等|安静|别|不想|不聊|没[有能法想]|失败|难受|但是|不过|算了|等一下|先停|\b(?:bye|goodbye|quiet|wait|don['’]t|but|failed)\b/i.test(
+      /[?？]|再见|拜拜|回头聊|挂了|想一想|想想|缓缓|等等|安静|(?<!特)别|不想|不聊|没[有能法想]|失败|难受|但是|不过|算了|等一下|先停|\b(?:bye|goodbye|quiet|wait|don['’]t|but|failed)\b/i.test(
         exchange,
       ) ||
       /怎么样|为什么|怎么想|要不要|好不好|[吗呢][。！!~～]*$/.test(reply)
     )
       return;
     let lines: string[];
-    if (
+    const topic = drafts.thoughts?.find(({ topic }) => {
+      if (drafts.language === 'zh') return user.includes(topic);
+      return user
+        .toLowerCase()
+        .split(/[^a-z ]+/)
+        .some((words) => (' ' + words + ' ').includes(' ' + topic.toLowerCase() + ' '));
+    });
+    if (topic) {
+      if (/不喜欢|讨厌|烦|不想|伤心|失去|别提|难过|累|受不了|\b(?:hate|sad|tired)\b/i.test(user))
+        return;
+      lines = [topic.text];
+    } else if (
       /我(?:刚才?|现在|今天|突然|又|刚刚|忽然){0,3}(?:有|想到|冒出|想出)了?(?:一?个|一?些)?[新好小]?(?:点子|想法|创意|主意)|\bi (?:just )?(?:have|had|got) (?:an? |this )(?:new )?idea\b/i.test(
         user,
       )

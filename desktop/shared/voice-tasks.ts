@@ -22,6 +22,7 @@ import {
   isTaskCorrection,
   isTaskStatusQuestion,
   isVagueTaskCorrection,
+  personalQuestion,
   progressTarget,
 } from './voice-dispatch';
 import {
@@ -105,7 +106,7 @@ interface Options {
   onTask?(task: Task): void;
   onCallMemoryError?(callId: string, message: string): void;
   /** Settled means the local write has ended; Heart may still be processing an accepted request. */
-  onMemoryChange?(phase: 'pending' | 'settled'): void;
+  onMemoryChange?(phase: 'pending' | 'review' | 'settled'): void;
   history?(): readonly VoiceHistoryMessage[];
   playbackEvents?(): VoiceAttribution[] | undefined;
   callSpeech?(turnId: string): VoiceCallTranscriptRow[] | undefined;
@@ -346,7 +347,8 @@ export class VoiceTasks {
     for (const task of this.tasks.filter(open)) this.enqueue(task);
     this.pendingCalls = this.readPendingCalls().map((call) => ({ ...call, persisted: true }));
     this.knownCalls = new Set(this.pendingCalls.map((call) => call.id));
-    if (this.memoryPending) this.options.onMemoryChange?.('pending');
+    if (this.memoryWritePending) this.options.onMemoryChange?.('pending');
+    else if (this.pendingCalls.length) this.options.onMemoryChange?.('review');
     this.queueCallMemory();
     this.armScheduler();
     this.watchCallbacks();
@@ -431,15 +433,15 @@ export class VoiceTasks {
     this.knownCalls.add(callId);
     const call = { id: callId, transcript };
     this.pendingCalls.push({ ...call, persisted: this.persistCall(call) });
-    this.options.onMemoryChange?.('pending');
+    // Saving an ordinary conversation does not revoke its confirmed profile.
+    this.options.onMemoryChange?.('review');
     this.queueCallMemory();
   }
+  private get memoryWritePending() {
+    return this.tasks.some((task) => task.writesMemory && pending(task));
+  }
   get memoryPending() {
-    return (
-      this.memoryScheduled ||
-      this.pendingCalls.length > 0 ||
-      this.tasks.some((task) => task.writesMemory && pending(task))
-    );
+    return this.memoryScheduled || this.pendingCalls.length > 0 || this.memoryWritePending;
   }
   private serialize(work: () => Promise<void>) {
     this.queue = this.queue.then(() =>
@@ -1048,7 +1050,8 @@ export class VoiceTasks {
       this.tasks.push(task);
       this.options.onTiming?.('task.queued', task.turnId);
       this.changed(task, 'task.queued');
-      if (this.listening && this.options.onWait) this.scheduleNotice(task);
+      if (this.listening && this.options.onWait && (ahead || !personalQuestion(objective)))
+        this.scheduleNotice(task);
       this.enqueue(task);
       return this.options.callbackHost
         ? { status: 'queued', task_id: task.id, ...this.position(task), ahead_count: ahead }
@@ -1429,6 +1432,7 @@ export class VoiceTasks {
       const profile = inCall && this.options.profile?.();
       const callSpeech = inCall && task.turnId && this.options.callSpeech?.(task.turnId);
       const playbackEvents = task.historySeqs && this.options.playbackEvents?.();
+      const personal = inCall && this.options.callbackHost && personalQuestion(task.objective);
       // i18n-ignore: Voice summary and task receipt protocol.
       const message =
         task.message +
@@ -1441,19 +1445,31 @@ export class VoiceTasks {
             JSON.stringify(profile).replace(/</g, '\\u003c')
           : '') +
         '\n\n' +
-        (this.listening
-          ? '用户正在通话，实时模型可先接话，你的回复可能被摘要播报。'
-          : '这是语音会话发起的工作。') +
-        (this.listening && this.options.callbackHost
-          ? '用你平时和对方说话的口吻接着聊，第一句直接说结果。避免重复问候、承接语或汇报任务流程。' +
-            '需要用户补充或确认时，把具体问题放在口播部分，以问号结尾。'
-          : '') +
-        voiceContextGuide +
-        voiceProfileGuide +
-        '先用自然口语直接回答问题。查询类回答先说查到的事实、关键数字和单位，来源链接另起一段。' +
-        '长答或附带表格、代码时，首段以“摘要：”开头，' +
-        `用一行不超过 ${summaryTarget} 字的口语独立说清所办事项、结果、必要限制和待确认的问题，空一行再写详情。` +
-        '\n\n如果委派子代理，请在委派说明中保留下方原任务标记。回调回复的首行原样保留标记，下一行写正文。当前直接回复无需该标记。\n<!-- gateway-task: ' +
+        (personal
+          ? '对方在电话里直接问你本人。按你们平时的关系和口吻，第一人称自然接话。' +
+            (personal === 'name'
+              ? '只用你自己确认的名字。不要把 Being、账号、用户称呼或历史里的临时称呼当成本名。没有确认过名字就坦白说。'
+              : personal === 'topic'
+                ? '自己选一个你感兴趣或双方还没聊完的话题，从具体细节说起，讲讲你为什么在意它。不要把选择再抛给对方，不捏造共同经历。'
+                : '说你自己的看法和理由，经历和共同记忆只用你能确认的内容。') +
+            '这是聊天，不汇报流程、不加摘要标题、不执行任务或改写记忆。' +
+            voiceContextGuide
+          : (this.listening
+              ? '用户正在通话，实时模型可先接话，你的回复可能被摘要播报。'
+              : '这是语音会话发起的工作。') +
+            (this.listening && this.options.callbackHost
+              ? '用你平时和对方说话的口吻接着聊，第一句直接说结果。避免重复问候、承接语或汇报任务流程。' +
+                '需要用户补充或确认时，把具体问题放在口播部分，以问号结尾。'
+              : '') +
+            voiceContextGuide +
+            voiceProfileGuide +
+            '先用自然口语直接回答问题。查询类回答先说查到的事实、关键数字和单位，来源链接另起一段。' +
+            '长答或附带表格、代码时，首段以“摘要：”开头，' +
+            `用一行不超过 ${summaryTarget} 字的口语独立说清所办事项、结果、必要限制和待确认的问题，空一行再写详情。`) +
+        (personal
+          ? '\n'
+          : '\n\n如果委派子代理，请在委派说明中保留下方原任务标记。回调回复的首行原样保留标记，下一行写正文。当前直接回复无需该标记。') +
+        '\n<!-- gateway-task: ' +
         task.id +
         ' -->';
       const response = await this.post('/api/chat/stream', { message, ...task.scene });

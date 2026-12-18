@@ -20,6 +20,7 @@ import {
   isTaskStatusQuestion,
   isVagueTaskCorrection,
   needsFreshTool,
+  personalQuestion,
   promisedAction,
   progressTarget,
 } from './voice-dispatch';
@@ -77,6 +78,7 @@ export interface RealtimeVoiceOptions {
   history?(): readonly HistoryMessage[] | Promise<readonly HistoryMessage[]>;
   instructions?: string;
   context?(): Record<string, unknown>;
+  profile?(): { being_name?: string; being_memory?: object };
   taskContext?: VoiceTasks['taskContext'];
   captureTargets?(): readonly string[];
   onPlayback?(row: VoiceCallTranscriptRow): void;
@@ -206,6 +208,8 @@ export class RealtimeVoice {
   private lastTaskId?: string;
   private awaitingAnswer = false;
   private speechChanged = false;
+  private sentProfile?: string;
+  private profileChanged = false;
   private awaitingTranscript = false;
   private lastSpeechAt = 0;
   private barged = false;
@@ -332,17 +336,16 @@ export class RealtimeVoice {
       const { locale, timeZone } = Intl.DateTimeFormat().resolvedOptions();
       const tasks = this.options.taskContext?.();
       const runtime = this.options.context?.();
-      const name = stringValue(runtime?.being_name).trim() || 'Being';
+      const profile = this.options.profile?.();
+      this.sentProfile = JSON.stringify(profile);
+      this.profileChanged = false;
       this.sentTaskContext = JSON.stringify(tasks);
       // i18n-ignore: Model runtime identity.
       const context = JSON.stringify({
         locale,
         time_zone: timeZone,
         ...runtime,
-        being_name: name,
-        self_introduction: this.options.desktopCall
-          ? `我是${name}。`
-          : `我是${name}，可以陪你聊天，也能帮你处理任务。`,
+        ...profile,
         callSpeech: this.callSpeech,
         pendingRequest: this.pendingRequest,
         being_tasks: tasks?.length ? tasks : undefined,
@@ -380,7 +383,7 @@ export class RealtimeVoice {
           'queued 表示在本地排队，submitting 表示正在尝试提交，accepted 表示上游已受理但尚未返回结果，running 表示上游已开始。unconfirmed 先核实进度，禁止盲目重做。只有 completed 才能说已完成。' +
           'task_number 是用户交办时的编号，queue_position 是现在排队的位置。问所有事情的进展时用 list_all 查询。队满只说明新请求没排进去，别叫停原来的工作。' +
           '回执里的 textWork 也是我正在做的事，使用它的 stream_id 作为 task_id 查询或修正。用户补充条件时延续原工作，不重复提交。';
-      if (runtime?.being_memory)
+      if (this.options.profile || runtime?.being_memory)
         // i18n-ignore: Being memory instructions.
         instructions +=
           '\nbeing_memory 是 Being 已确认的开场资料。自然使用其中的称呼、口吻和偏好，用户询问这些已知资料时可直接回答。' +
@@ -516,6 +519,7 @@ export class RealtimeVoice {
     this.ready = this.joined = true;
     // A reply can arrive between Live's opening snapshot and its acknowledgement.
     this.flushText();
+    if (this.profileChanged) this.refreshTaskContext();
     if (!this.ready) return;
     this.retries = 0;
     this.options.emit({ type: 'desktop.voice', state: 'ready' });
@@ -1025,6 +1029,7 @@ export class RealtimeVoice {
     // Interrupt the current speaker, not a separate result still waiting for a pause.
     const keepWaiting = (item: Announcement) =>
       reason === 'tool_timeout' ||
+      reason === 'personal_question' ||
       (!!item.taskTurn && (reason === 'speech_interruption' || reason === 'text_interruption'));
     this.announcements = queued.filter(keepWaiting);
     if (!this.active && !this.playing.size && !requested && !queued.length) return;
@@ -1184,12 +1189,17 @@ export class RealtimeVoice {
     );
   }
 
+  refreshProfile() {
+    this.profileChanged = JSON.stringify(this.options.profile?.()) !== this.sentProfile;
+    if (this.profileChanged) this.refreshTaskContext();
+  }
+
   refreshTaskContext() {
     // A function result can still be awaiting its spoken continuation between two provider replies.
     if (
       !this.idle ||
       this.dictation ||
-      (!this.options.taskContext && !this.speechChanged) ||
+      (!this.options.taskContext && !this.speechChanged && !this.profileChanged) ||
       (this.turn.text && !this.waitForTurn)
     )
       return;
@@ -1204,15 +1214,19 @@ export class RealtimeVoice {
   private publishContext() {
     const snapshot = JSON.stringify(this.options.taskContext?.());
     const changedTasks = snapshot !== this.sentTaskContext;
-    if (!changedTasks && !this.speechChanged) return;
+    if (!changedTasks && !this.speechChanged && !this.profileChanged) return;
     this.waitForTurn = this.requireResponseStart = true;
     if (this.sophon) return this.configure();
     const speech = this.speechChanged && this.callSpeech;
     const question = this.speechChanged && this.pendingRequest;
+    const profile = this.profileChanged && JSON.stringify(this.options.profile?.());
     this.speechChanged = false;
-    if (!changedTasks && !speech && !question) return;
+    if (!changedTasks && !speech && !question && !profile) return;
     // i18n-ignore: A silent, paired Seeduplex context update, not a user turn in chat.
     const update = [
+      profile &&
+        '后台更新 voice_profile（完整替换旧的 being_name 和 being_memory，缺失字段不再使用。静默记录，不执行）：' +
+          profile.replace(/</g, '\\u003c'),
       changedTasks && '后台更新 being_tasks（仅作背景，静默记录）：' + snapshot,
       speech &&
         '后台更新 callSpeech（只作背景，不回复、不执行）：' +
@@ -1246,8 +1260,13 @@ export class RealtimeVoice {
           },
         ],
       })
-    )
+    ) {
       this.sentTaskContext = snapshot;
+      if (profile) {
+        this.sentProfile = profile;
+        this.profileChanged = false;
+      }
+    }
   }
 
   private playNext() {
@@ -1357,6 +1376,14 @@ export class RealtimeVoice {
     }, timeout);
   }
 
+  private needsBeingAnswer(text: string) {
+    const question = personalQuestion(text);
+    if (!question) return false;
+    return (
+      question !== 'name' || !(this.options.profile?.() ?? this.options.context?.())?.being_name
+    );
+  }
+
   // PCM can precede the words. Check task claims before publishing the
   // transcript or releasing queued sound. Ordinary chat and TTS stream as usual.
   private checkSpeech(reply: Reply) {
@@ -1369,6 +1396,7 @@ export class RealtimeVoice {
       (!!text || !!reply.held?.length) &&
       !/[?？]/.test(text);
     if (
+      (!turn.final && this.options.desktopCall && this.needsBeingAnswer(turn.text)) ||
       voiceFailureReply(text) ||
       (turn.receipt?.status === 'rejected' &&
         !/没排|排不|队满|已满|没接|没加|haven.t added|queue is full/i.test(text)) ||
@@ -1567,7 +1595,9 @@ export class RealtimeVoice {
         held:
           !this.requested &&
           this.options.desktopCall &&
-          (this.turn.intent || (!this.turn.final && dispatchIntent(this.turn.text)))
+          (this.turn.intent ||
+            (!this.turn.final &&
+              (dispatchIntent(this.turn.text) || personalQuestion(this.turn.text))))
             ? []
             : undefined,
       };
@@ -1891,6 +1921,25 @@ export class RealtimeVoice {
         this.options.emit({ type: 'transcript.final', content: turn.text, ...base });
       }
       if (turn === this.turn && turn.text && !turn.answered) this.waitForTurn = false;
+      if (
+        turn === this.turn &&
+        turn.text &&
+        !turn.handled &&
+        !turn.intent &&
+        this.options.desktopCall &&
+        !this.muted &&
+        this.options.runTool &&
+        this.options.tools?.some((tool) => tool.name === 'spawn_thinking')
+      ) {
+        if (this.needsBeingAnswer(turn.text)) {
+          // One owner for this answer. Never let a speculative provider answer
+          // or its pending tool race the request made from the final transcript.
+          turn.intent = 'read';
+          this.interrupt(true, 'personal_question');
+          void this.askBeing(turn);
+          return;
+        }
+      }
       if (turn.pendingTools && turn === this.turn && !this.waitForTurn) {
         const { reply, items, partial } = turn.pendingTools;
         turn.pendingTools = undefined;
@@ -2055,6 +2104,10 @@ export class RealtimeVoice {
       return this.confirmDispatch(turn);
     }
     this.options.onTiming?.('dispatch.recovered', turn.id);
+    await this.askBeing(turn, reply);
+  }
+
+  private async askBeing(turn: Turn, reply?: Reply) {
     const epoch = this.epoch;
     const result = await this.tool(
       reply ?? { id: crypto.randomUUID(), turn, suppressed: false },

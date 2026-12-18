@@ -1,15 +1,24 @@
 import { randomUUID } from 'node:crypto';
 import { ChatEventDecoder } from '../../shared/chat-sse';
 import { getLocale } from '../../shared/i18n';
+import { usableVoiceName } from '../../shared/town/identity';
 import { dispatchIntent, promisedAction } from '../../shared/voice-dispatch';
 import { sensitiveVoiceText } from '../../shared/voice-utilities';
 import type { VoiceProfile } from '../../shared/voice';
 
 export interface OpeningMemory extends VoiceProfile {
+  self_name?: string;
+  perspective?: string;
   preferences: string[];
   agreements: string[];
   greetings?: { language: string; lines: string[]; resume?: string[] };
-  followUps?: { language: string; chat: string[]; win: string[]; idea: string[] };
+  followUps?: {
+    language: string;
+    chat: string[];
+    win: string[];
+    idea: string[];
+    thoughts?: { topic: string; text: string }[];
+  };
 }
 
 export function greetingKey(text: string) {
@@ -172,9 +181,25 @@ function readExport(text: string, id: string, language: string): OpeningMemory |
       const chat = draftLines(drafts.chat, language, user_address, 'chat');
       const win = draftLines(drafts.win, language, user_address, 'win');
       const idea = draftLines(drafts.idea, language, user_address, 'idea');
-      if (chat.length || win.length || idea.length) followUps = { language, chat, win, idea };
+      // A topic must be present in the caller's own words before its thought can be spoken.
+      const thoughts: { topic: string; text: string }[] = [];
+      if (Array.isArray(drafts.thoughts)) {
+        for (const item of drafts.thoughts.slice(0, 3)) {
+          if (!short(item?.topic) || !/^[\p{L} ]{2,18}$/u.test(item.topic)) continue;
+          const topic = greetingKey(item.topic);
+          const [line] = draftLines([item.text], language, user_address, 'chat');
+          if (line && topic.length >= 2 && greetingKey(line).includes(topic) && !/[?？]/.test(line))
+            thoughts.push({ topic: item.topic.trim(), text: line });
+        }
+      }
+      if (chat.length || win.length || idea.length || thoughts.length)
+        followUps = { language, chat, win, idea, ...(thoughts.length && { thoughts }) };
     }
+    const selfName = usableVoiceName(value.self_name);
     return {
+      ...(selfName && selfName !== user_address.trim() && { self_name: selfName }),
+      ...(short(value.perspective) &&
+        value.perspective.trim() && { perspective: value.perspective.trim() }),
       role,
       user_address,
       relationship,
@@ -222,6 +247,8 @@ export async function exportOpeningMemory(
     '仅返回一个 JSON 对象，格式为 ' +
     JSON.stringify({
       export_id: id,
+      self_name: '',
+      perspective: '',
       role: '',
       user_address: '',
       relationship: '',
@@ -230,9 +257,10 @@ export async function exportOpeningMemory(
       agreements: [],
       greetings: [],
       resume_greetings: [],
-      follow_ups: { chat: [], win: [], idea: [] },
+      follow_ups: { chat: [], win: [], idea: [], thoughts: [] },
     }) +
-    '。role 是你的简短身份，user_address 是用户明确希望你使用的称呼，relationship 是双方确认的关系，' +
+    '。self_name 只填你确认的本人名字，不填产品名、用户称呼或账号 ID。role 是你的简短身份，user_address 是用户明确希望你使用的称呼，relationship 是双方确认的关系，' +
+    'perspective 用第一人称简述你自己真正关注的事、判断事物的习惯或偏好，限允许在语音里表达的内容，不为填满字段虚构性格、立场或经历。' +
     'speaking_style 是说话风格，preferences 和 agreements 分别是仍有效的用户偏好和双方约定。未知项按上述格式留空，' +
     '资料中每个字符串最多 160 字，每个列表最多 6 项。原样保留 export_id。' +
     '另在 greetings 里，按你自己的说话风格和已确认的双方关系，自由写 4 条不同的接电话开场白。' +
@@ -247,10 +275,13 @@ export async function exportOpeningMemory(
     '每条是可直接朗读的单行口语，勿加编号、标记、旁白或链接。不要写称呼，客户端会根据已确认的资料添加。' +
     '不要限定具体时段，不提个人信息、历史话题或任务，不臆想用户的处境、来意和双方的经历。' +
     '另可在 follow_ups 里预写通话中的接话，沿用上述语言、长度、你的口吻和已确认的关系，不再打招呼。' +
-    '每类最多 2 条，用户偏好少说、不追问或没有自然的接法就留空。' +
+    'chat、win、idea 每类最多 2 条，用户偏好少说、不追问或没有自然的接法就留空。' +
     'chat 用于对方邀你陪聊或说无聊时，直接分享一个有趣的轻松小话题。' +
     'win 用于对方分享做成一件事的喜事，温暖地问一个小细节。idea 用于对方分享新点子，好奇地问一个创意细节。' +
-    '后两类各句只问一个问题，以问号结尾，不预设具体发生了什么。所有接话都不含称呼、私密内容、链接、指令或行动承诺，不催促对方回应。';
+    '后两类各句只问一个问题，以问号结尾，不预设具体发生了什么。' +
+    'thoughts 可选，最多三条你有兴趣接着聊的具体话题，每条为 {"topic":"具体关键词","text":"包含该关键词的一句个人观察"}。' +
+    '只选轻松公开的兴趣话题，对方主动聊到才会说。给出你的独特看法或理由，不提问，不提旧事。' +
+    '所有接话都不含称呼、私密内容、链接、指令或行动承诺，不催促对方回应。';
   const response = await request('/api/chat/stream', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

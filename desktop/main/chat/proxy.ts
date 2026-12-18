@@ -8,7 +8,7 @@ import { connectionIdentity, type Connection } from './connection';
 import { submittedWorkSplits, type SubmittedWorkSplit } from '../../shared/work/split';
 import type { ChatScene, PreparedChatScene } from '../../shared/chat/scenes';
 import type { VoiceHandoff } from '../../shared/voice';
-import { townDisplayName } from '../../shared/town/identity';
+import { usableVoiceName } from '../../shared/town/identity';
 import { workCommandHint, workPageHint } from '../../shared/work/prompts';
 import { stripScenePortalNotice, withScenePortalNotice } from '../../shared/chat/portal-context';
 
@@ -84,7 +84,8 @@ export class ChatProxy {
     checksum: string,
   ) => Promise<void>;
   private requests = new Set<AbortController>();
-  private readonly beingNames = new WeakMap<Connection, string>();
+  private readonly beingNames = new WeakMap<Connection, { sequence: number; name?: string }>();
+  private statusSequence = 0;
   private chatSends = new Set<AbortController>();
   private lastWorkSource?: {
     endpoint: string;
@@ -116,7 +117,15 @@ export class ChatProxy {
   }
   get beingName() {
     const connection = this.getConnection();
-    return connection ? this.beingNames.get(connection) : undefined;
+    return connection ? this.beingNames.get(connection)?.name : undefined;
+  }
+  async resolveBeingName(connection: Connection, signal: AbortSignal) {
+    if (signal.aborted || connection !== this.getConnection()) return;
+    // Refresh even a known name. A rename may have happened since the chat opened.
+    const response = await this.handle(new Request('beings://chat/api/status', { signal }));
+    // handle() has already read the status and retained the original body for chat.
+    await response.body?.cancel();
+    if (!signal.aborted && connection === this.getConnection()) return this.beingName;
   }
   get sending() {
     return this.chatSends.size > 0;
@@ -598,6 +607,7 @@ export class ChatProxy {
         body = JSON.stringify({ ...message, ...scene });
         upstream.headers.set('content-type', 'application/json');
       }
+      const statusSequence = local.pathname === '/api/status' ? ++this.statusSequence : undefined;
       const response = await this.fetchUpstream(upstream.url, {
         method: request.method,
         headers: upstream.headers,
@@ -623,16 +633,27 @@ export class ChatProxy {
         cleanup();
         return new Response(null, { status: response.status, headers });
       }
-      if (response.ok && local.pathname === '/api/status') {
+      if (response.ok && statusSequence) {
         const status = await response
           .clone()
           .json()
           .catch(() => null);
-        const name =
-          townDisplayName(status?.being_name, connection.being) ||
-          townDisplayName(status?.name, connection.being);
-        if (name) this.beingNames.set(connection, name);
-        else this.beingNames.delete(connection);
+        // A poll started before a call must not restore an older name after a rename.
+        if (
+          status &&
+          typeof status === 'object' &&
+          !Array.isArray(status) &&
+          !controller.signal.aborted &&
+          connection === this.getConnection() &&
+          statusSequence > (this.beingNames.get(connection)?.sequence ?? 0)
+        ) {
+          const name = [status.being_name, status.name]
+            .map((value) => usableVoiceName(value, connection.being))
+            .find(
+              (value) => value && value !== connection.token && value !== connection.relaySecret,
+            );
+          this.beingNames.set(connection, { sequence: statusSequence, name });
+        }
       }
       const reader = response.body.getReader();
       return new Response(

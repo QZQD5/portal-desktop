@@ -1,19 +1,36 @@
+import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import { voiceToolCatalog } from '../desktop/shared/voice-realtime';
 import { voiceInstructions } from '../scripts/voice-instructions';
 
-it('keeps small talk direct and delegates personal judgments and commitments to Being', () => {
+it('uses the current name in both voice defaults and verifies missing names instead of reciting a fallback', () => {
+  const sophon = readFileSync('scripts/sophon-being.txt', 'utf8');
+  for (const prompt of [voiceInstructions, sophon]) {
+    expect(prompt).toMatch(/being_name.*系统最新的.*voice_profile/);
+    expect(prompt).toMatch(/名字缺失.*仅为 Being.*核实/);
+    expect(prompt).not.toMatch(/self_introduction|可以陪你聊天，也能帮你处理任务|未提供名字时使用 Being/);
+  }
+  expect(voiceInstructions).toMatch(/名字缺失.*当轮调用 `spawn_thinking`.*核实/);
+  expect(voiceInstructions).toMatch(/用户称呼.*user_address.*历史自称.*自己的名字/);
+});
+
+it('distinguishes an immediate opinion from a claim about personal history or commitments', () => {
   expect(voiceInstructions).toMatch(/寒暄、安慰、普通聊天.*可直接回答/);
+  expect(voiceInstructions).toMatch(/换你怎么选.*细节.*判断和理由.*不必.*任务/);
   expect(voiceInstructions).toMatch(/个人经历.*个人观点.*关系立场.*承诺.*spawn_thinking/);
   expect(voiceInstructions).toContain('不代答、不提前答应');
   expect(voiceInstructions).toMatch(/原文、口播稿和播放回执.*不推断用户听见/);
   const delegate = voiceToolCatalog.find((tool) => tool.name === 'spawn_thinking');
   expect(delegate?.description).toMatch(/长期记忆.*个人经历.*个人观点.*关系立场.*承诺/);
+  expect(delegate?.description).toMatch(/缺少可信姓名.*核实.*当下判断.*直接回答/);
 });
 
 it('carries the same voice across calls and adds something specific without forcing a question', () => {
   expect(voiceInstructions).toMatch(/文字和语音.*speaking_style.*用词.*玩笑/);
+  expect(voiceInstructions).toMatch(/being_memory\.perspective.*兴趣.*判断习惯.*别把兴趣扩写成经历/);
   expect(voiceInstructions).toMatch(/闲聊.*没提问.*具体细节.*观察.*小建议/);
+  expect(voiceInstructions).toMatch(/带个话题.*自己挑.*别把“你想聊什么”又抛回去/);
+  expect(voiceInstructions).toMatch(/换了话题.*收住原话题/);
   expect(voiceInstructions).toMatch(/追问.*不必每轮.*问句/);
 });
 

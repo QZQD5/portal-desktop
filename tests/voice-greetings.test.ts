@@ -21,6 +21,19 @@ const chatProfile = {
   },
 };
 
+it('shares an authored perspective only when the caller picks up its topic and leaves space', () => {
+  const calls = new CallGreetings();
+  const text = '摄影最打动我的地方是能留住偶然。';
+  const profile = { ...memory, followUps: { ...chatProfile.followUps, thoughts: [{ topic: '摄影', text }] } };
+  expect(calls.followUp('我今天去了趟公园。', '适合摄影。', profile)).toBeUndefined();
+  expect(calls.followUp('最近迷上摄影了。', '喜欢拍什么？', profile)).toBeUndefined();
+  expect(calls.followUp('最近不想聊摄影。', '好。', profile)).toBeUndefined();
+  expect(calls.followUp('我特别喜欢摄影。', '听着很有意思。', profile)).toBe(text);
+  expect(calls.followUp('最近迷上摄影了。', '听着很有意思。', profile)).toBe(text);
+  calls.playedFollowUp(text);
+  expect(calls.followUp('又翻了本摄影集。', '真不错。', profile)).toBeUndefined();
+});
+
 it.each([
   ['有点无聊，陪我聊聊天吧。', 'chat'],
   ['我今天终于把游戏做出来了！', 'win'],

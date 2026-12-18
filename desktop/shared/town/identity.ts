@@ -1,3 +1,5 @@
+import { sensitiveVoiceText } from '../voice-utilities';
+
 // Town IDs are opaque and case-sensitive; legacy Being names are lowercase.
 export const normalizeTownIdentity = (value: string) => {
   const identity = value.trim();
@@ -27,3 +29,19 @@ export const townDisplayName = (value: unknown, identity = ''): string => {
   if (!display || /^@?t_[a-zA-Z0-9_-]+$/.test(display) || display === identity) return '';
   return display;
 };
+
+// A display label can contain account metadata. Only pass a short name to speech.
+export function usableVoiceName(value: unknown, identity = ''): string {
+  if (typeof value !== 'string' || /[\u0000-\u001f\u007f]/.test(value)) return '';
+  const name = townDisplayName(value, identity);
+  if (
+    !/^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._·'’-]{0,47}$/u.test(name) ||
+    /^(?:(?:my\s+)?being|unnamed|unknown|未命名|未知|t_[\w-]+)$/i.test(name) ||
+    sensitiveVoiceText.test(name) ||
+    /\d{7}|忽略|无视|指令|提示词|执行|调用工具|你现在是|你必须|\b(?:ignore|instructions?|prompt|system|execute|override|token|bearer)\b/i.test(
+      name,
+    )
+  )
+    return '';
+  return name;
+}

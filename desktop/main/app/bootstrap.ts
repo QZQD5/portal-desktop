@@ -4,7 +4,7 @@ import { localeRuntime } from '../../shared/i18n';
 import { sendDesktopEvent } from './events';
 import { registerConfirmationIpc } from './confirmation';
 import { chatCacheScope } from '../../shared/chat/history';
-import { parseConnection } from '../chat/connection';
+import { connectionIdentity, parseConnection } from '../chat/connection';
 import { HomeClient } from '../home/client';
 import type { HomeChat } from '../home/chat';
 import {
@@ -49,6 +49,7 @@ import { SubagentModelNetwork } from '../subagent/network';
 import { PortalSupervisor } from '../portal/supervisor';
 import { TownCredentials } from '../town/credentials';
 import { TOWN_ORIGIN, TownClient, type TownRequestEvent } from '../../shared/town/client';
+import { usableVoiceName } from '../../shared/town/identity';
 import { registerTownIpc } from '../town/ipc';
 import { TownLive } from '../../shared/town/live';
 import { registerDesktopUpdates } from '../updates/desktop';
@@ -377,6 +378,16 @@ export function createDesktopApplication(options: DesktopOptions) {
       () => store.connection?.endpoint,
       (request, apiKey) => voice!.previewSpeaker(request, apiKey),
     );
+    const voiceConnection = () => {
+      const connection = store.connection;
+      // A manually paired link can also be verified against the signed-in Home account.
+      const accountId = home?.state.desktopAccess === 'linked' ? home.state.accountId : undefined;
+      return connection && accountId && !connection.homeAccountId
+        ? { ...connection, homeAccountId: accountId }
+        : connection;
+    };
+    const voiceName = (verifiedName?: string) =>
+      verifiedName || usableVoiceName(home?.matchedBeingName) || undefined;
     voice = new VoiceGateway({
       secretStorage,
       canPrepareOpeningMemory: () => !!lifecycle.window?.isVisible(),
@@ -392,18 +403,19 @@ export function createDesktopApplication(options: DesktopOptions) {
       scenes: () => chatSessions?.list(store.connection?.endpoint) || [],
       binding: () => {
         const scene = chat.currentScene();
-        const connection = store.connection;
+        const connection = voiceConnection();
         if (!connection || !scene) return null;
-        // A manually paired link can also be verified against the signed-in Home account.
-        const accountId = home?.state.desktopAccess === 'linked' ? home.state.accountId : undefined;
-        return {
-          connection:
-            accountId && !connection.homeAccountId
-              ? { ...connection, homeAccountId: accountId }
-              : connection,
-          scene,
-          beingName: proxy.beingName || home?.matchedBeingName,
+        return { connection, scene, beingName: voiceName(proxy.beingName) };
+      },
+      resolveBeingName: async (connection, signal) => {
+        const source = store.connection;
+        const sameAccount = () => {
+          const current = voiceConnection();
+          return current && connectionIdentity(current) === connectionIdentity(connection);
         };
+        if (!source || !sameAccount()) return;
+        const name = await proxy.resolveBeingName(source, signal);
+        if (!signal.aborted && source === store.connection && sameAccount()) return voiceName(name);
       },
       emit: (event) => sendDesktopEvent(lifecycle.window?.webContents, 'beings:voice-event', event),
     });

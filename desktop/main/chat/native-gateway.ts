@@ -83,7 +83,7 @@ interface ChatOptions {
   scenes?(): ChatScene[];
   fetcher: typeof fetch;
   onReply?(sceneId: string, text: string, id: number, user: string): void;
-  onSend?(sceneId: string, voicePrepared: boolean): void;
+  onSend?(sceneId: string, voicePrepared: boolean, user: string): void;
   onAccepted?(sceneId: string, user: string): void;
   onVoiceContinuation?(sceneId: string, streamId: string, text?: string): boolean;
   childStates?(sceneId: string): Record<string, string>;
@@ -846,7 +846,8 @@ export class NativeChatGateway {
     let stream = rt.current;
     if (stream?.journal.discard_output && !stream.journal.finished)
       return error(t('finishingMessage'), 409);
-    this.options.onSend?.(scene.scene_id, !!voiceContext);
+    const user = spokenUserText(original);
+    this.options.onSend?.(scene.scene_id, !!voiceContext, user);
     rt.history.transaction(() => {
       rt.history.put(key, {
         role: 'user',
@@ -888,7 +889,6 @@ export class NativeChatGateway {
     stream = stream!;
     const j = stream.journal;
     const accepted = (target: Stream) => {
-      const user = spokenUserText(original);
       const previous = target.typed.get(scene.scene_id);
       if (user && !sensitiveVoiceText.test(user)) {
         target.typed.set(scene.scene_id, previous ? previous + '\n' + user : user);

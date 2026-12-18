@@ -7,6 +7,38 @@ const sentence = (text: string) =>
     .replace(/[。！？.!?～~]+$/, '')
     .replace(/([\u4e00-\u9fff]) +(?=[\u4e00-\u9fff])/g, '$1');
 
+// Only direct personal questions. Quoted speech, a third party's name and
+// compound requests still need the model to interpret the full utterance.
+export function personalQuestion(text: string) {
+  if (text.length > 100 || sensitiveVoiceText.test(text)) return;
+  const question = sentence(text).replace(/^(?:请问|喂|所以|那|我想知道)[，, ]*/, '');
+  if (
+    /^(?:(?:你(?:自己)?(?:到底|究竟|真的)?(?:是谁|叫(?:什么|啥)(?:名字|名)?|叫什么来着)|你(?:自己)?的名字(?:到底)?(?:是什么|叫什么|呢)|你知道你(?:自己)?是谁吗|介绍一下你自己|自我介绍(?:一下)?)[啊呀呢嘛吗]?[，,？? ]*){1,2}$/u.test(
+      question,
+    ) ||
+    /^(?:who (?:are you|am i speaking (?:to|with))|what(?:'s| is) your (?:real )?name|introduce yourself)$/i.test(
+      question,
+    )
+  )
+    return 'name';
+  if (
+    /^(?:你(?:有(?:没有)?什么想(?:跟我|和我|对我)?(?:说|聊|分享)的|(?:今天|现在)?想聊(?:点)?(?:什么|啥)|来(?:选|找|起|挑|开)(?:一?个)?话题|主动(?:说|聊)(?:点|些)什么)|聊点你(?:自己)?感兴趣的)[吧吗呢呀啊]?$/.test(
+      question,
+    ) ||
+    /^(?:what (?:would you like|do you want) to talk about|pick a topic)$/i.test(question)
+  )
+    return 'topic';
+  if (
+    /^(?:你(?:自己|本人)(?:到底|真的)?(?:怎么看|怎么想|有什么看法|更喜欢|最喜欢|想聊)|你(?:最喜欢|最在意|最关心|最近在想|自己有什么想聊的)|你(?:还)?记得我们|你怎么看(?:待)?我们(?:俩)?的关系|说说你(?:自己)?的(?:故事|经历))[^，,。！？!?]*$/u.test(
+      question,
+    ) ||
+    /^(?:what (?:do you personally think|is your (?:favorite|favourite))|do you remember when we|tell me your story)\b[^,.!?]*$/i.test(
+      question,
+    )
+  )
+    return 'personal';
+}
+
 // Short assent is only a candidate while someone else is speaking. Never
 // swallow a question, an imperative, or the answer to a pending confirmation.
 export function isBackchannel(text: string): boolean {

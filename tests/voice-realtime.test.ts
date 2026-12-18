@@ -55,6 +55,73 @@ afterEach(() => vi.useRealTimers());
 
 const asr = 'conversation.item.input_audio_transcription.';
 
+it.each(['你是谁？', '你到底是谁，你叫什么名字？', '你自己怎么看这件事？', '你还记得我们第一次见面吗？', '你想聊点什么？', '你有什么想跟我说的？'])(
+  'hands %s directly to the Being once, without playing a competing reply', async text => {
+    const c = await call(false, false, undefined, true);
+    try {
+      c.receive({ type: asr + 'completed', item_id: 'me', text });
+      c.receive({ type: 'response.output_text.done', response_id: 'guess', text: '我是Being。' });
+      c.receive({ type: 'response.output_audio.delta', response_id: 'guess', audio: 'AAAAAA==' });
+      c.receive({ type: 'response.function_call_arguments.done', response_id: 'guess',
+        name: 'spawn_thinking', call_id: 'duplicate', arguments: { objective: '猜猜我是谁' } });
+      c.receive({ type: 'response.output_audio.done', response_id: 'guess' });
+      expect(c.runTool).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        name: 'spawn_thinking', args: { objective: text }, transcript: text,
+      }));
+      expect(c.events.some(e => e.type === 'audio.delta' || e.content === '我是Being。')).toBe(false);
+      c.receive({ type: asr + 'completed', item_id: 'next', text: '今天天气挺好。' });
+      c.receive({ type: 'response.output_text.done', response_id: 'normal', text: '适合出门。' });
+      expect(c.events.some(e => e.content === '适合出门。')).toBe(true);
+    } finally { c.voice.stop(); }
+  },
+);
+
+it('withholds a premature self-introduction and waits for final ASR before asking the Being', async () => {
+  const c = await call(false, false, undefined, true);
+  try {
+    c.receive({ type: asr + 'delta', item_id: 'first', delta: '你是谁' });
+    c.receive({ type: 'response.output_audio.delta', response_id: 'early', audio: 'AAAAAA==' });
+    c.receive({ type: 'response.output_text.done', response_id: 'early', text: '我是Being。' });
+    c.receive({ type: 'response.output_audio.done', response_id: 'early' });
+    expect(c.events.some(e => e.type === 'audio.delta' || e.content === '我是Being。')).toBe(false);
+    expect(c.runTool).not.toHaveBeenCalled();
+    c.receive({ type: asr + 'completed', item_id: 'first', text: '你是谁？' });
+    expect(c.runTool).toHaveBeenCalledTimes(1);
+  } finally { c.voice.stop(); }
+});
+
+it('uses late identity metadata on Doubao without speaking a fake turn or looking up a known name', async () => {
+  const wire: VoiceEvent[] = [], events: VoiceEvent[] = [];
+  let socket!: VoiceWireHandlers, name: string | undefined;
+  const runTool = vi.fn(async () => ({ status: 'accepted' }));
+  const voice = new RealtimeVoice({
+    desktopCall: true, profile: () => ({ being_name: name }), tools: voiceToolCatalog, runTool,
+    emit: e => events.push(e), connect(handlers) {
+      socket = handlers;
+      return { bufferedAmount: 0, send: text => wire.push(JSON.parse(text)), close() {} };
+    },
+  });
+  try {
+    const joined = voice.start();
+    socket.open();
+    socket.message('{"type":"session.created"}');
+    await joined;
+    expect(JSON.stringify(wire)).not.toContain('我是Being。');
+    name = 'Alice';
+    voice.refreshProfile();
+    voice.refreshProfile();
+    const updates = wire.filter(e => e.type === 'conversation.item.create');
+    expect(updates).toHaveLength(1);
+    expect(JSON.stringify(updates[0])).toContain('voice_profile');
+    expect(JSON.stringify(updates[0])).toContain('Alice');
+    expect(events.some(e => e.type === 'transcript.final')).toBe(false);
+    for (const [index, text] of ['你叫什么名字？', '你是谁？', '他问我你是谁。', '你觉得这个颜色如何？'].entries()) {
+      socket.message(JSON.stringify({ type: asr + 'completed', item_id: 'me' + index, text }));
+    }
+    expect(runTool).not.toHaveBeenCalled();
+  } finally { voice.stop(); }
+});
+
 const greeting = '喂？我在呢。';
 const localGreeting = () => ({ text: greeting, speechSource: 'client-greeting' } as const);
 const quiet = { type: 'input_audio_buffer.append', audio: 'AAA=',
