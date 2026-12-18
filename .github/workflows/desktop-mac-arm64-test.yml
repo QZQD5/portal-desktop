@@ -1,0 +1,165 @@
+name: Apple Silicon test installer 0.1.24 (cross build)
+on:
+  push:
+    branches: [codex/mac-build-130d2d1b-arm64]
+permissions:
+  contents: read
+jobs:
+  build:
+    name: macOS arm64
+    runs-on: macos-15-intel
+    timeout-minutes: 75
+    env:
+      PORTAL_DESKTOP_MAC_LOCAL_TEST: '1'
+      PORTAL_DESKTOP_TEST_SUFFIX: '-test'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 130d2d1bf48db7ddaec8c747469df85d0be88cc8
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - name: Verify host and pinned sources
+        run: |
+          set -euo pipefail
+          test "$(node -p process.arch)" = x64
+          test "$(git rev-parse HEAD)" = 130d2d1bf48db7ddaec8c747469df85d0be88cc8
+          test "$(git -C heart-portal rev-parse HEAD)" = e5ba0011eaa330d457b54e8d214d9c51ae73375e
+          test "$(pnpm --version)" = 11.28.5
+          cmp LICENSE plugins/sdk/LICENSE
+          cmp NOTICE plugins/sdk/NOTICE
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run typecheck
+      - name: Prepare native host tools for cross compilation
+        run: |
+          set -euo pipefail
+          node scripts/prepare-portal-runtime.mjs output/cross-host
+          (cd heart-portal && CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked -p heart-portal --bin heart-portal)
+          echo "HOST_PORTAL=$PWD/heart-portal/target/debug/heart-portal" >> "$GITHUB_ENV"
+      - name: Select arm64 runtime and use host tools for build-time probes
+        run: |
+          node --input-type=commonjs <<'NODE'
+          const fs = require('node:fs');
+          const assert = require('node:assert/strict');
+          function edit(file, edits) {
+            let source = fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+            for (const [before, after, count=1] of edits) {
+              assert.equal(source.split(before).length-1, count, file+' '+before);
+              source = source.replaceAll(before, () => after);
+            }
+            fs.writeFileSync(file, source);
+          }
+          edit('scripts/build-portal.mjs', [
+            ["'build', '--release', '--locked'", "'build', '--release', '--locked', '--target', 'aarch64-apple-darwin'"],
+            ["'target/release'", "'target/aarch64-apple-darwin/release'"],
+            ['process.arch', "'arm64'"],
+          ]);
+          edit('scripts/prepare-desktop.mjs', [
+            ['checkPortalCapabilities(destination)', 'checkPortalCapabilities(process.env.HOST_PORTAL)'],
+          ]);
+          edit('scripts/runtime-bundle.mjs', [
+            ['checkPortalCapabilities(binary)', 'checkPortalCapabilities(process.env.HOST_PORTAL)'],
+            ["execFileSync(binary, ['--version']", "execFileSync(process.env.HOST_PORTAL, ['--version']"],
+            ['arch: process.arch', "arch: 'arm64'"],
+          ]);
+          const tick=String.fromCharCode(96);
+          edit('scripts/prepare-portal-runtime.mjs', [
+            ['process.arch', "'arm64'", 5],
+            ["execFileSync(path.join(payload, python), ['-I', '-B', wheelInstaller, ...wheels]",
+             "const crossInstaller = (await readFile(wheelInstaller, 'utf8')).replace('site = Path(sysconfig.get_path(\"purelib\"))', 'site = Path(sys.argv.pop(1))');\n      execFileSync(path.resolve('output/cross-host', python), ['-I', '-B', '-c', crossInstaller, path.join(payload, 'python/lib/python3.12/site-packages'), ...wheels]"],
+            ['execFileSync(\n      path.join(payload, python),', "execFileSync(\n      path.resolve('output/cross-host', python),"],
+            ['import sys, importlib.metadata as m', 'import sys, importlib.metadata as m\nsys.path.insert(0,sys.argv[1])'],
+            ['import numpy, pandas, PIL.Image, docx, pptx, openpyxl, xlsxwriter, pypdf'+tick+',', "    assert str(m.distribution(name).locate_file('')) == sys.argv[1], name\nprint('Verified locked ARM wheel metadata')"+tick+",\n        path.join(payload, 'python/lib/python3.12/site-packages'),"],
+            ['execFileSync(\n      path.join(payload, node),', "execFileSync(\n      path.resolve('output/cross-host', node),",3],
+            ['execFileSync(path.join(payload, node),', "execFileSync(path.resolve('output/cross-host', node),"],
+            ["const cli = path.join(payload, pnpm.path);", "const cli = path.resolve('output/cross-host', pnpm.path);"],
+            ["[cli, 'install', '--prod',", "[cli, 'install', '--prod', '--cpu=arm64',"],
+          ]);
+          edit('forge.config.ts', [
+            ["'-arch', 'arm64', '-arch', 'x86_64',", "'-arch', 'arm64',"],
+          ]);
+          NODE
+      - name: Cross-compile Portal and bundle ARM64 dependencies
+        run: |
+          set -euo pipefail
+          node -e 'const fs=require("node:fs"), p=require("./package.json");p.version="0.1.24";fs.writeFileSync("package.json",JSON.stringify(p,null,2)+"\n")'
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          export CC_aarch64_apple_darwin="$(xcrun --find clang)"
+          node scripts/build-portal.mjs
+          test "$(lipo -archs resources/heart-portal)" = arm64
+          node scripts/prepare-desktop.mjs
+      - name: Create only the arm64 app and installer
+        run: pnpm exec electron-forge make --platform=darwin --arch=arm64
+      - name: Verify the DMG, app, microphone permission and bundled runtime
+        run: |
+          set -euo pipefail
+          app="out/Portal Desktop-darwin-arm64/Portal Desktop.app"
+          dmg="out/make/Portal Desktop-0.1.24-arm64.dmg"
+          zip="out/make/zip/darwin/arm64/Portal Desktop-darwin-arm64-0.1.24.zip"
+          res="$app/Contents/Resources"
+          exe="$app/Contents/MacOS/Portal Desktop"
+          codesign --verify --strict "$app"
+          codesign --verify --strict "$res/heart-portal"
+          codesign --verify --strict "$dmg"
+          hdiutil verify "$dmg"
+          unzip -tq "$zip"
+          test "$(lipo -archs "$exe")" = arm64
+          test "$(lipo -archs "$res/heart-portal")" = arm64
+          lipo "$res/macos-floating-window.node" -verify_arch arm64
+          lipo "$res/portal-runtime/node/bin/node" -verify_arch arm64
+          lipo "$res/portal-runtime/python/bin/python3" -verify_arch arm64
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = 0.1.24
+          /usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$app/Contents/Info.plist"
+          codesign -d --entitlements :- "$app" > "$RUNNER_TEMP/entitlements.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.device.audio-input' "$RUNNER_TEMP/entitlements.plist")" = true
+          python3 - "$app" <<'PY'
+          from pathlib import Path
+          import hashlib, json, plistlib, subprocess, sys
+          app = Path(sys.argv[1])
+          res = app / 'Contents/Resources'
+          bundle = (res/'app.asar').read_bytes()
+          for marker in (b'voice_profile', b'self_name', b'perspective', b'follow_ups'):
+              assert marker in bundle, marker
+          print('Verified Desktop voice profile, name, perspective and follow-up markers in the Electron app')
+          del bundle
+          meta = json.loads((res/'runtime-bundle.json').read_text())
+          task = json.loads((res/'portal-runtime/runtime.json').read_text())
+          assert meta['arch'] == task['arch'] == 'arm64'
+          assert meta['platform'] == task['platform'] == 'darwin'
+          assert meta['clientVersion'] == '0.1.24'
+          assert meta['portalVersion'] == '0.9.2'
+          assert meta['taskRuntimeId'] == task['id']
+          assert meta['sha256'] == hashlib.sha256((res/'heart-portal').read_bytes()).hexdigest()
+          assert (res/'portal-runtime/pnpm/dist/node_modules/@reflink/reflink-darwin-arm64').is_dir() or any((res/'portal-runtime/pnpm/dist/node_modules').glob('@*/reflink-darwin-arm64'))
+          magic = {'feedface','cefaedfe','feedfacf','cffaedfe','cafebabe','bebafeca','cafebabf','bfbafeca'}
+          checked = 0
+          for path in app.rglob('*'):
+              if path.is_symlink() or not path.is_file():
+                  continue
+              with path.open('rb') as f:
+                  header = f.read(4).hex()
+              if header not in magic:
+                  continue
+              archs = subprocess.check_output(['lipo','-archs',str(path)], text=True).split()
+              assert 'arm64' in archs, (str(path),archs)
+              checked += 1
+          assert checked > 20
+          print('Verified ARM64 support for', checked, 'Mach-O files and the signed Portal digest')
+          PY
+          mkdir installers
+          cp "$dmg" "installers/portal-desktop-0.1.24-test-130d2d1b-macos-arm64.dmg"
+          cd installers
+          shasum -a 256 *.dmg | tee SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portal-desktop-130d2d1b-macos-arm64
+          path: installers/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
