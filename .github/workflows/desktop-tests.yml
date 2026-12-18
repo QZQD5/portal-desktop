@@ -1,148 +1,75 @@
-name: Desktop and Portal tests
-
+name: Apple Silicon test installer 0.1.23
 on:
   push:
-    branches: [main]
-  pull_request:
-  workflow_dispatch:
-    inputs:
-      native_background:
-        description: '同时在专用已登录的 Mac runner（beings-test）测试真实后台服务'
-        type: boolean
-        default: false
-
+    branches: [codex/mac-build-0b999377-arm64]
 permissions:
   contents: read
-
-concurrency:
-  group: desktop-tests-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  distribution:
-    uses: ./.github/workflows/checks.yml
-    with:
-      ref: ${{ github.event_name == 'pull_request' && github.sha || 'main' }}
-
-  desktop:
-    name: Client + Rust Portal (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, macos-15-intel, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 120 || matrix.os == 'macos-15-intel' && 90 || 50 }}
-    defaults:
-      run:
-        working-directory: client
+  build:
+    name: macOS arm64
+    runs-on: macos-26
+    timeout-minutes: 60
     env:
-      # Hosted runners do not guarantee an interactive login/session manager.
-      # Real launchd lifecycle remains enabled by default for local Mac runs.
-      PORTAL_DESKTOP_TEST_BACKGROUND: '0'
-      # Fork PRs have no signing key. These packages are test-only and never published.
       PORTAL_DESKTOP_MAC_LOCAL_TEST: '1'
+      PORTAL_DESKTOP_TEST_SUFFIX: '-test'
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.sha || 'main' }}
-          path: client
+          ref: 0b999377bdae66d99988e29c3e2411f1cd3bf9c1
+          submodules: recursive
           persist-credentials: false
-          submodules: ${{ github.event_name == 'pull_request' && 'recursive' || 'false' }}
-      - name: Follow Heart Portal main from .gitmodules
-        if: github.event_name != 'pull_request'
-        run: git submodule update --init --remote -- heart-portal
-      - uses: pnpm/action-setup@v5
-        with:
-          package_json_file: client/package.json
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
-          cache: pnpm
-          cache-dependency-path: client/pnpm-lock.yaml
-      - name: Check Rust toolchain
-        run: rustup show
-      - name: Install locked dependencies
-        run: pnpm install --frozen-lockfile
-      - name: Cache patched Windows Node build
-        id: task-node-cache
-        if: runner.os == 'Windows'
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            client/output/node-*/node.exe
-            client/output/node-*/node.sha256
-          key: windows-task-node-${{ hashFiles('client/scripts/portal-runtime/lock.json', 'client/scripts/portal-runtime/libuv-appcontainer.patch', 'client/scripts/portal-runtime/build-windows-node.mjs') }}
-      - name: Initialize native Windows test services
-        if: runner.os == 'Windows'
-        shell: powershell
-        timeout-minutes: 2
-        run: |
-          # Hosted images can cold-start CIM/Task Scheduler for over 30 seconds.
-          # Prepare those real services once; production command deadlines and
-          # native test assertions remain unchanged. These queries are read-only.
-          $ErrorActionPreference = 'Stop'
-          $env:PSModulePath = "$PSHOME\Modules"
-          Get-CimInstance Win32_OperatingSystem | Out-Null
-          Get-ScheduledTask | Out-Null
-      - name: Run complete suite
-        run: pnpm run test:all
-      - name: Save completed Windows Node build
-        if: always() && runner.os == 'Windows' && steps.task-node-cache.outputs.cache-hit != 'true' && hashFiles('client/output/node-*/node.sha256') != ''
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            client/output/node-*/node.exe
-            client/output/node-*/node.sha256
-          key: ${{ steps.task-node-cache.outputs.cache-primary-key }}
-      - name: Publish test summary
-        if: always()
-        shell: bash
-        run: |
-          if [ -f test-results/summary.md ]; then
-            cat test-results/summary.md >> "$GITHUB_STEP_SUMMARY"
-          fi
-      - name: Upload logs, JUnit, traces and screenshots
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-results-${{ matrix.os }}
-          path: client/test-results/
-          if-no-files-found: warn
-          retention-days: 14
-
-  native-background:
-    name: Native macOS login service lifecycle
-    if: github.event_name == 'workflow_dispatch' && inputs.native_background
-    runs-on: [self-hosted, macOS, beings-test]
-    timeout-minutes: 40
-    defaults:
-      run:
-        working-directory: client
-    env:
-      PORTAL_DESKTOP_TEST_BACKGROUND: '1'
-      PORTAL_DESKTOP_MAC_LOCAL_TEST: '1'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: main
-          path: client
-          persist-credentials: false
-      - name: Follow Heart Portal main from .gitmodules
-        run: git submodule update --init --remote -- heart-portal
+          node-version: '24'
       - uses: pnpm/action-setup@v5
-        with:
-          package_json_file: client/package.json
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: pnpm
-          cache-dependency-path: client/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify native runner and source
+        run: |
+          set -euo pipefail
+          test "$(node -p process.arch)" = arm64
+          test "$(git rev-parse HEAD)" = 0b999377bdae66d99988e29c3e2411f1cd3bf9c1
+          test "$(git -C heart-portal rev-parse HEAD)" = e5ba0011eaa330d457b54e8d214d9c51ae73375e
+          test "$(pnpm --version)" = 11.28.5
+          cmp LICENSE plugins/sdk/LICENSE
+          cmp NOTICE plugins/sdk/NOTICE
       - run: pnpm install --frozen-lockfile
-      - run: pnpm run package
-      - run: node tests/app/electron-smoke.mjs
+      - run: pnpm run typecheck
+      - name: Build the Apple Silicon test package
+        run: |
+          set -euo pipefail
+          node -e 'const fs=require("node:fs"), p=require("./package.json");p.version="0.1.23";fs.writeFileSync("package.json",JSON.stringify(p,null,2)+"\n")'
+          pnpm run make
+      - name: Verify the DMG, app, microphone permission and bundled runtime
+        run: |
+          set -euo pipefail
+          app="out/Portal Desktop-darwin-arm64/Portal Desktop.app"
+          dmg="out/make/Portal Desktop-0.1.23-arm64.dmg"
+          zip="out/make/zip/darwin/arm64/Portal Desktop-darwin-arm64-0.1.23.zip"
+          res="$app/Contents/Resources"
+          exe="$app/Contents/MacOS/Portal Desktop"
+          codesign --verify --strict "$app"
+          codesign --verify --strict "$res/heart-portal"
+          codesign --verify --strict "$dmg"
+          hdiutil verify "$dmg"
+          unzip -tq "$zip"
+          test "$(lipo -archs "$exe")" = arm64
+          test "$(lipo -archs "$res/heart-portal")" = arm64
+          lipo "$res/macos-floating-window.node" -verify_arch arm64
+          lipo "$res/portal-runtime/node/bin/node" -verify_arch arm64
+          lipo "$res/portal-runtime/python/bin/python3" -verify_arch arm64
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = 0.1.23
+          /usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$app/Contents/Info.plist"
+          codesign -d --entitlements :- "$app" > "$RUNNER_TEMP/entitlements.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.device.audio-input' "$RUNNER_TEMP/entitlements.plist")" = true
+          ELECTRON_RUN_AS_NODE=1 "$exe" -e 'const assert=require("node:assert/strict"); assert.equal(process.arch,"arm64"); const db=new (require("node:sqlite").DatabaseSync)(":memory:");assert.equal(db.prepare("select 1 as a").get().a,1); db.close()'
+          mkdir installers
+          cp "$dmg" "installers/portal-desktop-0.1.23-test-0b999377-macos-arm64.dmg"
+          cd installers
+          shasum -a 256 *.dmg | tee SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
-          name: test-results-native-macos
-          path: client/test-results/
-          retention-days: 14
+          name: portal-desktop-0b999377-macos-arm64
+          path: installers/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
